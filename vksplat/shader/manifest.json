@@ -109,14 +109,14 @@
         "fused_projection_backward_optimizer.slang": {
             "sources": {
                 "slang/config.slang": "05a0eb37c73b05b789ac73a7688b3ee0d9e83cf94cbd9159049d297f96d18543",
-                "slang/fused_projection_backward_optimizer.slang": "1239467748bd8feae731de98a18032d71c7291687bd148acee72d4c533246126",
+                "slang/fused_projection_backward_optimizer.slang": "b3ee536d8172981b6b87b09da27485b71ba982d42834f9836628ea639d7f2792",
                 "slang/spherical_harmonics.slang": "dfab0c9d0414cf5a0ade15152a034997a9fb0d78ef41c14b9bb0d1a2db7b7fcc",
                 "slang/strategy_utils.slang": "183c5a30f7c2ac19a1bb8738acb79a23a3bb5a79cdbce42ff90e75d0eb183ed9",
                 "slang/utils.slang": "67089605b98a13bf7632484a67d5949dd9df1ba073191267ee23a76e010dc04f",
                 "slang/vertex_shader.slang": "233a7b06ec8cdb24575267497d1b55c72a8ba87896e13c0e27e11e221f37ed73"
             },
             "outputs": {
-                "shader/generated/fused_projection_backward_optimizer.spv": "745d1e4131469beb94cb16cb025903f704d575b70d3f9adf1b13a6b0858a359f"
+                "shader/generated/fused_projection_backward_optimizer.spv": "304e366365926bc5f91ffd122cf0c630b23e691cccc63963a64d69b2f680fddd"
             }
         },
         "ssim.slang": {

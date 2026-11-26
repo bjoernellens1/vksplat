@@ -1331,6 +1331,40 @@ public:
         return config.ago_param_mask;
     }
 
+    void set_per_gaussian_param_masks(
+        py::array_t<uint32_t, py::array::c_style | py::array::forcecast> masks
+    ) {
+        auto info = masks.request();
+        if (info.ndim != 1) {
+            throw std::invalid_argument("per_gaussian_param_masks must be a 1D uint32 array");
+        }
+        const size_t count = static_cast<size_t>(info.shape[0]);
+        trainer.set_per_gaussian_param_masks(static_cast<const uint32_t*>(info.ptr), count);
+    }
+
+    void clear_per_gaussian_param_masks() {
+        trainer.clear_per_gaussian_param_masks();
+    }
+
+    void reset_work_elimination_counters() {
+        trainer.reset_work_elimination_counters();
+    }
+
+    py::dict get_work_elimination_receipt() {
+        const auto r = trainer.get_work_elimination_receipt();
+        const uint64_t total_adam = r.skipped_adam_ops + r.executed_adam_ops;
+        const double skip_fraction =
+            (total_adam > 0u) ? (static_cast<double>(r.skipped_adam_ops) / static_cast<double>(total_adam)) : 0.0;
+        py::dict out;
+        out["skipped_adam_ops"] = r.skipped_adam_ops;
+        out["executed_adam_ops"] = r.executed_adam_ops;
+        out["skipped_grad_ops"] = r.skipped_grad_ops;
+        out["executed_grad_ops"] = r.executed_grad_ops;
+        out["skip_fraction"] = skip_fraction;
+        out["native_per_gaussian_mask_active"] = r.native_per_gaussian_mask_active;
+        return out;
+    }
+
     vksplat::ago::CompletionStatus ago_execute_external_op(
         vksplat::ago::OperationType op,
         int32_t group_id = -1
@@ -3831,6 +3865,13 @@ PYBIND11_MODULE(vksplat, m) {
         m.attr("AGO_PARAM_OPAC")  = TrainerConfig::AGO_PARAM_OPAC;
         m.attr("AGO_PARAM_SH")    = TrainerConfig::AGO_PARAM_SH;
         m.attr("AGO_PARAM_ALL")   = TrainerConfig::AGO_PARAM_ALL;
+        m.attr("PG_PARAM_POS")     = TrainerConfig::PG_PARAM_POS;
+        m.attr("PG_PARAM_SCALE")   = TrainerConfig::PG_PARAM_SCALE;
+        m.attr("PG_PARAM_ROT")     = TrainerConfig::PG_PARAM_ROT;
+        m.attr("PG_PARAM_OPACITY") = TrainerConfig::PG_PARAM_OPACITY;
+        m.attr("PG_PARAM_SH_DC")   = TrainerConfig::PG_PARAM_SH_DC;
+        m.attr("PG_PARAM_SH_REST") = TrainerConfig::PG_PARAM_SH_REST;
+        m.attr("PG_PARAM_ALL")     = TrainerConfig::PG_PARAM_ALL;
 
         py::enum_<TraceEventType>(m, "AgoTraceEventType")
             .value("EVIDENCE_CRITICAL", TraceEventType::EVIDENCE_CRITICAL)
@@ -4297,6 +4338,15 @@ PYBIND11_MODULE(vksplat, m) {
              py::arg("mask"))
         .def("get_ago_param_mask", &VkSplat::get_ago_param_mask,
              "Return active AGO-L0 parameter-specific Adam update bitmask")
+        .def("set_per_gaussian_param_masks", &VkSplat::set_per_gaussian_param_masks,
+             "Upload per-Gaussian parameter-permission bitmask uint32[N] (POS=1, SCALE=2, ROT=4, OPACITY=8, SH_DC=16, SH_REST=32)",
+             py::arg("masks"))
+        .def("clear_per_gaussian_param_masks", &VkSplat::clear_per_gaussian_param_masks,
+             "Disable per-Gaussian parameter-permission bitmasking (restores default full-mask path)")
+        .def("reset_work_elimination_counters", &VkSplat::reset_work_elimination_counters,
+             "Zero device-side work-elimination GPU counters")
+        .def("get_work_elimination_receipt", &VkSplat::get_work_elimination_receipt,
+             "Read device-side GPU work-elimination counters and skip_fraction receipt")
         .def("ago_execute_external_op", &VkSplat::ago_execute_external_op,
              "Execute an explicit AGO-0/L0 external strategy op (FREEZE/REOPEN/RETRACT/PRUNE/REFINE; REJECTED_UNSUPPORTED otherwise)",
              py::arg("op"), py::arg("group_id") = -1)

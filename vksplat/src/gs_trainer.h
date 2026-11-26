@@ -141,6 +141,14 @@ struct TrainerConfig {
     static constexpr uint32_t AGO_PARAM_SH    = 16u;
     static constexpr uint32_t AGO_PARAM_ALL   = 31u;
     uint32_t ago_param_mask = AGO_PARAM_ALL;
+    // Per-Gaussian parameter-permission bitmask (POS=1, SCALE=2, ROT=4, OPACITY=8, SH_DC=16, SH_REST=32)
+    static constexpr uint32_t PG_PARAM_POS     = 1u;
+    static constexpr uint32_t PG_PARAM_SCALE   = 2u;
+    static constexpr uint32_t PG_PARAM_ROT     = 4u;
+    static constexpr uint32_t PG_PARAM_OPACITY = 8u;
+    static constexpr uint32_t PG_PARAM_SH_DC   = 16u;
+    static constexpr uint32_t PG_PARAM_SH_REST = 32u;
+    static constexpr uint32_t PG_PARAM_ALL     = 63u;
 };
 
 
@@ -271,6 +279,21 @@ public:
     void reset_ago_telemetry(size_t num_splats);
     std::vector<float> get_ago_telemetry_host(size_t num_splats);
     void set_ago_telemetry_host(const float* data, size_t n_floats);
+
+    // Per-Gaussian parameter-permission bitmasks & GPU work-elimination counters
+    struct WorkEliminationReceipt {
+        uint64_t skipped_adam_ops = 0u;
+        uint64_t executed_adam_ops = 0u;
+        uint64_t skipped_grad_ops = 0u;
+        uint64_t executed_grad_ops = 0u;
+        bool native_per_gaussian_mask_active = false;
+    };
+    void set_per_gaussian_param_masks(const uint32_t* masks, size_t count);
+    void clear_per_gaussian_param_masks();
+    void reset_work_elimination_counters();
+    bool has_per_gaussian_param_masks() const { return per_gaussian_param_mask_count_ > 0u; }
+    size_t get_per_gaussian_param_mask_count() const { return per_gaussian_param_mask_count_; }
+    WorkEliminationReceipt get_work_elimination_receipt();
     int get_ago_last_step() const { return ago_last_step_; }
     void set_ago_last_step(int step) { ago_last_step_ = step; }
 
@@ -789,6 +812,11 @@ private:
     Buffer<float> ago_telemetry_buf_;
     int ago_last_step_ = 0;
 
+    // Per-Gaussian parameter-permission bitmasks & GPU work-elimination counters
+    Buffer<uint32_t> per_gaussian_param_masks_buf_;
+    size_t per_gaussian_param_mask_count_ = 0u;
+    Buffer<uint32_t> work_elim_counters_buf_;  // [0]=skipped_adam, [1]=executed_adam, [2]=skipped_grad, [3]=executed_grad
+
     // AGO-2 GPU-resident active-set compaction, 256-bin log-gain histogram, & summary buffers
     Buffer<uint32_t> ago_select_summary_buf_;
     Buffer<uint32_t> ago_hist_buf_;
@@ -869,7 +897,7 @@ private:
     _ComputePipeline pipeline_ssim_grad = _ComputePipeline(5);
     _ComputePipeline pipeline_ssim_stats_ds2 = _ComputePipeline(3);  // SSIM on the 2x2 box-averaged images
     _ComputePipeline pipeline_ssim_grad_ds2 = _ComputePipeline(5);
-    _ComputePipeline pipeline_fused_projection_backward_optimizer = _ComputePipeline(22);
+    _ComputePipeline pipeline_fused_projection_backward_optimizer = _ComputePipeline(24);
     struct _DefaultComputePipeline {
         _ComputePipeline update_state = _ComputePipeline(4);
         _ComputePipeline compute_grow_mask = _ComputePipeline(10);

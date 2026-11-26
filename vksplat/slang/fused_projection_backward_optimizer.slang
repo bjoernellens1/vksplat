@@ -35,6 +35,18 @@ layout(binding=18) RWStructuredBuffer<float4> ago_telemetry;
 layout(binding=19) StructuredBuffer<float> ago_contrib_step;   // per-step sum(T * alpha) from rasterize backward
 layout(binding=20) StructuredBuffer<float> ago_abs_grad_step;  // per-step sum(length(dL_dmean2d_pixel))
 layout(binding=21) StructuredBuffer<float> v_output_depths;    // per-Gaussian dL/dz_cam from depth loss
+// Per-Gaussian parameter-permission bitmask (POS=1, SCALE=2, ROT=4, OPACITY=8, SH_DC=16, SH_REST=32)
+layout(binding=22) StructuredBuffer<uint32_t> per_gaussian_param_masks;
+// Device-side work-elimination counters: [0]=skipped_adam_ops, [1]=executed_adam_ops, [2]=skipped_grad_ops, [3]=executed_grad_ops
+layout(binding=23) RWStructuredBuffer<uint32_t> work_elim_counters;
+
+static const uint32_t PG_MASK_POS     = 1u;
+static const uint32_t PG_MASK_SCALE   = 2u;
+static const uint32_t PG_MASK_ROT     = 4u;
+static const uint32_t PG_MASK_OPACITY = 8u;
+static const uint32_t PG_MASK_SH_DC   = 16u;
+static const uint32_t PG_MASK_SH_REST = 32u;
+static const uint32_t PG_MASK_ALL     = 63u;
 
 
 // Adam optimizer
@@ -88,6 +100,7 @@ struct ShaderUniforms {
     uint32_t ago_telemetry_enabled;
     uint32_t depth_loss_enabled;
     uint32_t ago_param_mask;
+    uint32_t per_gaussian_param_mask_count;
 };
 
 
@@ -167,6 +180,35 @@ void main(
     if (is_zero_grad)
         return;
 
+    // Resolve effective per-parameter update permissions (combining global ago_param_mask
+    // with optional per-Gaussian parameter-permission bitmask).
+    const uint32_t pmask = uniforms.ago_param_mask;
+    const bool use_pg_mask = (uniforms.per_gaussian_param_mask_count != 0u);
+    const uint32_t pg_mask = use_pg_mask
+        ? ((g_idx < uniforms.per_gaussian_param_mask_count) ? per_gaussian_param_masks[g_idx] : PG_MASK_ALL)
+        : PG_MASK_ALL;
+
+    const bool allow_pos     = !imagined && ((pmask & 1u) != 0u) && ((pg_mask & PG_MASK_POS) != 0u);
+    const bool allow_rot     = !imagined && ((pmask & 2u) != 0u) && ((pg_mask & PG_MASK_ROT) != 0u);
+    const bool allow_scale   = !imagined && ((pmask & 4u) != 0u) && ((pg_mask & PG_MASK_SCALE) != 0u);
+    const bool allow_opac    = !imagined && ((pmask & 8u) != 0u) && ((pg_mask & PG_MASK_OPACITY) != 0u);
+    const bool allow_sh_dc   = ((pmask & 16u) != 0u) && ((pg_mask & PG_MASK_SH_DC) != 0u);
+    const bool allow_sh_rest = ((pmask & 16u) != 0u) && ((pg_mask & PG_MASK_SH_REST) != 0u);
+
+    const bool any_allowed = allow_pos || allow_rot || allow_scale || allow_opac || allow_sh_dc || allow_sh_rest;
+    if (!any_allowed) {
+        if (use_pg_mask) {
+            InterlockedAdd(work_elim_counters[0], 6u);
+            InterlockedAdd(work_elim_counters[2], 2u);
+        }
+        return;
+    }
+
+    uint32_t local_skip_adam = 0u;
+    uint32_t local_exec_adam = 0u;
+    uint32_t local_skip_grad = 0u;
+    uint32_t local_exec_grad = 1u;  // projection backward executed below
+
     // load stuff
     float3 loaded_scales = scales_opacs[g_idx].xyz;
     if (is_surfel_2d) {
@@ -204,31 +246,37 @@ void main(
     }
 
     // Robust measured-surface geometric guidance: L_depth + L_normal + L_plane
-    if (!imagined && g_idx < uniforms.num_anchors) {
-        float4 anc0 = splat_anchor[2*g_idx + 0];  // (p_meas_xyz, w_depth)
-        float4 anc1 = splat_anchor[2*g_idx + 1];  // (normal_xyz, w_plane)
-        if (anc0.w > 0.0f) {
-            float3 dp = gauss.xyz_ws - anc0.xyz;
-            float dlen = length(dp);
-            float huber = (dlen > 0.025f) ? (0.025f / dlen) : 1.0f;
-            v_xyz_ws += (anc0.w * huber) * dp;
-        }
-        if (anc1.w > 0.0f) {
-            float3 nrm = anc1.xyz;
-            float nlen = length(nrm);
-            if (nlen > 1e-5f) {
-                nrm /= nlen;
-                float dn = dot(nrm, gauss.xyz_ws - anc0.xyz);
-                v_xyz_ws += (2.0f * anc1.w * dn) * nrm;
-                if (is_surfel_2d) {
-                    DifferentialPair<float4> dp_q = diffPair(gauss.rotations);
-                    bwd_diff(surfel_normal_alignment_loss)(dp_q, nrm, 0.5f * anc1.w);
-                    v_rotation += dp_q.d;
-                } else if (uniforms.normal_scale_cap > 0.0f && gauss.scales.z > uniforms.normal_scale_cap) {
-                    v_scale_opac.z += anc1.w * (gauss.scales.z - uniforms.normal_scale_cap);
+    const bool allow_geom_grad = allow_pos || allow_rot || allow_scale;
+    if (allow_geom_grad) {
+        local_exec_grad += 1u;
+        if (!imagined && g_idx < uniforms.num_anchors) {
+            float4 anc0 = splat_anchor[2*g_idx + 0];  // (p_meas_xyz, w_depth)
+            float4 anc1 = splat_anchor[2*g_idx + 1];  // (normal_xyz, w_plane)
+            if (anc0.w > 0.0f) {
+                float3 dp = gauss.xyz_ws - anc0.xyz;
+                float dlen = length(dp);
+                float huber = (dlen > 0.025f) ? (0.025f / dlen) : 1.0f;
+                v_xyz_ws += (anc0.w * huber) * dp;
+            }
+            if (anc1.w > 0.0f) {
+                float3 nrm = anc1.xyz;
+                float nlen = length(nrm);
+                if (nlen > 1e-5f) {
+                    nrm /= nlen;
+                    float dn = dot(nrm, gauss.xyz_ws - anc0.xyz);
+                    v_xyz_ws += (2.0f * anc1.w * dn) * nrm;
+                    if (is_surfel_2d) {
+                        DifferentialPair<float4> dp_q = diffPair(gauss.rotations);
+                        bwd_diff(surfel_normal_alignment_loss)(dp_q, nrm, 0.5f * anc1.w);
+                        v_rotation += dp_q.d;
+                    } else if (uniforms.normal_scale_cap > 0.0f && gauss.scales.z > uniforms.normal_scale_cap) {
+                        v_scale_opac.z += anc1.w * (gauss.scales.z - uniforms.normal_scale_cap);
+                    }
                 }
             }
         }
+    } else {
+        local_skip_grad += 1u;
     }
 
     // optimizers
@@ -243,13 +291,13 @@ void main(
     uint32_t g2_idx = 2*g_idx+1;
 
     const bool collect_ago = (uniforms.ago_telemetry_enabled != 0u);
-    const uint32_t pmask = uniforms.ago_param_mask;
     float ago_grad_sq = 0.0f;
     float ago_upd_sq = 0.0f;
     float ago_pred_gain = 0.0f;
 
-    // means (PARAM_POS = 1)
-    if (!imagined && (pmask & 1u) != 0u) {
+    // means (PG_MASK_POS = 1)
+    if (allow_pos) {
+        local_exec_adam += 1u;
         float3 x = gauss.xyz_ws;
         float3 x_old = x;
         float3 v = v_xyz_ws;
@@ -265,10 +313,13 @@ void main(
         write_mean(x, g_idx, xyz_ws);
         write_mean(g1, g_idx, g_xyz_ws, 2, 0);
         write_mean(g2, g_idx, g_xyz_ws, 2, 1);
+    } else {
+        local_skip_adam += 1u;
     }
 
-    // rotations (normalized, PARAM_ROT = 2)
-    if (!imagined && (pmask & 2u) != 0u) {
+    // rotations (normalized, PG_MASK_ROT = 4)
+    if (allow_rot) {
+        local_exec_adam += 1u;
         float4 x = gauss.rotations;
         float4 x_old = x;
         float4 v = v_rotation; // TODO: should ideally project when NORMALIZE_QUATS_IN_OPTIMIZER is True
@@ -285,11 +336,15 @@ void main(
         rotations[g_idx] = x_applied;
         g_rotations[g1_idx] = g1;
         g_rotations[g2_idx] = g2;
+    } else {
+        local_skip_adam += 1u;
     }
 
-    // scales (exp, PARAM_SCALE = 4) and opac (sigmoid, PARAM_OPAC = 8)
-    const bool upd_scale = !imagined && ((pmask & 4u) != 0u);
-    const bool upd_opac  = !imagined && ((pmask & 8u) != 0u);
+    // scales (exp, PG_MASK_SCALE = 2) and opac (sigmoid, PG_MASK_OPACITY = 8)
+    const bool upd_scale = allow_scale;
+    const bool upd_opac  = allow_opac;
+    local_exec_adam += (upd_scale ? 1u : 0u) + (upd_opac ? 1u : 0u);
+    local_skip_adam += (upd_scale ? 0u : 1u) + (upd_opac ? 0u : 1u);
     if (upd_scale || upd_opac) {
         // load
         float4 x_orig = float4(gauss.scales, gauss.opacities);
@@ -351,32 +406,45 @@ void main(
         g_scales_opacs[g2_idx] = float4(upd_scale ? g2.xyz : g2_orig.xyz, upd_opac ? g2.w : g2_orig.w);
     }
 
-    // SH (PARAM_SH = 16)
-    if ((pmask & 16u) != 0u) {
+    // SH (PG_MASK_SH_DC = 16, PG_MASK_SH_REST = 32)
+    local_exec_adam += (allow_sh_dc ? 1u : 0u) + (allow_sh_rest ? 1u : 0u);
+    local_skip_adam += (allow_sh_dc ? 0u : 1u) + (allow_sh_rest ? 0u : 1u);
+    if (allow_sh_dc || allow_sh_rest) {
         uint reorder_offset = g_idx % SH_REORDER_SIZE;
         uint reorder_base = g_idx - reorder_offset;
 
         float lr0 = uniforms.lr_sh_dc;
         float lr1 = uniforms.lr_sh_rest;
         uint num_sh = get_num_sh(uniforms.active_sh);
-        for (int di = 0; di < 12; di++) {
+        int max_di = allow_sh_rest ? 12 : 1;
+        for (int di = 0; di < max_di; di++) {
             uint cid = 12 * g_idx + di;
             uint bid = 12 * reorder_base + di * SH_REORDER_SIZE + reorder_offset;
             if (is_sh_skipped(uniforms.step, cid, num_sh))
                 continue;
 
-            float4 lr = (cid%12 == 0) ? float4(lr0, lr0, lr0, lr1) : float4(lr1);
+            const bool is_dc_slot = (di == 0);
+            float4 lr = is_dc_slot
+                ? float4(allow_sh_dc ? lr0 : 0.0f, allow_sh_dc ? lr0 : 0.0f, allow_sh_dc ? lr0 : 0.0f, allow_sh_rest ? lr1 : 0.0f)
+                : float4(lr1);
 
-            float4 x = get_sh_coeff_4(gauss.sh_coeffs, di);
-            float4 x_old = x;
+            float4 x_orig = get_sh_coeff_4(gauss.sh_coeffs, di);
+            float4 x = x_orig;
             float4 v = is_zero_grad ? float4(0) :
                 get_sh_coeff_4(v_gauss.d.sh_coeffs, di);
             // default optimizer (Adam)
-            float4 g1 = g_sh_coeffs_1[bid];
-            float4 g2 = g_sh_coeffs_2[bid];
+            float4 g1_orig = g_sh_coeffs_1[bid];
+            float4 g2_orig = g_sh_coeffs_2[bid];
+            float4 g1 = g1_orig;
+            float4 g2 = g2_orig;
             optimizer_update(x, v, g1, g2, g1_sc, g2_sc, lr);
+            if (is_dc_slot) {
+                x = float4(allow_sh_dc ? x.xyz : x_orig.xyz, allow_sh_rest ? x.w : x_orig.w);
+                g1 = float4(allow_sh_dc ? g1.xyz : g1_orig.xyz, allow_sh_rest ? g1.w : g1_orig.w);
+                g2 = float4(allow_sh_dc ? g2.xyz : g2_orig.xyz, allow_sh_rest ? g2.w : g2_orig.w);
+            }
             if (collect_ago) {
-                float4 delta_sh = x - x_old;
+                float4 delta_sh = x - x_orig;
                 ago_grad_sq += dot(v, v);
                 ago_upd_sq += dot(delta_sh, delta_sh);
                 ago_pred_gain += -dot(v, delta_sh);
@@ -385,6 +453,13 @@ void main(
             g_sh_coeffs_1[bid] = g1;
             g_sh_coeffs_2[bid] = g2;
         }
+    }
+
+    if (use_pg_mask) {
+        if (local_skip_adam > 0u) InterlockedAdd(work_elim_counters[0], local_skip_adam);
+        if (local_exec_adam > 0u) InterlockedAdd(work_elim_counters[1], local_exec_adam);
+        if (local_skip_grad > 0u) InterlockedAdd(work_elim_counters[2], local_skip_grad);
+        if (local_exec_grad > 0u) InterlockedAdd(work_elim_counters[3], local_exec_grad);
     }
 
     if (collect_ago) {

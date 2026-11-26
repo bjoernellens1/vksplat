@@ -49,6 +49,7 @@ PACK_STRUCT(struct VulkanGSFusedProjectionBackwardOptimizerUniforms {
     uint32_t ago_telemetry_enabled;
     uint32_t depth_loss_enabled;
     uint32_t ago_param_mask;
+    uint32_t per_gaussian_param_mask_count;
 });
 
 PACK_STRUCT(struct VulkanGSDefaultStrategyUniforms {
@@ -147,6 +148,13 @@ void VulkanGSTrainer::cleanup() {
     ago_telemetry_buf_.shrink_to_fit();
     ago_telemetry_enabled_ = false;
     ago_last_step_ = 0;
+    destroyBuffer(per_gaussian_param_masks_buf_.deviceBuffer);
+    per_gaussian_param_masks_buf_.clear();
+    per_gaussian_param_masks_buf_.shrink_to_fit();
+    per_gaussian_param_mask_count_ = 0u;
+    destroyBuffer(work_elim_counters_buf_.deviceBuffer);
+    work_elim_counters_buf_.clear();
+    work_elim_counters_buf_.shrink_to_fit();
     destroyBuffer(ago_select_summary_buf_.deviceBuffer);
     ago_select_summary_buf_.clear();
     ago_select_summary_buf_.shrink_to_fit();
@@ -248,6 +256,12 @@ void VulkanGSTrainer::initialize(const std::map<std::string, std::string> &spirv
 
     // Initialize NonBlockingGpuExecutor with clean teardown drain and real GPU work recorder.
     resizeDeviceBuffer(ago_exec_marker_buf_, 64u);
+    resizeDeviceBuffer(per_gaussian_param_masks_buf_, 1u);
+    per_gaussian_param_mask_count_ = 0u;
+    {
+        DEVICE_GUARD;
+        clearDeviceBuffer(work_elim_counters_buf_, 4u);
+    }
     ago_gpu_executor_.init(device, command_queue, queue_family_index, 4u);
     ago_gpu_executor_.set_teardown_drain_callback([this]() { waitIdle(); });
     ago_gpu_executor_.set_record_callback(
@@ -1258,6 +1272,46 @@ void VulkanGSTrainer::set_ago_telemetry_host(const float* data, size_t n_floats)
     HOST_GUARD;
     resizeDeviceBuffer(ago_telemetry_buf_, n_floats);
     uploadDeviceSlice(ago_telemetry_buf_.deviceBuffer, 0, data, n_floats * sizeof(float));
+}
+
+void VulkanGSTrainer::set_per_gaussian_param_masks(const uint32_t* masks, size_t count) {
+    if (masks == nullptr || count == 0u) {
+        clear_per_gaussian_param_masks();
+        return;
+    }
+    HOST_GUARD;
+    resizeDeviceBuffer(per_gaussian_param_masks_buf_, count);
+    uploadDeviceSlice(per_gaussian_param_masks_buf_.deviceBuffer, 0, masks, count * sizeof(uint32_t));
+    per_gaussian_param_mask_count_ = count;
+}
+
+void VulkanGSTrainer::clear_per_gaussian_param_masks() {
+    per_gaussian_param_mask_count_ = 0u;
+}
+
+void VulkanGSTrainer::reset_work_elimination_counters() {
+    DEVICE_GUARD;
+    clearDeviceBuffer(work_elim_counters_buf_, 4u);
+}
+
+VulkanGSTrainer::WorkEliminationReceipt VulkanGSTrainer::get_work_elimination_receipt() {
+    WorkEliminationReceipt out{};
+    out.native_per_gaussian_mask_active = (per_gaussian_param_mask_count_ > 0u);
+    if (work_elim_counters_buf_.deviceBuffer.buffer == VK_NULL_HANDLE ||
+        work_elim_counters_buf_.deviceSize() < 4u ||
+        commandBatchInProgress) {
+        return out;
+    }
+    uint32_t raw[4] = {0u, 0u, 0u, 0u};
+    auto& fences = PerfTimer::work_counters.fence_waits_total;
+    const uint64_t fences_before = fences;
+    downloadDeviceSlice(work_elim_counters_buf_.deviceBuffer, 0u, raw, 4u * sizeof(uint32_t));
+    fences = fences_before;
+    out.skipped_adam_ops = static_cast<uint64_t>(raw[0]);
+    out.executed_adam_ops = static_cast<uint64_t>(raw[1]);
+    out.skipped_grad_ops = static_cast<uint64_t>(raw[2]);
+    out.executed_grad_ops = static_cast<uint64_t>(raw[3]);
+    return out;
 }
 
 VulkanGSTrainer::AgoActiveSetSummary VulkanGSTrainer::select_ago_active_set_gpu(
@@ -2938,9 +2992,24 @@ void VulkanGSTrainer::executeFusedProjectionBackwardOptimizerStep(
     shaderUniforms.ago_telemetry_enabled = ago_telemetry_enabled_ ? 1u : 0u;
     shaderUniforms.depth_loss_enabled = depth_loss_active ? 1u : 0u;
     shaderUniforms.ago_param_mask = config.ago_param_mask;
+    shaderUniforms.per_gaussian_param_mask_count = static_cast<uint32_t>(per_gaussian_param_mask_count_);
     ago_last_step_ = step;
     if (active_indices_buf_.deviceBuffer.buffer == VK_NULL_HANDLE || active_indices_buf_.deviceSize() == 0) {
         resizeDeviceBuffer(active_indices_buf_, 1);
+    }
+    if (per_gaussian_param_masks_buf_.deviceBuffer.buffer == VK_NULL_HANDLE || per_gaussian_param_masks_buf_.deviceSize() == 0) {
+        resizeDeviceBuffer(per_gaussian_param_masks_buf_, 1);
+    }
+    if (work_elim_counters_buf_.deviceBuffer.buffer == VK_NULL_HANDLE || work_elim_counters_buf_.deviceSize() < 4u) {
+        clearDeviceBuffer(work_elim_counters_buf_, 4u);
+    }
+    if (per_gaussian_param_mask_count_ > 0u) {
+        bufferMemoryBarrier({
+            { per_gaussian_param_masks_buf_.deviceBuffer, TRANSFER_WRITE },
+        }, COMPUTE_SHADER_READ);
+        bufferMemoryBarrier({
+            { work_elim_counters_buf_.deviceBuffer, TRANSFER_COMPUTE_SHADER_READ_WRITE },
+        }, COMPUTE_SHADER_READ_WRITE);
     }
 
     // execute compute
@@ -2979,6 +3048,8 @@ void VulkanGSTrainer::executeFusedProjectionBackwardOptimizerStep(
         ago_telemetry_enabled_ ? ago_contrib_step_buf_.deviceBuffer : ago_telemetry_buf_.deviceBuffer,
         ago_telemetry_enabled_ ? ago_abs_grad_step_buf_.deviceBuffer : ago_telemetry_buf_.deviceBuffer,
         depth_loss_active ? buffers.v_depths.deviceBuffer : ago_telemetry_buf_.deviceBuffer,
+        per_gaussian_param_masks_buf_.deviceBuffer,
+        work_elim_counters_buf_.deviceBuffer,
     };
     if (use_indirect_ago) {
         executeComputeIndirect(
