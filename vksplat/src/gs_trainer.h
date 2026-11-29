@@ -222,6 +222,12 @@ public:
     void executeFusedProjectionBackwardOptimizerStep(const TrainerConfig &config, const VulkanGSRendererUniforms& uniforms, VulkanGSPipelineBuffers& buffers, int step);
 
     void executeDefaultPostBackward(const TrainerConfig &config, const VulkanGSRendererUniforms& renderer_uniforms, VulkanGSPipelineBuffers& buffers, int step);
+    void executeMCMCStrategyPass(
+        const TrainerConfig &config,
+        VulkanGSPipelineBuffers& buffers,
+        bool do_relocate,
+        bool do_add
+    );
     void executeMCMCPostBackward(const TrainerConfig &config, const VulkanGSRendererUniforms& renderer_uniforms, VulkanGSPipelineBuffers& buffers, int step);
     void executeMortonSorting(const VulkanGSRendererUniforms &uniforms, VulkanGSPipelineBuffers& buffers);
 

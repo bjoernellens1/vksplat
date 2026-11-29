@@ -2330,6 +2330,19 @@ vksplat::ago::CompletionStatus VulkanGSTrainer::ago_execute_external_op(
         case OperationType::REFINE:
             // Photometric refinement is handled by the active-set optimizer step.
             return CompletionStatus::OK;
+        case OperationType::RELOCATE:
+            if (buffers.num_splats == 0u) {
+                return CompletionStatus::OK;
+            }
+            executeMCMCStrategyPass(config, buffers, /*do_relocate=*/true, /*do_add=*/false);
+            return CompletionStatus::OK;
+        case OperationType::SPLIT:
+        case OperationType::CLONE:
+            if (buffers.num_splats == 0u) {
+                return CompletionStatus::OK;
+            }
+            executeMCMCStrategyPass(config, buffers, /*do_relocate=*/false, /*do_add=*/true);
+            return CompletionStatus::OK;
         default:
             // Explicit error status rather than silently falling back to ADC/MCMC.
             return CompletionStatus::REJECTED_UNSUPPORTED;
@@ -3848,22 +3861,17 @@ void VulkanGSTrainer::executeDefaultPostBackward(
 }
 
 
-void VulkanGSTrainer::executeMCMCPostBackward(
+void VulkanGSTrainer::executeMCMCStrategyPass(
     const TrainerConfig &config,
-    const VulkanGSRendererUniforms& renderer_uniforms,
     VulkanGSPipelineBuffers& buffers,
-    int step
+    bool do_relocate,
+    bool do_add
 ) {
-    if (config.external_strategy_mode) {
-        return;
-    }
     DEVICE_GUARD;
-    PerfTimer::Timer<PerfTimer::MCMCPostBackward> timer(this);
-
     const size_t kGroupSize = 256;
     const size_t kGroupSizeSparse = 64;
     size_t num_splats = buffers.num_splats;
-    if (num_splats == 0)
+    if (num_splats == 0 || (!do_relocate && !do_add))
         return;
 
     Uniform32_t uniforms[8];
@@ -3879,12 +3887,10 @@ void VulkanGSTrainer::executeMCMCPostBackward(
     uniforms[6].u = 0u;
     uniforms[7].u = 0u;
 
-    // refinement
-    if (
-        step < config.refine_stop_iter && step > config.refine_start_iter
-        && step % config.refine_every == 0
-    ) {
+    int32_t num_relocate = 0;
+    size_t num_add = 0;
 
+    if (do_relocate) {
         // Relocation */
 
         // 1) Compute relocation probabilities for all Gaussians (preferring corroborated multi-view cells when active)
@@ -3918,7 +3924,6 @@ void VulkanGSTrainer::executeMCMCPostBackward(
             { buffers.mcmc_sample_probs.deviceBuffer, COMPUTE_SHADER_WRITE },
         }, COMPUTE_SHADER_READ);
         int32_t total_prob_reloc = executeSum(buffers, buffers.mcmc_sample_probs);
-        int32_t num_relocate = 0;
         if (total_prob_reloc > 0) {
             executeCumsum(
                 buffers,
@@ -4068,14 +4073,16 @@ void VulkanGSTrainer::executeMCMCPostBackward(
             }
             mcmc_relocated_count += (size_t)num_relocate;
         }
+    }
 
+    if (do_add) {
         // Add more GS */
 
         const size_t effective_cap = (config.cap_max > 0)
             ? std::min(static_cast<size_t>(config.cap_max), get_growth_cap())
             : get_growth_cap();
         size_t new_num_splats = std::min((size_t)(config.grow_factor * num_splats), effective_cap);
-        size_t num_add = std::max(new_num_splats, num_splats) - num_splats;
+        num_add = std::max(new_num_splats, num_splats) - num_splats;
         if (num_add > 0 && use_local_cell_credits_) {
             if (cell_credits_gpu_dirty_)
                 (void)get_local_cell_credits(buffers);
@@ -4346,10 +4353,39 @@ void VulkanGSTrainer::executeMCMCPostBackward(
                 num_add = 0;
             }
         }
+    }
 
-        printf("\n%d relocate, %d add -> %d splats\n", num_relocate, (int)num_add, (int)buffers.num_splats);
-        fflush(stdout);
+    printf("\n%d relocate, %d add -> %d splats\n", num_relocate, (int)num_add, (int)buffers.num_splats);
+    fflush(stdout);
+}
 
+
+void VulkanGSTrainer::executeMCMCPostBackward(
+    const TrainerConfig &config,
+    const VulkanGSRendererUniforms& renderer_uniforms,
+    VulkanGSPipelineBuffers& buffers,
+    int step
+) {
+    if (config.external_strategy_mode) {
+        return;
+    }
+    DEVICE_GUARD;
+    PerfTimer::Timer<PerfTimer::MCMCPostBackward> timer(this);
+
+    const size_t kGroupSize = 256;
+    size_t num_splats = buffers.num_splats;
+    if (num_splats == 0)
+        return;
+
+    Uniform32_t uniforms[8];
+    uniforms[2].u = std::uniform_int_distribution<uint32_t>()(rng);
+
+    // refinement
+    if (
+        step < config.refine_stop_iter && step > config.refine_start_iter
+        && step % config.refine_every == 0
+    ) {
+        executeMCMCStrategyPass(config, buffers, /*do_relocate=*/true, /*do_add=*/true);
     }
 
   #if 1

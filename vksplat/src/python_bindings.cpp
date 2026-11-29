@@ -4369,7 +4369,7 @@ PYBIND11_MODULE(vksplat, m) {
         .def("get_work_elimination_receipt", &VkSplat::get_work_elimination_receipt,
              "Read device-side GPU work-elimination counters and skip_fraction receipt")
         .def("ago_execute_external_op", &VkSplat::ago_execute_external_op,
-             "Execute an explicit AGO-0/L0 external strategy op (FREEZE/REOPEN/RETRACT/PRUNE/REFINE; REJECTED_UNSUPPORTED otherwise)",
+             "Execute an explicit AGO-0/L0 external strategy op (FREEZE/REOPEN/RETRACT/PRUNE/REFINE/RELOCATE/SPLIT/CLONE; REJECTED_UNSUPPORTED otherwise)",
              py::arg("op"), py::arg("group_id") = -1)
         .def("ago_offload_snapshot_to_ram", &VkSplat::ago_offload_snapshot_to_ram,
              "Offload Gaussian params, Adam moments, and group states bit-for-bit to host RAM (optionally evicting GPU device buffers); returns snapshot_id",
