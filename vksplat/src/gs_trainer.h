@@ -185,7 +185,10 @@ public:
         std::string mask_path;
         Camera camera;
         Buffer<uint8_t> buffer;  // (h, w, 4)
-        Buffer<float> depth_weight;  // (h * w * 2) interleaved [depth_m, weight], empty if no depth attached
+        Buffer<uint32_t> depth_weight;  // format 0: (dh*dw*2) float bits [depth_m, weight]; format 1: ((dh*dw+1)/2) packed uint16 mm
+        uint32_t depth_height = 0;
+        uint32_t depth_width = 0;
+        uint32_t depth_format = 0;
         bool has_depth = false;
     };
 
@@ -518,6 +521,7 @@ public:
 
     // D1 opt-in native differentiable physical expected-depth supervision
     void set_train_depth(size_t frame_idx, const float* depth_m, const float* weight_map, int h, int w);
+    void set_train_depth_u16_mm(size_t frame_idx, const uint16_t* depth_mm, int h, int w);
     void clear_train_depths();
     void set_depth_loss_weight(float lambda_depth, float huber_delta = 0.15f);
     float get_depth_loss_weight() const { return depth_loss_weight_; }
@@ -527,6 +531,15 @@ public:
     }
     const _VulkanBuffer* get_train_depth_buffer(size_t train_idx) const {
         return frame_has_depth_loss(train_idx) ? &dataset_train[train_idx].depth_weight.deviceBuffer : nullptr;
+    }
+    uint32_t get_train_depth_height(size_t train_idx) const {
+        return (train_idx < dataset_train.size()) ? dataset_train[train_idx].depth_height : 0u;
+    }
+    uint32_t get_train_depth_width(size_t train_idx) const {
+        return (train_idx < dataset_train.size()) ? dataset_train[train_idx].depth_width : 0u;
+    }
+    uint32_t get_train_depth_format(size_t train_idx) const {
+        return (train_idx < dataset_train.size()) ? dataset_train[train_idx].depth_format : 0u;
     }
 
     // CSE-0: Streaming frame and optimizer-preserving splat append APIs

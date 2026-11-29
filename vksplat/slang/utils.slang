@@ -774,6 +774,33 @@ struct Uniforms {
     float depth_huber_delta;   // Huber delta in meters
     float depth_inv_scale;     // 1.0 / world_to_normalized_scale (meters per normalized unit)
     uint render_exclude_flags; // S104: bit 0: GROUP_STATE_EXCLUDED_RENDER, bit 1: splat FROZEN_INVISIBLE, bit 2: GPU workload counters enabled
+    uint depth_height;         // Native depth map height (0 -> image_height)
+    uint depth_width;          // Native depth map width (0 -> image_width)
+    uint depth_format;         // 0: legacy float2 (depth_m, weight); 1: packed uint16 mm (2 px per uint32)
+    uint depth_pad;
+}
+
+[ForceInline]
+float2 sample_train_depth(
+    uint2 pix_coord,
+    uint W,
+    uint H,
+    Uniforms uniforms,
+    StructuredBuffer<uint> train_depth_data
+) {
+    uint dw = (uniforms.depth_width > 0u) ? uniforms.depth_width : W;
+    uint dh = (uniforms.depth_height > 0u) ? uniforms.depth_height : H;
+    uint dx = (dw == W) ? pix_coord.x : min(dw - 1u, (pix_coord.x * dw) / W);
+    uint dy = (dh == H) ? pix_coord.y : min(dh - 1u, (pix_coord.y * dh) / H);
+    uint d_idx = dy * dw + dx;
+    if (uniforms.depth_format == 1u) {
+        uint word = train_depth_data[d_idx >> 1u];
+        uint mm = ((d_idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+        return float2(float(mm) * 0.001f, (mm > 0u) ? 1.0f : 0.0f);
+    }
+    float d = asfloat(train_depth_data[2u * d_idx + 0u]);
+    float wt = asfloat(train_depth_data[2u * d_idx + 1u]);
+    return float2(d, wt);
 }
 
 // Per-splat evidence states (Sub-Plan V17.7) + SURFEL_2D primitive flag (defined in config.slang)

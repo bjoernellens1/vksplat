@@ -100,7 +100,7 @@ layout(binding=15) RWByteAddressBuffer out_ago_contrib;
 layout(binding=16) RWByteAddressBuffer out_ago_abs_grad;
 layout(binding=17) StructuredBuffer<float> depths;
 layout(binding=18) StructuredBuffer<float4> final_depth_state;
-layout(binding=19) StructuredBuffer<float2> train_depth_weight;
+layout(binding=19) StructuredBuffer<uint> train_depth_weight;
 layout(binding=20) RWByteAddressBuffer out_v_depths;
 layout(binding=21) RWStructuredBuffer<uint32_t> out_ago_gpu_counters; // S104: written only when (uniforms.render_exclude_flags & 4u) != 0
 
@@ -181,7 +181,7 @@ void main(
                 float4 pd = final_depth_state[pix_id];
                 float d_exp_norm = pd.x;
                 float acc_alpha = pd.z;
-                float2 dw = train_depth_weight[pix_id];
+                float2 dw = sample_train_depth(pix_coord, W, H, uniforms, train_depth_weight);
                 if (dw.x > 0.0f && dw.y > 0.0f && acc_alpha > 0.1f) {
                     float d_exp_m = d_exp_norm * uniforms.depth_inv_scale;
                     float r = d_exp_m - dw.x;

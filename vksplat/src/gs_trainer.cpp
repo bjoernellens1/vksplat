@@ -1017,6 +1017,10 @@ void VulkanGSTrainer::camera_to_uniforms(const Camera &cam, VulkanGSRendererUnif
     uniforms.depth_huber_delta = 0.15f;
     uniforms.depth_inv_scale = 1.0f;
     uniforms.render_exclude_flags = 0u;
+    uniforms.depth_height = 0u;
+    uniforms.depth_width = 0u;
+    uniforms.depth_format = 0u;
+    uniforms.depth_pad = 0u;
 }
 
 float VulkanGSTrainer::get_world_to_normalized_scale() const {
@@ -2834,17 +2838,12 @@ void VulkanGSTrainer::set_train_depth(
     if (frame_idx >= dataset_train.size()) {
         throw std::out_of_range("set_train_depth: frame_idx out of range");
     }
-    auto& img = dataset_train[frame_idx];
-    if (h != img.camera.h || w != img.camera.w) {
-        throw std::invalid_argument(
-            "set_train_depth: depth_m shape (" + std::to_string(h) + ", " + std::to_string(w) +
-            ") does not match frame shape (" + std::to_string(img.camera.h) + ", " +
-            std::to_string(img.camera.w) + ")"
-        );
+    if (h <= 0 || w <= 0) {
+        throw std::invalid_argument("set_train_depth: depth_m dimensions must be positive");
     }
+    auto& img = dataset_train[frame_idx];
     const size_t n_pix = static_cast<size_t>(h) * static_cast<size_t>(w);
-    HOST_GUARD;
-    img.depth_weight.resize(2 * n_pix);
+    std::vector<float> packed(2 * n_pix);
     for (size_t i = 0; i < n_pix; ++i) {
         const float d = (std::isfinite(depth_m[i]) && depth_m[i] > 0.0f) ? depth_m[i] : 0.0f;
         float wt = 0.0f;
@@ -2855,10 +2854,64 @@ void VulkanGSTrainer::set_train_depth(
                 wt = 1.0f;
             }
         }
-        img.depth_weight[2 * i + 0] = d;
-        img.depth_weight[2 * i + 1] = wt;
+        packed[2 * i + 0] = d;
+        packed[2 * i + 1] = wt;
     }
-    copyToDevice(img.depth_weight);
+    const size_t n_bytes = packed.size() * sizeof(float);
+    HOST_GUARD;
+    if (async_frame_upload) {
+        img.depth_weight.clear();
+        img.depth_weight.shrink_to_fit();
+        resizeDeviceBuffer(img.depth_weight.deviceBuffer, n_bytes);
+        uploadDeviceAsync(img.depth_weight.deviceBuffer, packed.data(), n_bytes);
+    } else {
+        img.depth_weight.resize(2 * n_pix);
+        std::memcpy(img.depth_weight.data(), packed.data(), n_bytes);
+        copyToDevice(img.depth_weight);
+    }
+    img.depth_height = static_cast<uint32_t>(h);
+    img.depth_width = static_cast<uint32_t>(w);
+    img.depth_format = 0u;
+    img.has_depth = true;
+}
+
+void VulkanGSTrainer::set_train_depth_u16_mm(
+    size_t frame_idx,
+    const uint16_t* depth_mm,
+    int h,
+    int w
+) {
+    if (frame_idx >= dataset_train.size()) {
+        throw std::out_of_range("set_train_depth_u16_mm: frame_idx out of range");
+    }
+    if (h <= 0 || w <= 0) {
+        throw std::invalid_argument("set_train_depth_u16_mm: dimensions must be positive");
+    }
+    auto& img = dataset_train[frame_idx];
+    const size_t n_pix = static_cast<size_t>(h) * static_cast<size_t>(w);
+    const size_t n_words = (n_pix + 1u) / 2u;
+    const size_t n_bytes = n_words * sizeof(uint32_t);
+    HOST_GUARD;
+    if (async_frame_upload && (n_pix % 2u == 0u)) {
+        img.depth_weight.clear();
+        img.depth_weight.shrink_to_fit();
+        resizeDeviceBuffer(img.depth_weight.deviceBuffer, n_bytes);
+        uploadDeviceAsync(img.depth_weight.deviceBuffer, depth_mm, n_bytes);
+    } else if (async_frame_upload) {
+        std::vector<uint32_t> padded(n_words, 0u);
+        std::memcpy(padded.data(), depth_mm, n_pix * sizeof(uint16_t));
+        img.depth_weight.clear();
+        img.depth_weight.shrink_to_fit();
+        resizeDeviceBuffer(img.depth_weight.deviceBuffer, n_bytes);
+        uploadDeviceAsync(img.depth_weight.deviceBuffer, padded.data(), n_bytes);
+    } else {
+        img.depth_weight.assign(n_words, 0u);
+        std::memcpy(img.depth_weight.data(), depth_mm, n_pix * sizeof(uint16_t));
+        copyToDevice(img.depth_weight);
+    }
+    img.depth_height = static_cast<uint32_t>(h);
+    img.depth_width = static_cast<uint32_t>(w);
+    img.depth_format = 1u;
     img.has_depth = true;
 }
 

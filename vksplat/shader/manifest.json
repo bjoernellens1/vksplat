@@ -112,7 +112,7 @@
                 "slang/fused_projection_backward_optimizer.slang": "b3ee536d8172981b6b87b09da27485b71ba982d42834f9836628ea639d7f2792",
                 "slang/spherical_harmonics.slang": "dfab0c9d0414cf5a0ade15152a034997a9fb0d78ef41c14b9bb0d1a2db7b7fcc",
                 "slang/strategy_utils.slang": "183c5a30f7c2ac19a1bb8738acb79a23a3bb5a79cdbce42ff90e75d0eb183ed9",
-                "slang/utils.slang": "67089605b98a13bf7632484a67d5949dd9df1ba073191267ee23a76e010dc04f",
+                "slang/utils.slang": "b1c2bcc8b05ef49b5e324a1f2e1b8e5550e37d1d4a0a41517a9383efdedd2f88",
                 "slang/vertex_shader.slang": "233a7b06ec8cdb24575267497d1b55c72a8ba87896e13c0e27e11e221f37ed73"
             },
             "outputs": {
@@ -144,42 +144,42 @@
         "alphablend_shader.slang": {
             "sources": {
                 "slang/alphablend_shader.slang": "76aa16e6d914cee56f0e4fc98d409eae1cb4edce6e87f1e85bbd5c87f7902b90",
-                "slang/alphablend_shader_bwd_per_pixel.slang": "049ba95d814b9db953951b9fec1b6804a99afdf071f06437216311d8f3f8319b",
-                "slang/alphablend_shader_bwd_per_splat.slang": "60aed08690277e02bd7c247a67e05feaa75c6e38fc912e1ef947f5d273204a04",
-                "slang/alphablend_shader_bwd_tensor.slang": "b3047836fb6e22ca3b47c3d0a4d0f35fe4f54cff63dc56e00d4d519190aeca5b",
+                "slang/alphablend_shader_bwd_per_pixel.slang": "27a18abbb26eca1e9c2ceb3a1eab913dad172057667adf83c2cd9aa396c8e894",
+                "slang/alphablend_shader_bwd_per_splat.slang": "62dd9f0a49dfbe40629e77e849139f8f594665f3bfa9949caec69649a26d8704",
+                "slang/alphablend_shader_bwd_tensor.slang": "d1c5c23c61b25a2ef16909bdbf9a34e9d4419a3287a491da749c29e01909d471",
                 "slang/config.slang": "05a0eb37c73b05b789ac73a7688b3ee0d9e83cf94cbd9159049d297f96d18543",
-                "slang/utils.slang": "67089605b98a13bf7632484a67d5949dd9df1ba073191267ee23a76e010dc04f"
+                "slang/utils.slang": "b1c2bcc8b05ef49b5e324a1f2e1b8e5550e37d1d4a0a41517a9383efdedd2f88"
             },
             "outputs": {
-                "shader/generated/rasterize_backward_0.spv": "5a19f6f086477b7906fc69da4e073bb7dc8ae549057a807bcda1c55bd67ff7f5",
-                "shader/generated/rasterize_backward_1.spv": "ca578e7f5cc503b12997f5f82e83d8a5042303590f204ec8cbebaa9fafdedd97",
-                "shader/generated/rasterize_backward_2.spv": "e4bb7c9f713732cad12a4a7451c87b5cdd40522c1a3f5088a5dd08b0a78186d2",
-                "shader/generated/rasterize_backward_3.spv": "321988d2a4c4556aa686da8416b32cae4cb04d44defdfc58afa81cb0185019e9",
-                "shader/generated/rasterize_backward_4.spv": "1b2ad25fa2b2788dda4520c3665d23fd9e27712d79024ceb32916287f46da22b",
-                "shader/generated/rasterize_forward.spv": "4699e09a7ff8413f5eeaddf4e57d8d1d736666ea5ba99d5732dc4c5ffbbfe3db",
-                "shader/generated/rasterize_forward_depth.spv": "9bd7720b5d5a202c0d3f569557d85669d057cc379a026bcf2a17209f0023c683"
+                "shader/generated/rasterize_backward_0.spv": "401b52dd9c99cade194d0d8bc7e440cc609ca535e154ba77df44d1b4d46d9e07",
+                "shader/generated/rasterize_backward_1.spv": "a518d482fb5d671e44983b9bdaeffa7f9e862723595ae75ab9eab6ccbcdae555",
+                "shader/generated/rasterize_backward_2.spv": "28bf38dae4e24be5c5fdd5753c8a95693522cb61c629673953d107a24155c9e6",
+                "shader/generated/rasterize_backward_3.spv": "30478b594ae65610098e3777cdc292525c7218e329181dde68f432f12f2686ff",
+                "shader/generated/rasterize_backward_4.spv": "981b3d3908d5adab4732b18201a5c1235abe2a0e13e0166b7ab6421acf00b69a",
+                "shader/generated/rasterize_forward.spv": "57d7a767c3d01eaf14811122b1610d1cd722d55bc3f114428e9e37937aad8335",
+                "shader/generated/rasterize_forward_depth.spv": "a611fbff3e20d1bf69da7c4b482a9bf5678a490abe212b4e9dba458ad4c60acd"
             }
         },
         "tile_shader.slang": {
             "sources": {
                 "slang/config.slang": "05a0eb37c73b05b789ac73a7688b3ee0d9e83cf94cbd9159049d297f96d18543",
                 "slang/tile_shader.slang": "ae4936128f5adb217cf74b19ea4be1ee90007ded10e22bb61b549afb43475676",
-                "slang/utils.slang": "67089605b98a13bf7632484a67d5949dd9df1ba073191267ee23a76e010dc04f"
+                "slang/utils.slang": "b1c2bcc8b05ef49b5e324a1f2e1b8e5550e37d1d4a0a41517a9383efdedd2f88"
             },
             "outputs": {
-                "shader/generated/compute_tile_ranges.spv": "82bbc96a5f5a5ca1b1e4dc126ffee63385623a64ea7740368d305287f2edf6de",
-                "shader/generated/generate_keys.spv": "5e52095b9636def57b8158b2ec2f45a8b9a4cdccd901101c964d20af2ddba1fb"
+                "shader/generated/compute_tile_ranges.spv": "48004872c39e3595d93fb286158d33a2976c17b261c2471a8aea0877ba596065",
+                "shader/generated/generate_keys.spv": "0813a0d45fdf76074953dab47b06cf059c621540957fd6377919bcf37ac1951a"
             }
         },
         "vertex_shader.slang": {
             "sources": {
                 "slang/config.slang": "05a0eb37c73b05b789ac73a7688b3ee0d9e83cf94cbd9159049d297f96d18543",
                 "slang/spherical_harmonics.slang": "dfab0c9d0414cf5a0ade15152a034997a9fb0d78ef41c14b9bb0d1a2db7b7fcc",
-                "slang/utils.slang": "67089605b98a13bf7632484a67d5949dd9df1ba073191267ee23a76e010dc04f",
+                "slang/utils.slang": "b1c2bcc8b05ef49b5e324a1f2e1b8e5550e37d1d4a0a41517a9383efdedd2f88",
                 "slang/vertex_shader.slang": "233a7b06ec8cdb24575267497d1b55c72a8ba87896e13c0e27e11e221f37ed73"
             },
             "outputs": {
-                "shader/generated/projection_forward.spv": "ccbf1fcb1acfedc79ff6d0381cb8b320954720e6b46bf06aad0e76564979295f"
+                "shader/generated/projection_forward.spv": "2b2785ba3e0b30a21b7f688425bd4950ac8be065549041c87b55e8005f5d14ca"
             }
         },
         "appearance_init.slang": {

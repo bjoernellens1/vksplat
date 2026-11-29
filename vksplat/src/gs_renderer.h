@@ -29,6 +29,10 @@ PACK_STRUCT(struct VulkanGSRendererUniforms {
     float depth_huber_delta;   // Huber delta in meters
     float depth_inv_scale;     // 1.0 / world_to_normalized_scale (meters per normalized unit)
     uint32_t render_exclude_flags;  // S104: bit 0: GROUP_STATE_EXCLUDED_RENDER, bit 1: splat FROZEN_INVISIBLE, bit 2: GPU workload counters enabled
+    uint32_t depth_height;     // Native depth height (0 -> image_height)
+    uint32_t depth_width;      // Native depth width (0 -> image_width)
+    uint32_t depth_format;     // 0: legacy float2 (depth_m, weight); 1: packed uint16 mm (2 px per uint32)
+    uint32_t depth_pad;
 });
 
 

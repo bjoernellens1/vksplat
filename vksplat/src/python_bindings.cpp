@@ -1945,6 +1945,19 @@ public:
         trainer.set_train_depth(frame_idx, static_cast<const float*>(d_buf.ptr), w_ptr, h, w);
     }
 
+    void set_train_depth_u16_mm(
+        size_t frame_idx,
+        py::array_t<uint16_t, py::array::c_style | py::array::forcecast> depth_mm
+    ) {
+        auto d_buf = depth_mm.request();
+        if (d_buf.ndim != 2) {
+            throw std::invalid_argument("set_train_depth_u16_mm: depth_mm must be a 2D (H, W) uint16 array");
+        }
+        const int h = static_cast<int>(d_buf.shape[0]);
+        const int w = static_cast<int>(d_buf.shape[1]);
+        trainer.set_train_depth_u16_mm(frame_idx, static_cast<const uint16_t*>(d_buf.ptr), h, w);
+    }
+
     void clear_train_depths() {
         current_train_depth_buf = nullptr;
         trainer.clear_train_depths();
@@ -2668,11 +2681,19 @@ public:
             uniforms.depth_loss_scale = trainer.get_depth_loss_weight() / n_pix;
             uniforms.depth_huber_delta = trainer.get_depth_huber_delta();
             uniforms.depth_inv_scale = 1.0f / trainer.get_world_to_normalized_scale();
+            uniforms.depth_height = trainer.get_train_depth_height(train_idx);
+            uniforms.depth_width = trainer.get_train_depth_width(train_idx);
+            uniforms.depth_format = trainer.get_train_depth_format(train_idx);
+            uniforms.depth_pad = 0u;
             current_train_depth_buf = trainer.get_train_depth_buffer(train_idx);
         } else {
             uniforms.depth_loss_scale = 0.0f;
             uniforms.depth_huber_delta = 0.15f;
             uniforms.depth_inv_scale = 1.0f;
+            uniforms.depth_height = 0u;
+            uniforms.depth_width = 0u;
+            uniforms.depth_format = 0u;
+            uniforms.depth_pad = 0u;
             current_train_depth_buf = nullptr;
         }
     }
@@ -4425,8 +4446,11 @@ PYBIND11_MODULE(vksplat, m) {
         .def("restore_ago_state", &VkSplat::restore_ago_state,
              "Restore an exact snapshot from snapshot_ago_state() and bump map_generation cleanly", py::arg("snapshot"))
         .def("set_train_depth", &VkSplat::set_train_depth,
-             "Attach a float32 (H, W) metric physical depth map (meters; <=0 invalid) and optional confidence weight map to training frame `frame_idx`",
+             "Attach a float32 (H, W) metric physical depth map (meters; <=0 invalid) and optional confidence weight map to training frame `frame_idx` (supports native depth resolution)",
              py::arg("frame_idx"), py::arg("depth_m"), py::arg("weight_map") = py::none())
+        .def("set_train_depth_u16_mm", &VkSplat::set_train_depth_u16_mm,
+             "Attach a compact uint16 (H, W) millimeter depth map (0=invalid; 2 bytes/px at native sensor resolution) via async staging upload",
+             py::arg("frame_idx"), py::arg("depth_mm"))
         .def("clear_train_depths", &VkSplat::clear_train_depths,
              "Clear all attached training depth maps")
         .def("set_depth_loss_weight", &VkSplat::set_depth_loss_weight,
