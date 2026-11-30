@@ -5550,6 +5550,70 @@ VulkanGSTrainer::DecayOpacityStats VulkanGSTrainer::decay_opacities_sparse(
     return stats;
 }
 
+VulkanGSTrainer::DecayByUidReceipt VulkanGSTrainer::decay_opacities_by_uid(
+    VulkanGSPipelineBuffers& buffers,
+    const uint64_t* uids,
+    size_t count,
+    uint64_t expected_map_generation,
+    float delta_logit,
+    float min_opacity,
+    bool reset_moments,
+    bool respect_protected_states
+) {
+    if (!std::isfinite(delta_logit) || delta_logit < 0.0f) {
+        throw std::invalid_argument("decay_opacities_by_uid: delta_logit must be finite and >= 0");
+    }
+    if (!std::isfinite(min_opacity) || min_opacity <= 0.0f || min_opacity >= 1.0f) {
+        throw std::invalid_argument("decay_opacities_by_uid: min_opacity must be finite and in (0, 1)");
+    }
+    DecayByUidReceipt rc;
+    rc.proposed = count;
+    rc.map_generation = map_generation_;
+    if (count == 0 || uids == nullptr)
+        return rc;
+    if (expected_map_generation != 0u && expected_map_generation != map_generation_) {
+        rc.rejected_stale_generation = true;
+        rc.missing_uids = count;
+        return rc;
+    }
+    if (buffers.num_splats == 0) {
+        rc.missing_uids = count;
+        return rc;
+    }
+    const size_t n_live = std::min(static_cast<size_t>(buffers.num_splats), splat_uids.size());
+    std::unordered_map<uint64_t, uint32_t> uid_to_row;
+    uid_to_row.reserve(n_live);
+    for (size_t r = 0; r < n_live; ++r) {
+        if (splat_uids[r] != 0u)
+            uid_to_row[splat_uids[r]] = static_cast<uint32_t>(r);
+    }
+    std::vector<uint32_t> rows;
+    rows.reserve(count);
+    for (size_t k = 0; k < count; ++k) {
+        auto it = uid_to_row.find(uids[k]);
+        if (it == uid_to_row.end()) {
+            rc.missing_uids++;
+            continue;
+        }
+        rows.push_back(it->second);
+    }
+    if (!rows.empty()) {
+        auto st = decay_opacities_sparse(
+            buffers,
+            rows.data(),
+            rows.size(),
+            delta_logit,
+            min_opacity,
+            reset_moments,
+            respect_protected_states
+        );
+        rc.applied = st.applied;
+        rc.skipped_protected = st.skipped_protected;
+        rc.map_generation = map_generation_;
+    }
+    return rc;
+}
+
 void VulkanGSTrainer::reset_rayguard_evidence_gpu() {
     rayguard_uids_.clear();
 }

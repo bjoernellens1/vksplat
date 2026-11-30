@@ -649,6 +649,23 @@ public:
     DecayOpacityStats decay_opacities_sparse(VulkanGSPipelineBuffers& buffers, const uint32_t* rows, size_t count,
                                              float delta_logit, float min_opacity = 1e-4f, bool reset_moments = true,
                                              bool respect_protected_states = true);
+    struct DecayByUidReceipt {
+        size_t proposed = 0;
+        size_t applied = 0;
+        size_t missing_uids = 0;
+        size_t skipped_protected = 0;
+        bool rejected_stale_generation = false;
+        uint64_t map_generation = 0;
+    };
+    DecayByUidReceipt decay_opacities_by_uid(
+        VulkanGSPipelineBuffers& buffers,
+        const uint64_t* uids,
+        size_t count,
+        uint64_t expected_map_generation,
+        float delta_logit,
+        float min_opacity = 1e-4f,
+        bool reset_moments = true,
+        bool respect_protected_states = true);
     // GPU-resident incremental RayGuard: syncs per-splat evidence by persistent `splat_uids`,
     // uploads only the HxW float32 depth map, projects all N splats on GPU (with inline 3x3
     // depth-edge veto, 5-point footprint protection, baseline + angular parallax), applies

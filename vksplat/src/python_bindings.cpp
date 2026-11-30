@@ -721,6 +721,29 @@ public:
         d["applied"] = st.applied;
         return d;
     }
+    py::dict decay_opacities_by_uid(
+        py::array_t<uint64_t, py::array::c_style | py::array::forcecast> uids,
+        uint64_t expected_map_generation,
+        float delta_logit = 2.5f,
+        float min_opacity = 1e-4f,
+        bool reset_moments = true,
+        bool respect_protected_states = true
+    ) {
+        size_t n = static_cast<size_t>(uids.size());
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        auto rc = trainer.decay_opacities_by_uid(
+            buffers, uids.data(), n, expected_map_generation,
+            delta_logit, min_opacity, reset_moments, respect_protected_states
+        );
+        py::dict d;
+        d["proposed"] = rc.proposed;
+        d["applied"] = rc.applied;
+        d["missing_uids"] = rc.missing_uids;
+        d["skipped_protected"] = rc.skipped_protected;
+        d["rejected_stale_generation"] = rc.rejected_stale_generation;
+        d["map_generation"] = rc.map_generation;
+        return d;
+    }
     py::array_t<uint64_t> get_splat_uids() {
         const auto& uids = trainer.get_splat_uids();
         return py::array_t<uint64_t>({uids.size()}, {sizeof(uint64_t)}, uids.data());
@@ -4605,6 +4628,11 @@ PYBIND11_MODULE(vksplat, m) {
         .def("decay_opacities_sparse", &VkSplat::decay_opacities_sparse,
              "GPU-resident sparse logit-space opacity decay for contradicted splats (deduplicates rows, validates parameters, protects unobserved/verified/locked states)",
              py::arg("rows"), py::arg("delta_logit") = 2.5f, py::arg("min_opacity") = 1e-4f,
+             py::arg("reset_moments") = true, py::arg("respect_protected_states") = true)
+        .def("decay_opacities_by_uid", &VkSplat::decay_opacities_by_uid,
+             "Atomic UID-resolved and map_generation-checked sparse logit-space opacity decay",
+             py::arg("uids"), py::arg("expected_map_generation"),
+             py::arg("delta_logit") = 2.5f, py::arg("min_opacity") = 1e-4f,
              py::arg("reset_moments") = true, py::arg("respect_protected_states") = true)
         .def("supports_imagined_protection", [](VkSplat&) { return true; }, "True when the optimizer and MCMC kernels keep IMAGINED (state 1) group geometry/opacity frozen")
         .def("set_sparse_backward", &VkSplat::set_sparse_backward,
