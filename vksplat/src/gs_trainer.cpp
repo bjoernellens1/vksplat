@@ -1286,21 +1286,32 @@ void VulkanGSTrainer::set_per_gaussian_param_masks(const uint32_t* masks, size_t
     HOST_GUARD;
     resizeDeviceBuffer(per_gaussian_param_masks_buf_, count);
     uploadDeviceSlice(per_gaussian_param_masks_buf_.deviceBuffer, 0, masks, count * sizeof(uint32_t));
+    per_gaussian_param_masks_host_.assign(masks, masks + count);
     per_gaussian_param_mask_count_ = count;
 }
 
 void VulkanGSTrainer::clear_per_gaussian_param_masks() {
     per_gaussian_param_mask_count_ = 0u;
+    per_gaussian_param_masks_host_.clear();
 }
 
 void VulkanGSTrainer::reset_work_elimination_counters() {
     DEVICE_GUARD;
     clearDeviceBuffer(work_elim_counters_buf_, 4u);
+    active_dispatch_steps_ = 0u;
+    active_dispatch_splats_total_ = 0u;
+    dense_dispatch_splats_total_ = 0u;
 }
 
 VulkanGSTrainer::WorkEliminationReceipt VulkanGSTrainer::get_work_elimination_receipt() {
     WorkEliminationReceipt out{};
     out.native_per_gaussian_mask_active = (per_gaussian_param_mask_count_ > 0u);
+    out.active_dispatch_steps = active_dispatch_steps_;
+    out.active_dispatch_splats_total = active_dispatch_splats_total_;
+    out.dense_dispatch_splats_total = dense_dispatch_splats_total_;
+    out.active_index_dispatch_active =
+        (use_active_index_dispatch_ && active_set_generation_ == map_generation_);
+    out.current_active_splat_count = out.active_index_dispatch_active ? active_splat_count_ : 0u;
     if (work_elim_counters_buf_.deviceBuffer.buffer == VK_NULL_HANDLE ||
         work_elim_counters_buf_.deviceSize() < 4u ||
         commandBatchInProgress) {
@@ -2971,6 +2982,11 @@ void VulkanGSTrainer::executeFusedProjectionBackwardOptimizerStep(
     const size_t dispatch_count = use_indirect_ago
         ? num_splats
         : (use_active_dispatch ? static_cast<size_t>(active_splat_count_) : num_splats);
+    dense_dispatch_splats_total_ += static_cast<uint64_t>(num_splats);
+    active_dispatch_splats_total_ += static_cast<uint64_t>(dispatch_count);
+    if (use_active_dispatch) {
+        ++active_dispatch_steps_;
+    }
 
     const bool depth_loss_active = (uniforms.depth_loss_scale > 0.0f &&
                                     buffers.v_depths.deviceBuffer.buffer != VK_NULL_HANDLE);
@@ -6202,7 +6218,14 @@ size_t VulkanGSTrainer::append_splats_preserving_optimizer(
     const size_t off_sst = off_gid + n_add * sizeof(int32_t);
     const size_t off_cid = off_sst + n_add * sizeof(uint32_t);
     const size_t cid_bytes = use_local_cell_credits_ ? n_add * sizeof(int32_t) : 0;
-    const size_t off_sh = off_cid + cid_bytes;
+    const bool preserve_active_idx =
+        use_active_index_dispatch_ && !use_ago_indirect_dispatch_ &&
+        (active_set_generation_ == map_generation_) &&
+        (static_cast<size_t>(active_splat_count_) <= old_n);
+    const uint32_t old_active_count = active_splat_count_;
+    const size_t off_act = off_cid + cid_bytes;
+    const size_t act_bytes = preserve_active_idx ? n_add * sizeof(uint32_t) : 0;
+    const size_t off_sh = off_act + act_bytes;
     const size_t sh_bytes = (new_sh_coeffs != nullptr) ? (sh_vec4 * 4 * sizeof(float)) : 0;
     const size_t staging_bytes = off_sh + sh_bytes;
 
@@ -6233,6 +6256,12 @@ size_t VulkanGSTrainer::append_splats_preserving_optimizer(
     std::memcpy(stage + off_sst, add_sst.data(), n_add * sizeof(uint32_t));
     if (use_local_cell_credits_)
         std::fill_n(reinterpret_cast<int32_t*>(stage + off_cid), n_add, -1);
+    if (preserve_active_idx) {
+        uint32_t* st_act = reinterpret_cast<uint32_t*>(stage + off_act);
+        for (size_t k = 0; k < n_add; ++k) {
+            st_act[k] = static_cast<uint32_t>(old_n + k);
+        }
+    }
 
     struct Vec4 { float v[4]; };
     std::vector<VkBufferCopy> sh_regions;
@@ -6302,6 +6331,8 @@ size_t VulkanGSTrainer::append_splats_preserving_optimizer(
     grow(buffers.splat_state, new_n, false);
     if (use_local_cell_credits_)
         grow(buffers.splat_cell_ids, new_n, false);
+    if (preserve_active_idx)
+        grow(active_indices_buf_, static_cast<size_t>(old_active_count) + n_add, false);
     if (!splat_anchors_host.empty())
         grow(buffers.splat_anchor, 8 * new_n, true);
     // optimizer moments and densification statistics of existing splats are preserved, new ones start at zero
@@ -6337,6 +6368,10 @@ size_t VulkanGSTrainer::append_splats_preserving_optimizer(
     if (use_local_cell_credits_) {
         VkBufferCopy region{off_cid, old_n * sizeof(int32_t), n_add * sizeof(int32_t)};
         vkCmdCopyBuffer(cb, src, buffers.splat_cell_ids.deviceBuffer.buffer, 1, &region);
+    }
+    if (preserve_active_idx) {
+        VkBufferCopy region{off_act, static_cast<size_t>(old_active_count) * sizeof(uint32_t), n_add * sizeof(uint32_t)};
+        vkCmdCopyBuffer(cb, src, active_indices_buf_.deviceBuffer.buffer, 1, &region);
     }
     if (!sh_regions.empty()) {
         vkCmdCopyBuffer(cb, src, buffers.sh_coeffs.deviceBuffer.buffer, (uint32_t)sh_regions.size(), sh_regions.data());
@@ -6374,6 +6409,11 @@ size_t VulkanGSTrainer::append_splats_preserving_optimizer(
     }
     buffers.num_splats = new_n;
     bumpMapGeneration();
+    if (preserve_active_idx) {
+        active_splat_count_ = static_cast<uint32_t>(static_cast<size_t>(old_active_count) + n_add);
+        use_active_index_dispatch_ = (new_n > 0 && static_cast<size_t>(active_splat_count_) < new_n);
+        active_set_generation_ = map_generation_;
+    }
 
     if (reallocated)
         counters.append_reallocs++;

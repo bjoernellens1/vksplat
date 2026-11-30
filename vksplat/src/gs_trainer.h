@@ -296,12 +296,18 @@ public:
         uint64_t skipped_grad_ops = 0u;
         uint64_t executed_grad_ops = 0u;
         bool native_per_gaussian_mask_active = false;
+        uint64_t active_dispatch_steps = 0u;
+        uint64_t active_dispatch_splats_total = 0u;
+        uint64_t dense_dispatch_splats_total = 0u;
+        bool active_index_dispatch_active = false;
+        uint32_t current_active_splat_count = 0u;
     };
     void set_per_gaussian_param_masks(const uint32_t* masks, size_t count);
     void clear_per_gaussian_param_masks();
     void reset_work_elimination_counters();
     bool has_per_gaussian_param_masks() const { return per_gaussian_param_mask_count_ > 0u; }
     size_t get_per_gaussian_param_mask_count() const { return per_gaussian_param_mask_count_; }
+    const std::vector<uint32_t>& get_per_gaussian_param_masks_host() const { return per_gaussian_param_masks_host_; }
     WorkEliminationReceipt get_work_elimination_receipt();
     int get_ago_last_step() const { return ago_last_step_; }
     void set_ago_last_step(int step) { ago_last_step_ = step; }
@@ -863,8 +869,12 @@ private:
 
     // Per-Gaussian parameter-permission bitmasks & GPU work-elimination counters
     Buffer<uint32_t> per_gaussian_param_masks_buf_;
+    std::vector<uint32_t> per_gaussian_param_masks_host_;
     size_t per_gaussian_param_mask_count_ = 0u;
     Buffer<uint32_t> work_elim_counters_buf_;  // [0]=skipped_adam, [1]=executed_adam, [2]=skipped_grad, [3]=executed_grad
+    uint64_t active_dispatch_steps_ = 0u;
+    uint64_t active_dispatch_splats_total_ = 0u;
+    uint64_t dense_dispatch_splats_total_ = 0u;
 
     // AGO-2 GPU-resident active-set compaction, 256-bin log-gain histogram, & summary buffers
     Buffer<uint32_t> ago_select_summary_buf_;

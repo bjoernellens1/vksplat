@@ -1444,29 +1444,91 @@ public:
     }
 
     void set_per_gaussian_param_masks(
-        py::array_t<uint32_t, py::array::c_style | py::array::forcecast> masks
+        py::array_t<uint32_t, py::array::c_style | py::array::forcecast> masks,
+        bool sync_active_indices = false
     ) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         auto info = masks.request();
         if (info.ndim != 1) {
             throw std::invalid_argument("per_gaussian_param_masks must be a 1D uint32 array");
         }
         const size_t count = static_cast<size_t>(info.shape[0]);
-        trainer.set_per_gaussian_param_masks(static_cast<const uint32_t*>(info.ptr), count);
+        const uint32_t* ptr = static_cast<const uint32_t*>(info.ptr);
+        trainer.set_per_gaussian_param_masks(ptr, count);
+        if (sync_active_indices) {
+            const size_t n_total = buffers.num_splats;
+            std::vector<uint32_t> active;
+            active.reserve(n_total);
+            const size_t n_masked = std::min(count, n_total);
+            for (size_t i = 0; i < n_masked; ++i) {
+                if (ptr[i] != 0u) {
+                    active.push_back(static_cast<uint32_t>(i));
+                }
+            }
+            for (size_t i = n_masked; i < n_total; ++i) {
+                active.push_back(static_cast<uint32_t>(i));
+            }
+            trainer.set_active_indices_gpu(active, n_total);
+        }
     }
 
-    void clear_per_gaussian_param_masks() {
+    void clear_per_gaussian_param_masks(bool clear_active_indices = false) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         trainer.clear_per_gaussian_param_masks();
+        if (clear_active_indices) {
+            trainer.invalidateActiveIndexDispatch();
+        }
+    }
+
+    py::dict set_active_indices(
+        py::array_t<uint32_t, py::array::c_style | py::array::forcecast> indices
+    ) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        auto info = indices.request();
+        if (info.ndim != 1) {
+            throw std::invalid_argument("active_indices must be a 1D uint32 array");
+        }
+        const size_t n_total = buffers.num_splats;
+        const size_t count = static_cast<size_t>(info.shape[0]);
+        const uint32_t* ptr = static_cast<const uint32_t*>(info.ptr);
+        std::vector<uint32_t> active(count);
+        for (size_t i = 0; i < count; ++i) {
+            if (static_cast<size_t>(ptr[i]) >= n_total) {
+                throw std::out_of_range("active_indices entry exceeds num_splats");
+            }
+            active[i] = ptr[i];
+        }
+        trainer.set_active_indices_gpu(active, n_total);
+        py::dict out;
+        out["total_splats"] = n_total;
+        out["active_splats"] = count;
+        out["active_fraction"] = (n_total > 0) ? (static_cast<double>(count) / static_cast<double>(n_total)) : 0.0;
+        out["gpu_active_buffer_bound"] = trainer.get_use_active_index_dispatch();
+        out["map_generation"] = trainer.get_map_generation();
+        out["active_set_generation"] = trainer.get_active_set_generation();
+        return out;
+    }
+
+    void clear_active_indices() {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        trainer.invalidateActiveIndexDispatch();
     }
 
     void reset_work_elimination_counters() {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         trainer.reset_work_elimination_counters();
     }
 
     py::dict get_work_elimination_receipt() {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         const auto r = trainer.get_work_elimination_receipt();
         const uint64_t total_adam = r.skipped_adam_ops + r.executed_adam_ops;
         const double skip_fraction =
             (total_adam > 0u) ? (static_cast<double>(r.skipped_adam_ops) / static_cast<double>(total_adam)) : 0.0;
+        const double active_dispatch_fraction =
+            (r.dense_dispatch_splats_total > 0u)
+                ? (static_cast<double>(r.active_dispatch_splats_total) / static_cast<double>(r.dense_dispatch_splats_total))
+                : 1.0;
         py::dict out;
         out["skipped_adam_ops"] = r.skipped_adam_ops;
         out["executed_adam_ops"] = r.executed_adam_ops;
@@ -1474,6 +1536,12 @@ public:
         out["executed_grad_ops"] = r.executed_grad_ops;
         out["skip_fraction"] = skip_fraction;
         out["native_per_gaussian_mask_active"] = r.native_per_gaussian_mask_active;
+        out["active_dispatch_steps"] = r.active_dispatch_steps;
+        out["active_dispatch_splats_total"] = r.active_dispatch_splats_total;
+        out["dense_dispatch_splats_total"] = r.dense_dispatch_splats_total;
+        out["active_dispatch_fraction"] = active_dispatch_fraction;
+        out["active_index_dispatch_active"] = r.active_index_dispatch_active;
+        out["current_active_splat_count"] = r.current_active_splat_count;
         return out;
     }
 
@@ -3681,10 +3749,12 @@ public:
     }
 
     py::dict compact_mode0_active_set() {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         const size_t n_total = buffers.num_splats;
         const auto& splat_sts = trainer.get_splat_states();
         const auto& gids = trainer.get_splat_group_ids();
         const auto& gstate = buffers.group_state;
+        const auto& pg_masks = trainer.get_per_gaussian_param_masks_host();
         const bool protect_locked = config.mcmc_protect_structural_groups || config.external_strategy_mode;
 
         std::vector<uint32_t> active_indices;
@@ -3701,6 +3771,8 @@ public:
             } else if (base_st == 4u || (raw_st != 0xFFFFFFFFu && (raw_st & 0x00040000u) != 0u)) {
                 frozen = true;
             } else if (base_st == 0xFFFFFFFFu && gs == 2u && protect_locked) {
+                frozen = true;
+            } else if (i < pg_masks.size() && pg_masks[i] == 0u) {
                 frozen = true;
             }
             if (frozen) {
@@ -4769,10 +4841,16 @@ PYBIND11_MODULE(vksplat, m) {
         .def("get_ago_param_mask", &VkSplat::get_ago_param_mask,
              "Return active AGO-L0 parameter-specific Adam update bitmask")
         .def("set_per_gaussian_param_masks", &VkSplat::set_per_gaussian_param_masks,
-             "Upload per-Gaussian parameter-permission bitmask uint32[N] (POS=1, SCALE=2, ROT=4, OPACITY=8, SH_DC=16, SH_REST=32)",
-             py::arg("masks"))
+             "Upload per-Gaussian parameter-permission bitmask uint32[N] (POS=1, SCALE=2, ROT=4, OPACITY=8, SH_DC=16, SH_REST=32); optionally sync compact active_indices",
+             py::arg("masks"), py::arg("sync_active_indices") = false)
         .def("clear_per_gaussian_param_masks", &VkSplat::clear_per_gaussian_param_masks,
-             "Disable per-Gaussian parameter-permission bitmasking (restores default full-mask path)")
+             "Disable per-Gaussian parameter-permission bitmasking (restores default full-mask path)",
+             py::arg("clear_active_indices") = false)
+        .def("set_active_indices", &VkSplat::set_active_indices,
+             "Upload compact active_indices uint32[K] for W31.5 active-set backward optimizer dispatch",
+             py::arg("indices"))
+        .def("clear_active_indices", &VkSplat::clear_active_indices,
+             "Disable compact active-set backward optimizer dispatch (restores dense dispatch)")
         .def("reset_work_elimination_counters", &VkSplat::reset_work_elimination_counters,
              "Zero device-side work-elimination GPU counters")
         .def("get_work_elimination_receipt", &VkSplat::get_work_elimination_receipt,
