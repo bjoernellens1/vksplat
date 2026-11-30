@@ -1491,18 +1491,24 @@ public:
         const size_t n_total = buffers.num_splats;
         const size_t count = static_cast<size_t>(info.shape[0]);
         const uint32_t* ptr = static_cast<const uint32_t*>(info.ptr);
-        std::vector<uint32_t> active(count);
+        std::vector<uint8_t> seen(n_total, 0u);
+        std::vector<uint32_t> active;
+        active.reserve(std::min(count, n_total));
         for (size_t i = 0; i < count; ++i) {
-            if (static_cast<size_t>(ptr[i]) >= n_total) {
+            const uint32_t idx = ptr[i];
+            if (static_cast<size_t>(idx) >= n_total) {
                 throw std::out_of_range("active_indices entry exceeds num_splats");
             }
-            active[i] = ptr[i];
+            if (!seen[idx]) {
+                seen[idx] = 1u;
+                active.push_back(idx);
+            }
         }
         trainer.set_active_indices_gpu(active, n_total);
         py::dict out;
         out["total_splats"] = n_total;
-        out["active_splats"] = count;
-        out["active_fraction"] = (n_total > 0) ? (static_cast<double>(count) / static_cast<double>(n_total)) : 0.0;
+        out["active_splats"] = active.size();
+        out["active_fraction"] = (n_total > 0) ? (static_cast<double>(active.size()) / static_cast<double>(n_total)) : 0.0;
         out["gpu_active_buffer_bound"] = trainer.get_use_active_index_dispatch();
         out["map_generation"] = trainer.get_map_generation();
         out["active_set_generation"] = trainer.get_active_set_generation();
