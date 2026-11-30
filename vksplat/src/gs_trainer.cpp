@@ -5368,6 +5368,79 @@ void VulkanGSTrainer::reanchor_splats_sparse(
     }
 }
 
+VulkanGSTrainer::ReanchorByUidReceipt VulkanGSTrainer::reanchor_splats_by_uid(
+    VulkanGSPipelineBuffers& buffers,
+    const uint64_t* uids,
+    uint64_t expected_map_generation,
+    const float* xyz,
+    const float* scales,
+    const float* quats,
+    const float* sh_dc,
+    const uint32_t* states,
+    size_t count
+) {
+    ReanchorByUidReceipt rc;
+    rc.proposed = count;
+    rc.map_generation = map_generation_;
+    if (count == 0 || buffers.num_splats == 0 || uids == nullptr)
+        return rc;
+    if (expected_map_generation != 0u && expected_map_generation != map_generation_) {
+        rc.rejected_stale_generation = true;
+        rc.missing_uids = count;
+        return rc;
+    }
+    const size_t n_live = std::min(static_cast<size_t>(buffers.num_splats), splat_uids.size());
+    std::unordered_map<uint64_t, uint32_t> uid_to_row;
+    uid_to_row.reserve(n_live);
+    for (size_t r = 0; r < n_live; ++r) {
+        if (splat_uids[r] != 0u)
+            uid_to_row[splat_uids[r]] = static_cast<uint32_t>(r);
+    }
+    std::vector<uint32_t> rows;
+    std::vector<float> r_xyz;
+    std::vector<float> r_scales;
+    std::vector<float> r_quats;
+    std::vector<float> r_dc;
+    std::vector<uint32_t> r_states;
+    rows.reserve(count);
+    r_xyz.reserve(3 * count);
+    r_scales.reserve(3 * count);
+    r_quats.reserve(4 * count);
+    if (sh_dc != nullptr) r_dc.reserve(3 * count);
+    if (states != nullptr) r_states.reserve(count);
+
+    for (size_t k = 0; k < count; ++k) {
+        auto it = uid_to_row.find(uids[k]);
+        if (it == uid_to_row.end()) {
+            rc.missing_uids++;
+            continue;
+        }
+        rows.push_back(it->second);
+        r_xyz.insert(r_xyz.end(), xyz + 3 * k, xyz + 3 * k + 3);
+        r_scales.insert(r_scales.end(), scales + 3 * k, scales + 3 * k + 3);
+        r_quats.insert(r_quats.end(), quats + 4 * k, quats + 4 * k + 4);
+        if (sh_dc != nullptr)
+            r_dc.insert(r_dc.end(), sh_dc + 3 * k, sh_dc + 3 * k + 3);
+        if (states != nullptr)
+            r_states.push_back(states[k]);
+    }
+    if (!rows.empty()) {
+        reanchor_splats_sparse(
+            buffers,
+            rows.data(),
+            r_xyz.data(),
+            r_scales.data(),
+            r_quats.data(),
+            sh_dc != nullptr ? r_dc.data() : nullptr,
+            states != nullptr ? r_states.data() : nullptr,
+            rows.size()
+        );
+        rc.applied = rows.size();
+        rc.map_generation = map_generation_;
+    }
+    return rc;
+}
+
 VulkanGSTrainer::DecayOpacityStats VulkanGSTrainer::decay_opacities_sparse(
     VulkanGSPipelineBuffers& buffers,
     const uint32_t* rows,

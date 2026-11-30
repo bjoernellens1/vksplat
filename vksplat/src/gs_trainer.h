@@ -619,6 +619,19 @@ public:
     void reanchor_splats_sparse(VulkanGSPipelineBuffers& buffers, const uint32_t* rows,
                                 const float* xyz, const float* scales, const float* quats,
                                 const float* sh_dc, const uint32_t* states, size_t count);
+    struct ReanchorByUidReceipt {
+        size_t proposed = 0;
+        size_t applied = 0;
+        size_t missing_uids = 0;
+        bool rejected_stale_generation = false;
+        uint64_t map_generation = 0;
+    };
+    ReanchorByUidReceipt reanchor_splats_by_uid(
+        VulkanGSPipelineBuffers& buffers,
+        const uint64_t* uids,
+        uint64_t expected_map_generation,
+        const float* xyz, const float* scales, const float* quats,
+        const float* sh_dc, const uint32_t* states, size_t count);
     struct DecayOpacityStats {
         size_t proposed = 0;
         size_t deduped = 0;

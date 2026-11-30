@@ -676,6 +676,33 @@ public:
         std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         trainer.reanchor_splats_sparse(buffers, rows.data(), xyz.data(), scales.data(), quats.data(), dc_ptr, st_ptr, n);
     }
+    py::dict reanchor_splats_by_uid(
+        py::array_t<uint64_t, py::array::c_style | py::array::forcecast> uids,
+        uint64_t expected_map_generation,
+        py::array_t<float, py::array::c_style | py::array::forcecast> xyz,
+        py::array_t<float, py::array::c_style | py::array::forcecast> scales,
+        py::array_t<float, py::array::c_style | py::array::forcecast> quats,
+        py::array_t<float, py::array::c_style | py::array::forcecast> sh_dc,
+        py::array_t<uint32_t, py::array::c_style | py::array::forcecast> states
+    ) {
+        size_t n = static_cast<size_t>(uids.size());
+        if (n > 0 && ((size_t)xyz.size() != 3 * n || (size_t)scales.size() != 3 * n || (size_t)quats.size() != 4 * n))
+            throw std::invalid_argument("reanchor_splats_by_uid expects xyz(R,3), scales(R,3), quats(R,4)");
+        const float* dc_ptr = (sh_dc.size() == (py::ssize_t)(3 * n)) ? sh_dc.data() : nullptr;
+        const uint32_t* st_ptr = (states.size() == (py::ssize_t)n) ? states.data() : nullptr;
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        auto rc = trainer.reanchor_splats_by_uid(
+            buffers, uids.data(), expected_map_generation,
+            xyz.data(), scales.data(), quats.data(), dc_ptr, st_ptr, n
+        );
+        py::dict d;
+        d["proposed"] = rc.proposed;
+        d["applied"] = rc.applied;
+        d["missing_uids"] = rc.missing_uids;
+        d["rejected_stale_generation"] = rc.rejected_stale_generation;
+        d["map_generation"] = rc.map_generation;
+        return d;
+    }
     py::dict decay_opacities_sparse(
         py::array_t<uint32_t, py::array::c_style | py::array::forcecast> rows,
         float delta_logit,
@@ -4572,6 +4599,9 @@ PYBIND11_MODULE(vksplat, m) {
         .def("get_splat_anchors", &VkSplat::get_splat_anchors, "Read back per-splat (N, 8) normalized anchors")
         .def("reanchor_splats_sparse", &VkSplat::reanchor_splats_sparse, "Pre-step sparse re-anchoring of observed structural surfels onto measured depth + RGB",
              py::arg("rows"), py::arg("xyz_norm"), py::arg("scales_norm"), py::arg("quats_norm"), py::arg("sh_dc"), py::arg("states"))
+        .def("reanchor_splats_by_uid", &VkSplat::reanchor_splats_by_uid,
+             "Atomic UID-resolved and map_generation-checked sparse re-anchoring (zero displacement on non-targeted UIDs)",
+             py::arg("uids"), py::arg("expected_map_generation"), py::arg("xyz_norm"), py::arg("scales_norm"), py::arg("quats_norm"), py::arg("sh_dc"), py::arg("states"))
         .def("decay_opacities_sparse", &VkSplat::decay_opacities_sparse,
              "GPU-resident sparse logit-space opacity decay for contradicted splats (deduplicates rows, validates parameters, protects unobserved/verified/locked states)",
              py::arg("rows"), py::arg("delta_logit") = 2.5f, py::arg("min_opacity") = 1e-4f,
