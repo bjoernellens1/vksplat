@@ -1,8 +1,11 @@
 #include "perf_timer.h"
 
+#include <mutex>
 #include <stack>
 
 namespace PerfTimer {
+
+static std::mutex g_perf_timer_mutex;
 
 // names of train stages as strings
 #define _(name) #name ,
@@ -69,6 +72,7 @@ void hostToc() {
 
 template<TrainStage stage>
 Timer<stage>::Timer(VulkanGSPipeline *module) : module(module) {
+    std::lock_guard<std::mutex> lock(g_perf_timer_mutex);
     then = std::chrono::high_resolution_clock::now();
     constexpr bool kScheduling = stage >= _RasterizeBackwardScheduling_PerPixel && stage < _RasterizeBackwardScheduling_N;
     if ((kScheduling || !module->timestamp_scheduling_only) && module->writeTimestamp(1)) {
@@ -79,6 +83,7 @@ Timer<stage>::Timer(VulkanGSPipeline *module) : module(module) {
 
 template<TrainStage stage>
 Timer<stage>::~Timer() {
+    std::lock_guard<std::mutex> lock(g_perf_timer_mutex);
     // untimed stages of batched steps are not counted either, so total_time / count stays a per-step mean
     if (stamped || !module->timestamp_scheduling_only) {
         PerfTimer::stages[int(stage)].count += 1;
@@ -91,7 +96,7 @@ Timer<stage>::~Timer() {
 }
 
 void pushMarker(VulkanGSPipeline *module) {
-
+    std::lock_guard<std::mutex> lock(g_perf_timer_mutex);
     if (!module->writeTimestamp(-1))
         _THROW_ERROR("Failed to write exit timestamp in pushMarker");
     
@@ -109,6 +114,7 @@ void pushMarker(VulkanGSPipeline *module) {
 }
 
 void popMarkers(VulkanGSPipeline *module) {
+    std::lock_guard<std::mutex> lock(g_perf_timer_mutex);
     while (!pushedMarks.empty()) {
         auto stage = pushedMarks.back();
         pushedMarks.pop_back();
@@ -121,13 +127,13 @@ void popMarkers(VulkanGSPipeline *module) {
 }
 
 std::vector<std::pair<size_t, double>> update(std::vector<double> times) {
-    if (times.size() != marks.size())
-        _THROW_ERROR(
-            "Number of timestamps (" + std::to_string(times.size()) +
-            ") and number of marks (" + std::to_string(marks.size()) +
-            ") mismatch in batch time update"
-        );
+    std::lock_guard<std::mutex> lock(g_perf_timer_mutex);
     std::vector<std::pair<size_t, double>> results(TrainStage::END, {0, 0.0});
+    if (times.size() != marks.size()) {
+        marks.clear();
+        pushedMarks.clear();
+        return results;
+    }
     std::vector<std::pair<TrainStage, double>> stack;
     for (size_t i = 0; i < times.size(); i++) {
         auto [stage, delta] = marks[i];

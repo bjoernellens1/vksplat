@@ -10,9 +10,14 @@
 #include "ago/core/rust_control_plane_ffi.h"
 #endif
 
+#include <algorithm>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <fstream>
 #include <memory>
+#include <mutex>
+#include <thread>
 #ifdef __linux__
 #include <unistd.h>
 #endif
@@ -44,6 +49,33 @@ public:
     size_t last_isects = 0;  // intersection count of the last gated step (sizes the next batch)
     const _VulkanBuffer* current_train_depth_buf = nullptr;  // active frame's depth+weight GPU buffer when D1 depth loss is enabled
 
+    // Component 5: Dedicated C++ Vulkan background optimizer thread + bounded slot ring buffer.
+    // Lock order invariant (deadlock-free):
+    //   - NEVER acquire `vk_queue_mutex_` while holding `async_opt_mutex_`.
+    //   - The worker thread NEVER acquires the Python GIL.
+    //   - `vk_queue_mutex_` is recursive so nested VkSplat helpers never self-deadlock.
+    mutable std::recursive_mutex vk_queue_mutex_;
+    std::mutex async_opt_mutex_;
+    std::condition_variable async_opt_cv_;
+    std::condition_variable async_opt_drained_cv_;
+    std::thread async_opt_thread_;
+    std::deque<int> async_opt_queue_;
+    bool async_opt_running_ = false;
+    bool async_opt_stop_requested_ = false;
+    bool async_opt_in_flight_ = false;
+    size_t async_opt_max_queue_size_ = 256u;
+    size_t async_opt_batch_size_ = 2u;
+    int async_opt_next_step_ = 0;
+    uint64_t async_opt_completed_steps_ = 0u;
+    uint64_t async_opt_dropped_slots_ = 0u;
+    double async_opt_last_loss_ = 0.0;
+    double async_opt_total_step_ms_ = 0.0;
+    std::string async_opt_last_error_;
+
+    ~VkSplat() {
+        stop_async_opt_worker();
+    }
+
     template<typename Ti, typename To, bool on_device=true>
     py::array_t<To> buffer_to_array(
         Buffer<Ti> &buffer,
@@ -53,6 +85,7 @@ public:
         size_t n1_actual=(size_t)-1,
         size_t n1_offset=(size_t)0
     ) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         if (on_device)
             trainer.copyFromDevice(buffer);
         if (reorder == "sh")
@@ -114,6 +147,7 @@ public:
         py::array_t<T> array,
         Buffer<T> &buffer
     ) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         auto array_buf = array.request();
         buffer.assign((T*)(array_buf.ptr), (T*)(array_buf.ptr) + array_buf.size);
         trainer.copyToDevice(buffer);
@@ -478,6 +512,7 @@ public:
         trainer.reset_anchored_snapshot(new_num_anchored);
     }
     void set_splat_group_ids(py::array_t<int32_t> gids_arr) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         auto buf = gids_arr.request();
         std::vector<int32_t> vec((int32_t*)buf.ptr, (int32_t*)buf.ptr + buf.size);
         trainer.set_splat_group_ids(vec);
@@ -488,15 +523,18 @@ public:
         trainer.syncGroupStateSize(buffers, vec.data(), vec.size());
     }
     void set_group_state(int32_t group_id, uint32_t state) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         trainer.set_group_state(buffers, group_id, state);
     }
     void set_group_states(py::array_t<int32_t, py::array::c_style | py::array::forcecast> gids,
                           py::array_t<uint32_t, py::array::c_style | py::array::forcecast> states) {
         if (gids.size() != states.size())
             throw std::invalid_argument("group_ids and states must have the same length");
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         trainer.set_group_states(buffers, gids.data(), states.data(), static_cast<size_t>(gids.size()));
     }
     void ago_set_group_render_excluded(int32_t group_id, bool excluded) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         trainer.ago_set_group_render_excluded(buffers, group_id, excluded);
     }
     py::array_t<uint32_t> get_splat_states() {
@@ -511,6 +549,7 @@ public:
         return py::array_t<uint32_t>({out.size()}, {sizeof(uint32_t)}, out.data());
     }
     void set_splat_states(py::array_t<uint32_t, py::array::c_style | py::array::forcecast> states_arr) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         auto buf = states_arr.request();
         std::vector<uint32_t> vec((uint32_t*)buf.ptr, (uint32_t*)buf.ptr + buf.size);
         trainer.set_splat_states_vec(vec);
@@ -525,6 +564,7 @@ public:
     ) {
         if (rows.size() != states.size())
             throw std::invalid_argument("rows and states must have the same length");
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         trainer.set_splat_states_sparse(buffers, rows.data(), states.data(), static_cast<size_t>(rows.size()));
     }
     void set_splat_surfel_2d_mask(py::array_t<uint8_t, py::array::c_style | py::array::forcecast> mask_arr) {
@@ -633,6 +673,7 @@ public:
             throw std::invalid_argument("reanchor_splats_sparse expects xyz(R,3), scales(R,3), quats(R,4)");
         const float* dc_ptr = (sh_dc.size() == (py::ssize_t)(3 * n)) ? sh_dc.data() : nullptr;
         const uint32_t* st_ptr = (states.size() == (py::ssize_t)n) ? states.data() : nullptr;
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         trainer.reanchor_splats_sparse(buffers, rows.data(), xyz.data(), scales.data(), quats.data(), dc_ptr, st_ptr, n);
     }
     py::dict decay_opacities_sparse(
@@ -643,6 +684,7 @@ public:
         bool respect_protected_states = true
     ) {
         size_t n = static_cast<size_t>(rows.size());
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         auto st = trainer.decay_opacities_sparse(buffers, rows.data(), n, delta_logit, min_opacity, reset_moments, respect_protected_states);
         py::dict d;
         d["proposed"] = st.proposed;
@@ -683,6 +725,7 @@ public:
             throw std::invalid_argument("observe_and_apply_rayguard_gpu: n2c_3x4 must have 12 floats");
         if (cam_o_norm.size() != 3)
             throw std::invalid_argument("observe_and_apply_rayguard_gpu: cam_o_norm must have 3 floats");
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         auto st = trainer.observe_and_apply_rayguard_gpu(
             buffers,
             static_cast<const float*>(dbuf.ptr),
@@ -722,6 +765,7 @@ public:
     void force_backward_variant(int impl) { trainer.forceBackwardImpl(impl); }
     std::vector<int> backward_variants() { return trainer.backwardImplCandidates(); }
     void clamp_scales(float max_scale, float tangent_cap) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         trainer.clamp_scales(buffers, max_scale, tangent_cap);
     }
     void update_group_sparse(int32_t group_id,
@@ -731,19 +775,23 @@ public:
         const size_t n = static_cast<size_t>(xyz.size()) / 3;
         if (xyz.size() != (py::ssize_t)(3 * n) || scales.size() != (py::ssize_t)(3 * n) || quats.size() != (py::ssize_t)(4 * n))
             throw std::invalid_argument("update_group_sparse expects xyz (n,3), scales (n,3), quats (n,4)");
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         trainer.update_group_sparse(buffers, group_id, xyz.data(), scales.data(), quats.data(), n);
     }
     py::array_t<int32_t> compact_retracted() {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         std::vector<int32_t> index_map = trainer.compact_retracted(buffers);
         return py::array_t<int32_t>({index_map.size()}, {sizeof(int32_t)}, index_map.data());
     }
     void retract_group_sparse(int32_t group_id) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         trainer.retract_group_sparse(buffers, group_id);
     }
 
     void set_sh_coeffs_reordered(
         py::array_t<float, py::array::c_style | py::array::forcecast> sh_logical
     ) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         auto sh_buf = sh_logical.request();
         if (sh_buf.ndim != 3 || (size_t)sh_buf.shape[0] != buffers.num_splats ||
             sh_buf.shape[1] != 16 || sh_buf.shape[2] != 3) {
@@ -762,6 +810,7 @@ public:
     }
 
     py::array_t<float> get_sh_dc() {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         size_t n = buffers.num_splats;
         py::array_t<float> out({(py::ssize_t)n, (py::ssize_t)3});
         if (n == 0)
@@ -809,10 +858,12 @@ public:
     }
 
     void clear_train_frames() {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         trainer.clear_train_images();
     }
 
     void clear_val_frames() {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         trainer.clear_val_images();
     }
 
@@ -845,6 +896,7 @@ public:
         if (pose_buf.ndim != 2 || pose_buf.shape[0] != 4 || pose_buf.shape[1] != 4)
             throw std::runtime_error("c2w_world must be (4, 4) float32 array");
         py::gil_scoped_release release;  // the staging memcpy runs without the GIL
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         return trainer.append_train_image_from_memory(
             image_name, rgba_ptr, h, w, fx, fy, cx, cy, static_cast<const float*>(pose_buf.ptr)
         );
@@ -878,6 +930,8 @@ public:
         auto pose_buf = c2w_world.request();
         if (pose_buf.ndim != 2 || pose_buf.shape[0] != 4 || pose_buf.shape[1] != 4)
             throw std::runtime_error("c2w_world must be (4, 4) float32 array");
+        py::gil_scoped_release release;
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         return trainer.append_val_image_from_memory(
             image_name, rgba_ptr, h, w, fx, fy, cx, cy, static_cast<const float*>(pose_buf.ptr)
         );
@@ -913,6 +967,7 @@ public:
         if (pose_buf.ndim != 2 || pose_buf.shape[0] != 4 || pose_buf.shape[1] != 4)
             throw std::runtime_error("c2w_world must be (4, 4) float32 array");
         py::gil_scoped_release release;  // the staging memcpy runs without the GIL
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         trainer.replace_train_image_from_memory(
             train_idx, image_name, rgba_ptr, h, w, fx, fy, cx, cy, static_cast<const float*>(pose_buf.ptr)
         );
@@ -954,6 +1009,8 @@ public:
             if ((size_t)st_arr.size() == n_add)
                 st_ptr = st_arr.data();
         }
+        py::gil_scoped_release release;
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         return trainer.append_splats_preserving_optimizer(
             buffers,
             static_cast<const float*>(xyz_buf.ptr),
@@ -1200,6 +1257,7 @@ public:
         float newborn_warmup_steps = 2.0f,
         bool exclude_frozen = true
     ) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         const auto s = trainer.select_ago_active_set_gpu(
             config, buffers, gain_threshold, newborn_warmup_steps, exclude_frozen
         );
@@ -1211,6 +1269,7 @@ public:
         float newborn_warmup_steps = 2.0f,
         bool exclude_frozen = true
     ) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         const auto s = trainer.select_ago_adaptive_active_set_gpu(
             config, buffers, target_gain_ratio, newborn_warmup_steps, exclude_frozen
         );
@@ -1222,6 +1281,7 @@ public:
         float newborn_warmup_steps = 10.0f,
         bool exclude_frozen = true
     ) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         const auto s = trainer.select_ago_exact_k_gpu(
             config, buffers, target_fraction, newborn_warmup_steps, exclude_frozen
         );
@@ -1236,6 +1296,7 @@ public:
         uint32_t selection_mode = 0u,
         float budget_cost_units = 0.0f
     ) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         trainer.select_ago_active_set_gpu_async(
             config, buffers, target_fraction, newborn_warmup_steps, exclude_frozen,
             max_budget_splats, selection_mode, budget_cost_units
@@ -1249,6 +1310,7 @@ public:
         float merge_scale_thresh = 0.002f,
         float newborn_warmup_steps = 10.0f
     ) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         static const char* kOpNames[6] = {
             "REFINE_GEOM", "REFINE_APP", "SPLIT", "BIRTH", "MERGE_PRUNE", "CORRECTION"
         };
@@ -1369,14 +1431,17 @@ public:
         vksplat::ago::OperationType op,
         int32_t group_id = -1
     ) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         return trainer.ago_execute_external_op(config, buffers, op, group_id);
     }
 
     uint64_t ago_offload_snapshot_to_ram(bool evict_gpu = false) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         return trainer.ago_offload_snapshot_to_ram(buffers, evict_gpu);
     }
 
     bool ago_restore_snapshot_from_ram(uint64_t snapshot_id) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         return trainer.ago_restore_snapshot_from_ram(buffers, snapshot_id);
     }
 
@@ -1942,7 +2007,11 @@ public:
             }
             w_ptr = static_cast<const float*>(w_buf.ptr);
         }
-        trainer.set_train_depth(frame_idx, static_cast<const float*>(d_buf.ptr), w_ptr, h, w);
+        {
+            py::gil_scoped_release release;
+            std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+            trainer.set_train_depth(frame_idx, static_cast<const float*>(d_buf.ptr), w_ptr, h, w);
+        }
     }
 
     void set_train_depth_u16_mm(
@@ -1955,10 +2024,13 @@ public:
         }
         const int h = static_cast<int>(d_buf.shape[0]);
         const int w = static_cast<int>(d_buf.shape[1]);
+        py::gil_scoped_release release;
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         trainer.set_train_depth_u16_mm(frame_idx, static_cast<const uint16_t*>(d_buf.ptr), h, w);
     }
 
     void clear_train_depths() {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         current_train_depth_buf = nullptr;
         trainer.clear_train_depths();
     }
@@ -1973,6 +2045,7 @@ public:
 
     // Explicit optimization active-set API (independent of evidence-based freezing)
     void set_active_set(py::array_t<int64_t, py::array::c_style | py::array::forcecast> indices) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         auto buf = indices.request();
         if (buf.ndim != 1) {
             throw std::invalid_argument("set_active_set: indices must be a 1D integer array");
@@ -2001,10 +2074,12 @@ public:
     }
 
     void clear_active_set() {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         trainer.invalidateActiveIndexDispatch();
     }
 
     py::array_t<uint32_t> get_active_set() {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         std::vector<uint32_t> active = trainer.get_active_indices_host();
         return py::array_t<uint32_t>(
             {static_cast<py::ssize_t>(active.size())},
@@ -2867,7 +2942,7 @@ public:
         }
     }
 
-    void train_steps(const std::vector<int>& indices, int first_step) {
+    void train_steps_unlocked(const std::vector<int>& indices, int first_step) {
         if (config.sparse_tile_quantile > 0.0f && !indices.empty()) {
             size_t tiles = 0;
             for (int idx : indices)
@@ -2891,8 +2966,201 @@ public:
         }
     }
 
+    void train_steps(const std::vector<int>& indices, int first_step) {
+        {
+            std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+            train_steps_unlocked(indices, first_step);
+        }
+        if (!indices.empty()) {
+            std::lock_guard<std::mutex> lock(async_opt_mutex_);
+            const int end_step = first_step + static_cast<int>(indices.size());
+            if (end_step > async_opt_next_step_) {
+                async_opt_next_step_ = end_step;
+            }
+        }
+    }
+
     void train_step(size_t train_idx, int step) {
         train_steps({(int)train_idx}, step);
+    }
+
+    // Component 5: Dedicated C++ Vulkan background optimizer worker loop
+    void async_opt_worker_loop() {
+        std::vector<int> batch;
+        batch.reserve(8);
+        std::vector<int> valid_batch;
+        valid_batch.reserve(8);
+
+        while (true) {
+            batch.clear();
+            int batch_first_step = 0;
+            {
+                std::unique_lock<std::mutex> lock(async_opt_mutex_);
+                async_opt_cv_.wait(lock, [this]() {
+                    return async_opt_stop_requested_ || !async_opt_queue_.empty();
+                });
+                if (async_opt_stop_requested_) {
+                    async_opt_queue_.clear();
+                    async_opt_in_flight_ = false;
+                    async_opt_drained_cv_.notify_all();
+                    break;
+                }
+                const size_t n_take = std::min(async_opt_batch_size_, async_opt_queue_.size());
+                for (size_t i = 0; i < n_take; ++i) {
+                    batch.push_back(async_opt_queue_.front());
+                    async_opt_queue_.pop_front();
+                }
+                batch_first_step = async_opt_next_step_;
+                async_opt_in_flight_ = true;
+            }
+
+            size_t executed = 0u;
+            double elapsed_ms = 0.0;
+            std::string step_error;
+            try {
+                std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+                const size_t n_train = trainer.num_train();
+                if (n_train > 0u && buffers.num_splats > 0u) {
+                    valid_batch.clear();
+                    for (int slot : batch) {
+                        if (slot >= 0 && static_cast<size_t>(slot) < n_train) {
+                            valid_batch.push_back(slot);
+                        }
+                    }
+                    if (!valid_batch.empty()) {
+                        const auto t0 = std::chrono::steady_clock::now();
+                        train_steps_unlocked(valid_batch, batch_first_step);
+                        const auto t1 = std::chrono::steady_clock::now();
+                        elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                        executed = valid_batch.size();
+                    }
+                }
+            } catch (const std::exception& e) {
+                step_error = e.what();
+            } catch (...) {
+                step_error = "unknown C++ exception in async_opt_worker_loop";
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(async_opt_mutex_);
+                if (executed > 0u) {
+                    async_opt_completed_steps_ += executed;
+                    async_opt_next_step_ = batch_first_step + static_cast<int>(executed);
+                    async_opt_total_step_ms_ += elapsed_ms;
+                }
+                if (!step_error.empty()) {
+                    async_opt_last_error_ = step_error;
+                }
+                async_opt_in_flight_ = false;
+                if (async_opt_queue_.empty()) {
+                    async_opt_drained_cv_.notify_all();
+                }
+            }
+        }
+    }
+
+    void start_async_opt_worker(int initial_step = -1, size_t max_queue_size = 256u, size_t batch_size = 2u) {
+        std::lock_guard<std::mutex> lock(async_opt_mutex_);
+        if (async_opt_running_) {
+            return;
+        }
+        async_opt_max_queue_size_ = std::max<size_t>(1u, max_queue_size);
+        async_opt_batch_size_ = std::clamp<size_t>(batch_size, 1u, static_cast<size_t>(VulkanGSTrainer::kGateMaxSteps));
+        if (initial_step >= 0) {
+            async_opt_next_step_ = initial_step;
+        }
+        async_opt_stop_requested_ = false;
+        async_opt_in_flight_ = false;
+        async_opt_last_error_.clear();
+        async_opt_running_ = true;
+        async_opt_thread_ = std::thread(&VkSplat::async_opt_worker_loop, this);
+    }
+
+    void stop_async_opt_worker() {
+        std::thread worker_to_join;
+        {
+            std::lock_guard<std::mutex> lock(async_opt_mutex_);
+            if (!async_opt_running_ && !async_opt_thread_.joinable()) {
+                return;
+            }
+            async_opt_stop_requested_ = true;
+            async_opt_cv_.notify_all();
+            worker_to_join = std::move(async_opt_thread_);
+        }
+        if (worker_to_join.joinable()) {
+            worker_to_join.join();
+        }
+        {
+            std::lock_guard<std::mutex> lock(async_opt_mutex_);
+            async_opt_running_ = false;
+            async_opt_stop_requested_ = false;
+            async_opt_in_flight_ = false;
+            async_opt_queue_.clear();
+            async_opt_drained_cv_.notify_all();
+        }
+    }
+
+    void enqueue_opt_slots(const std::vector<int>& slots, int start_step = -1) {
+        if (slots.empty()) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(async_opt_mutex_);
+            if (start_step >= 0 && async_opt_queue_.empty() && !async_opt_in_flight_) {
+                async_opt_next_step_ = start_step;
+            }
+            const size_t cap = std::max<size_t>(1u, async_opt_max_queue_size_);
+            for (int slot : slots) {
+                while (async_opt_queue_.size() >= cap) {
+                    async_opt_queue_.pop_front();
+                    ++async_opt_dropped_slots_;
+                }
+                async_opt_queue_.push_back(slot);
+            }
+        }
+        async_opt_cv_.notify_one();
+    }
+
+    void flush_async_opt_worker() {
+        std::unique_lock<std::mutex> lock(async_opt_mutex_);
+        async_opt_drained_cv_.wait(lock, [this]() {
+            return (!async_opt_running_) || (async_opt_queue_.empty() && !async_opt_in_flight_);
+        });
+    }
+
+    py::dict get_async_opt_stats() {
+        bool running = false;
+        bool in_flight = false;
+        uint64_t completed = 0u;
+        size_t queued = 0u;
+        uint64_t dropped = 0u;
+        double last_loss = 0.0;
+        double total_step_ms = 0.0;
+        int next_step = 0;
+        std::string last_error;
+        {
+            std::lock_guard<std::mutex> lock(async_opt_mutex_);
+            running = async_opt_running_;
+            in_flight = async_opt_in_flight_;
+            completed = async_opt_completed_steps_;
+            queued = async_opt_queue_.size();
+            dropped = async_opt_dropped_slots_;
+            last_loss = async_opt_last_loss_;
+            total_step_ms = async_opt_total_step_ms_;
+            next_step = async_opt_next_step_;
+            last_error = async_opt_last_error_;
+        }
+        py::dict d;
+        d["worker_running"] = running;
+        d["completed_steps"] = completed;
+        d["queued_slots"] = queued;
+        d["dropped_slots"] = dropped;
+        d["last_loss"] = last_loss;
+        d["avg_step_ms"] = (completed > 0u) ? (total_step_ms / static_cast<double>(completed)) : 0.0;
+        d["in_flight"] = in_flight;
+        d["next_step"] = next_step;
+        d["last_error"] = last_error;
+        return d;
     }
 
     // P11-A (S3): Multi-batch autonomous GPU envelope executing AGO selection + bounded
@@ -2906,6 +3174,7 @@ public:
         float newborn_warmup_steps = 10.0f,
         bool exclude_frozen = true
     ) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         const size_t n_req = std::min<size_t>(frame_indices.size(), VulkanGSTrainer::kGateMaxSteps);
         const uint32_t selection_mode = (std::isfinite(budget_cost_units) && budget_cost_units > 0.0f) ? 1u : 0u;
         const float target_fraction = (selection_mode == 1u) ? 1.0f : 1.0f;
@@ -3039,16 +3308,19 @@ public:
     }
 
     void render_train(size_t idx) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         trainer.get_train_camera(idx, uniforms);
         forward();
     }
 
     void render_val(size_t idx) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         trainer.get_val_camera(idx, uniforms);
         forward();
     }
 
     py::dict forward_rgbd_dict() {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         const size_t h = uniforms.image_height;
         const size_t w = uniforms.image_width;
         const size_t num_pixels = h * w;
@@ -3104,6 +3376,7 @@ public:
     }
 
     py::dict render_val_depth(size_t idx) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         if (idx >= trainer.num_val()) {
             throw std::out_of_range("render_val_depth: val index out of range");
         }
@@ -3251,6 +3524,7 @@ public:
         if (width <= 0 || height <= 0) {
             throw std::invalid_argument("render_pose_rgbd: width and height must be positive");
         }
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         trainer.pose_to_uniforms(height, width, fx, fy, cx, cy, static_cast<const float*>(buf.ptr), uniforms);
         return forward_rgbd_dict();
     }
@@ -3684,32 +3958,37 @@ public:
             }
         }
 
-        auto res = trainer.append_and_init_surfels_vulkan(
-            buffers,
-            mptr,
-            normals_ptr,
-            xyz_norm.data(),
-            static_cast<const float*>(sbuf.ptr),
-            static_cast<const float*>(qbuf.ptr),
-            static_cast<const float*>(obuf.ptr),
-            gid_ptr,
-            st_ptr,
-            fallback_vec.data(),
-            n_add,
-            n_views > 0 ? static_cast<const uint8_t*>(rbuf.ptr) : nullptr,
-            n_views,
-            h_rgb,
-            w_rgb,
-            rgb_ch,
-            n_views > 0 ? static_cast<const float*>(dbuf.ptr) : nullptr,
-            h_d,
-            w_d,
-            n_views > 0 ? view_params.data() : nullptr,
-            sh_degree,
-            sh_reg,
-            depth_tol,
-            min_cos_angle
-        );
+        VulkanGSTrainer::AppendAndInitSurfelsResult res;
+        {
+            py::gil_scoped_release release;
+            std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+            res = trainer.append_and_init_surfels_vulkan(
+                buffers,
+                mptr,
+                normals_ptr,
+                xyz_norm.data(),
+                static_cast<const float*>(sbuf.ptr),
+                static_cast<const float*>(qbuf.ptr),
+                static_cast<const float*>(obuf.ptr),
+                gid_ptr,
+                st_ptr,
+                fallback_vec.data(),
+                n_add,
+                n_views > 0 ? static_cast<const uint8_t*>(rbuf.ptr) : nullptr,
+                n_views,
+                h_rgb,
+                w_rgb,
+                rgb_ch,
+                n_views > 0 ? static_cast<const float*>(dbuf.ptr) : nullptr,
+                h_d,
+                w_d,
+                n_views > 0 ? view_params.data() : nullptr,
+                sh_degree,
+                sh_reg,
+                depth_tol,
+                min_cos_angle
+            );
+        }
 
         py::dict d;
         d["n_appended"] = res.n_appended;
@@ -3784,10 +4063,13 @@ public:
     }
 
     void write_ply(std::string filename) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         trainer.writePLY(filename, buffers);
     }
 
     void cleanup() {
+        stop_async_opt_worker();
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         trainer.cleanupBuffers(buffers);
         trainer.cleanup();
     }
@@ -4132,6 +4414,25 @@ PYBIND11_MODULE(vksplat, m) {
         .def("train_steps_slots", &VkSplat::train_steps,
              "Alias of train_steps(list_of_train_slots, start_step)",
              py::arg("slots"), py::arg("start_step"), py::call_guard<py::gil_scoped_release>())
+        .def("start_async_opt_worker", &VkSplat::start_async_opt_worker,
+             "Start dedicated C++ Vulkan background optimizer thread (idempotent)",
+             py::arg("initial_step") = -1,
+             py::arg("max_queue_size") = 256u,
+             py::arg("batch_size") = 2u,
+             py::call_guard<py::gil_scoped_release>())
+        .def("stop_async_opt_worker", &VkSplat::stop_async_opt_worker,
+             "Stop and join dedicated C++ Vulkan background optimizer thread (idempotent)",
+             py::call_guard<py::gil_scoped_release>())
+        .def("enqueue_opt_slots", &VkSplat::enqueue_opt_slots,
+             "Enqueue training frame slot indices into bounded background optimizer ring buffer (drops oldest if full)",
+             py::arg("slots"),
+             py::arg("start_step") = -1,
+             py::call_guard<py::gil_scoped_release>())
+        .def("flush_async_opt_worker", &VkSplat::flush_async_opt_worker,
+             "Wait until all queued and in-flight background optimizer slots have drained",
+             py::call_guard<py::gil_scoped_release>())
+        .def("get_async_opt_stats", &VkSplat::get_async_opt_stats,
+             "Return background optimizer telemetry dict (worker_running, completed_steps, queued_slots, dropped_slots, last_loss, avg_step_ms, in_flight, next_step, last_error)")
         .def("render_train", &VkSplat::render_train,
              "Render the train camera pose to buffer.", py::call_guard<py::gil_scoped_release>())
         .def("render_val", &VkSplat::render_val,
