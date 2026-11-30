@@ -179,41 +179,63 @@ void VulkanGSPipeline::createGateBuffers() {
     createBuffer(sizeof(uint32_t), isect_count);
 
     // host-visible mirror of the status, copied once per batch and read after the batch's fence
-    VkBufferCreateInfo info = {};
-    info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    info.size = kGateStatusWords * sizeof(uint32_t);
-    info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    if (vkCreateBuffer(device, &info, nullptr, &gate_host_buffer) != VK_SUCCESS)
-        throw std::runtime_error("Failed to create gate status buffer");
-    VkMemoryRequirements req;
-    vkGetBufferMemoryRequirements(device, gate_host_buffer, &req);
-    uint32_t type = findMemoryType(physical_device, req.memoryTypeBits,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (type == UINT32_MAX)
-        throw std::runtime_error("Failed to find gate status memory type");
-    VkMemoryAllocateInfo alloc_info = {};
-    alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    alloc_info.allocationSize = req.size;
-    alloc_info.memoryTypeIndex = type;
-    if (vkAllocateMemory(device, &alloc_info, nullptr, &gate_host_memory) != VK_SUCCESS)
-        throw std::runtime_error("Failed to allocate gate status memory");
-    vkBindBufferMemory(device, gate_host_buffer, gate_host_memory, 0);
     void* ptr = nullptr;
-    vkMapMemory(device, gate_host_memory, 0, VK_WHOLE_SIZE, 0, &ptr);
+    createHostReadbackBuffer(kGateStatusWords * sizeof(uint32_t), gate_host_buffer, gate_host_memory, ptr);
     gate_host_status = static_cast<const volatile uint32_t*>(ptr);
 }
 
 
-void VulkanGSPipeline::destroyGateBuffers() {
-    if (gate_host_buffer != VK_NULL_HANDLE) {
-        vkUnmapMemory(device, gate_host_memory);
-        vkDestroyBuffer(device, gate_host_buffer, nullptr);
-        vkFreeMemory(device, gate_host_memory, nullptr);
-        gate_host_buffer = VK_NULL_HANDLE;
-        gate_host_memory = VK_NULL_HANDLE;
-        gate_host_status = nullptr;
+void VulkanGSPipeline::createHostReadbackBuffer(
+    size_t size_bytes,
+    VkBuffer& buffer,
+    VkDeviceMemory& memory,
+    void*& mapped_ptr
+) {
+    VkBufferCreateInfo info = {};
+    info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    info.size = std::max<size_t>(size_bytes, sizeof(uint32_t));
+    info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(device, &info, nullptr, &buffer) != VK_SUCCESS)
+        throw std::runtime_error("Failed to create host readback buffer");
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(device, buffer, &req);
+    uint32_t type = findMemoryType(physical_device, req.memoryTypeBits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (type == UINT32_MAX) {
+        vkDestroyBuffer(device, buffer, nullptr);
+        buffer = VK_NULL_HANDLE;
+        throw std::runtime_error("Failed to find host readback memory type");
     }
+    VkMemoryAllocateInfo alloc_info = {};
+    alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    alloc_info.allocationSize = req.size;
+    alloc_info.memoryTypeIndex = type;
+    if (vkAllocateMemory(device, &alloc_info, nullptr, &memory) != VK_SUCCESS) {
+        vkDestroyBuffer(device, buffer, nullptr);
+        buffer = VK_NULL_HANDLE;
+        throw std::runtime_error("Failed to allocate host readback memory");
+    }
+    vkBindBufferMemory(device, buffer, memory, 0);
+    mapped_ptr = nullptr;
+    vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped_ptr);
+}
+
+
+void VulkanGSPipeline::destroyHostReadbackBuffer(VkBuffer& buffer, VkDeviceMemory& memory) {
+    if (buffer != VK_NULL_HANDLE) {
+        vkUnmapMemory(device, memory);
+        vkDestroyBuffer(device, buffer, nullptr);
+        vkFreeMemory(device, memory, nullptr);
+        buffer = VK_NULL_HANDLE;
+        memory = VK_NULL_HANDLE;
+    }
+}
+
+
+void VulkanGSPipeline::destroyGateBuffers() {
+    destroyHostReadbackBuffer(gate_host_buffer, gate_host_memory);
+    gate_host_status = nullptr;
     destroyBuffer(gate_args);
     destroyBuffer(gate_status);
     destroyBuffer(isect_count);

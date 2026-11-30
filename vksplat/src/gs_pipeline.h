@@ -336,6 +336,8 @@ protected:
     static constexpr uint32_t kGateStatusWords = 4 + kGateMaxSteps;
     void createGateBuffers();
     void destroyGateBuffers();
+    void createHostReadbackBuffer(size_t size_bytes, VkBuffer& buffer, VkDeviceMemory& memory, void*& mapped_ptr);
+    void destroyHostReadbackBuffer(VkBuffer& buffer, VkDeviceMemory& memory);
     void fullBarrier();
 
     void _displayImage(Buffer<float>& pixels, int width, bool reverse_alpha);

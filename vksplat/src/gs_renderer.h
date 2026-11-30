@@ -99,6 +99,14 @@ public:
     // Tiles dispatched by sparse backward passes so far (device counter; reads back, never call mid-step).
     uint64_t sparseTilesDispatched();
 
+    // ---- scalar batch L1 photometric loss readback (zero extra fences) ----
+    // Grows the tile-residual & host-mapped mirror buffers outside a command batch.
+    void ensureLossReadbackBuffers(size_t num_tiles);
+    // Records per-tile RGB L1 residual + transfer to the host mirror inside the active batch.
+    void recordBatchLossL1(const VulkanGSRendererUniforms& uniforms, VulkanGSPipelineBuffers& buffers);
+    // Reads the pixel-weighted mean RGB L1 loss after the batch fence completes (NaN if unrecorded).
+    float readBatchLossL1();
+
     // S104 Phase 12: Device-side GPU workload counters (zeroed & incremented only when stage profiling is enabled).
     // Slots: [0]=gpu_projected_gaussians, [1]=gpu_tile_intersections,
     //        [2]=gpu_backward_tiles_executed, [3]=gpu_backward_tiles_skipped.
@@ -154,6 +162,15 @@ protected:
     size_t sparse_capacity = 0;
     uint32_t sparse_counter_last = 0;
     uint64_t sparse_counter_total = 0;
+    VkBuffer loss_host_buffer_ = VK_NULL_HANDLE;
+    VkDeviceMemory loss_host_memory_ = VK_NULL_HANDLE;
+    const volatile uint32_t* loss_host_ptr_ = nullptr;
+    size_t loss_host_capacity_ = 0;
+    uint32_t last_loss_width_ = 0;
+    uint32_t last_loss_height_ = 0;
+    uint32_t last_loss_grid_width_ = 0;
+    uint32_t last_loss_grid_height_ = 0;
+    bool last_loss_recorded_ = false;
     _ComputePipeline pipeline_compute_tile_ranges[2] = {
         _ComputePipeline(3),
         _ComputePipeline(3)

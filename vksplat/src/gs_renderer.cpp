@@ -1,5 +1,8 @@
 #include "gs_renderer.h"
 #include <atomic>
+#include <cmath>
+#include <cstring>
+#include <limits>
 
 #include <fstream>
 #include <memory>
@@ -24,6 +27,10 @@ VulkanGSRenderer::~VulkanGSRenderer() {
 }
 
 void VulkanGSRenderer::cleanup() {
+    destroyHostReadbackBuffer(loss_host_buffer_, loss_host_memory_);
+    loss_host_ptr_ = nullptr;
+    loss_host_capacity_ = 0;
+    last_loss_recorded_ = false;
     for (auto* b : {&sparse_residual, &sparse_mask, &sparse_active_tiles, &sparse_args, &sparse_counters, &ago_gpu_counters_buf_})
         destroyBuffer(*b);
     sparse_capacity = 0;
@@ -79,7 +86,7 @@ void VulkanGSRenderer::initialize(const std::map<std::string, std::string> &spir
         vkCmdFillBuffer(command_buffer, sparse_counters.buffer, 0, sizeof(uint32_t), 0);
         vkCmdFillBuffer(command_buffer, ago_gpu_counters_buf_.buffer, 0, kAgoGpuCounterCount * sizeof(uint32_t), 0);
     }
-    ensureSparseTileBuffers(1);
+    ensureLossReadbackBuffers(4096);
     for (int i = 0; i < 2; ++i) {
         createComputePipeline(pipeline_compute_tile_ranges[i], spirv_paths.at("compute_tile_ranges"));
         createComputePipeline(pipeline_rasterize_forward[i], spirv_paths.at("rasterize_forward"));
@@ -998,6 +1005,135 @@ void VulkanGSRenderer::ensureSparseTileBuffers(size_t num_tiles) {
         createBuffer(num_tiles * sizeof(uint32_t), *b);
     }
     sparse_capacity = num_tiles;
+}
+
+void VulkanGSRenderer::ensureLossReadbackBuffers(size_t num_tiles) {
+    if (num_tiles == 0)
+        return;
+    if (num_tiles <= sparse_capacity && num_tiles <= loss_host_capacity_ && loss_host_buffer_ != VK_NULL_HANDLE)
+        return;
+    if (commandBatchInProgress)
+        _THROW_ERROR("loss readback buffers must be grown outside a command batch");
+    ensureSparseTileBuffers(num_tiles);
+    if (num_tiles > loss_host_capacity_ || loss_host_buffer_ == VK_NULL_HANDLE) {
+        if (loss_host_buffer_ != VK_NULL_HANDLE) {
+            waitIdle();
+            destroyHostReadbackBuffer(loss_host_buffer_, loss_host_memory_);
+            loss_host_ptr_ = nullptr;
+            loss_host_capacity_ = 0;
+        }
+        void* ptr = nullptr;
+        createHostReadbackBuffer(num_tiles * sizeof(uint32_t), loss_host_buffer_, loss_host_memory_, ptr);
+        loss_host_ptr_ = static_cast<const volatile uint32_t*>(ptr);
+        loss_host_capacity_ = num_tiles;
+    }
+}
+
+void VulkanGSRenderer::recordBatchLossL1(
+    const VulkanGSRendererUniforms& uniforms,
+    VulkanGSPipelineBuffers& buffers
+) {
+    last_loss_recorded_ = false;
+    if (uniforms.image_width == 0u || uniforms.image_height == 0u ||
+        uniforms.grid_width == 0u || uniforms.grid_height == 0u) {
+        return;
+    }
+    const size_t num_tiles = static_cast<size_t>(uniforms.grid_width) * static_cast<size_t>(uniforms.grid_height);
+    if (num_tiles == 0u || num_tiles > sparse_capacity || num_tiles > loss_host_capacity_ ||
+        loss_host_buffer_ == VK_NULL_HANDLE ||
+        buffers.pixel_state.deviceBuffer.buffer == VK_NULL_HANDLE ||
+        buffers.ref_image.deviceBuffer.buffer == VK_NULL_HANDLE) {
+        return;
+    }
+
+    DEVICE_GUARD;
+
+    if (uniforms.use_tile_list == 0u) {
+        const uint32_t residual_uniforms[4] = {
+            uniforms.image_width, uniforms.image_height, uniforms.grid_width, 0u
+        };
+        executeCompute(
+            {{uniforms.grid_width, 1}, {uniforms.grid_height, 1}},
+            residual_uniforms, sizeof(residual_uniforms),
+            pipeline_sparse_residual,
+            { buffers.pixel_state.deviceBuffer, buffers.ref_image.deviceBuffer, sparse_residual }
+        );
+    }
+
+    VkMemoryBarrier to_transfer = {};
+    to_transfer.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    to_transfer.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    to_transfer.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(
+        command_buffer,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0, 1, &to_transfer, 0, nullptr, 0, nullptr
+    );
+
+    VkBufferCopy region = {};
+    region.size = static_cast<VkDeviceSize>(num_tiles * sizeof(uint32_t));
+    vkCmdCopyBuffer(command_buffer, sparse_residual.buffer, loss_host_buffer_, 1, &region);
+
+    VkMemoryBarrier to_host = {};
+    to_host.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    to_host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(
+        command_buffer,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_HOST_BIT,
+        0, 1, &to_host, 0, nullptr, 0, nullptr
+    );
+
+    last_loss_width_ = uniforms.image_width;
+    last_loss_height_ = uniforms.image_height;
+    last_loss_grid_width_ = uniforms.grid_width;
+    last_loss_grid_height_ = uniforms.grid_height;
+    last_loss_recorded_ = true;
+}
+
+float VulkanGSRenderer::readBatchLossL1() {
+    if (!last_loss_recorded_ || loss_host_buffer_ == VK_NULL_HANDLE || loss_host_ptr_ == nullptr) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+    last_loss_recorded_ = false;
+    VkMappedMemoryRange range = {};
+    range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+    range.memory = loss_host_memory_;
+    range.offset = 0;
+    range.size = VK_WHOLE_SIZE;
+    vkInvalidateMappedMemoryRanges(device, 1, &range);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+
+    const uint32_t w = last_loss_width_;
+    const uint32_t h = last_loss_height_;
+    const uint32_t gw = last_loss_grid_width_;
+    const uint32_t gh = last_loss_grid_height_;
+    if (w == 0u || h == 0u || gw == 0u || gh == 0u) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+
+    double weighted_sum = 0.0;
+    double total_pixels = 0.0;
+    for (uint32_t ty = 0; ty < gh; ++ty) {
+        const uint32_t th = std::min<uint32_t>(TILE_HEIGHT, h - ty * TILE_HEIGHT);
+        for (uint32_t tx = 0; tx < gw; ++tx) {
+            const uint32_t tw = std::min<uint32_t>(TILE_WIDTH, w - tx * TILE_WIDTH);
+            const uint32_t bits = loss_host_ptr_[ty * gw + tx];
+            float tile_l1 = 0.0f;
+            std::memcpy(&tile_l1, &bits, sizeof(float));
+            if (std::isfinite(tile_l1)) {
+                const double pix = static_cast<double>(tw) * static_cast<double>(th);
+                weighted_sum += static_cast<double>(tile_l1) * pix;
+                total_pixels += pix;
+            }
+        }
+    }
+    if (total_pixels <= 0.0) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+    return static_cast<float>(weighted_sum / total_pixels);
 }
 
 void VulkanGSRenderer::executeSelectSparseTiles(

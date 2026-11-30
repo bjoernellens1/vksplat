@@ -2775,7 +2775,7 @@ public:
 
     // Steps with host-visible work (densify, prune, reset, Morton sort) and calls made inside an open
     // command batch: the intersection count is read back mid-forward (one extra fence per step).
-    void train_step_sync(size_t train_idx, int step) {
+    float train_step_sync(size_t train_idx, int step, bool measure_loss = false) {
         begin_step(train_idx, step);
         const bool profile = trainer.get_ago_stage_profiling();
         {
@@ -2827,16 +2827,23 @@ public:
             }
 
             compute_pixel_loss_grad(train_idx, step);
+            if (measure_loss && (trainer.gateActive() || buffers.num_indices > 0)) {
+                trainer.recordBatchLossL1(uniforms, buffers);
+            }
             backward_optimize(step, profile);
             post_backward_step(step);
         }
         if (profile && !trainer.isCommandBatchInProgress()) {
             trainer.collectAgoStageTimings();
         }
+        if (measure_loss && !trainer.isCommandBatchInProgress()) {
+            return trainer.readBatchLossL1();
+        }
+        return std::numeric_limits<float>::quiet_NaN();
     }
 
     // One step recorded into the open gated batch: no host readback and no fence; see step_gate.slang.
-    void train_step_gated(size_t train_idx, int step, uint32_t step_in_batch) {
+    void train_step_gated(size_t train_idx, int step, uint32_t step_in_batch, bool measure_loss = false) {
         begin_step(train_idx, step);
         trainer.gateBeginStep(step_in_batch);
         const bool profile_step = trainer.get_ago_stage_profiling() && (step_in_batch == 0u);
@@ -2861,6 +2868,9 @@ public:
             trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_FwdEnd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
         }
         compute_pixel_loss_grad(train_idx, step);
+        if (measure_loss) {
+            trainer.recordBatchLossL1(uniforms, buffers);
+        }
         backward_optimize(step, profile_step);
         post_backward_step(step);
     }
@@ -2870,7 +2880,13 @@ public:
     // An overflowing step and every later step of the batch are skipped on the GPU without touching the
     // parameters or optimizer state; the buffers are grown and the skipped steps are recorded again, so the
     // result is exactly that of running the steps one by one.
-    void train_steps_gated(const std::vector<int>& indices, int first_step, size_t begin, size_t count) {
+    float train_steps_gated(
+        const std::vector<int>& indices,
+        int first_step,
+        size_t begin,
+        size_t count,
+        bool measure_loss = false
+    ) {
         size_t done = 0;
         for (int attempt = 0; done < count; ++attempt) {
             if (attempt > 16)
@@ -2886,7 +2902,11 @@ public:
                 try {
                     for (size_t j = 0; j < remaining; ++j)
                         train_step_gated(
-                            (size_t)indices[begin + done + j], first_step + (int)(begin + done + j), (uint32_t)j);
+                            (size_t)indices[begin + done + j],
+                            first_step + (int)(begin + done + j),
+                            (uint32_t)j,
+                            measure_loss && (j + 1 == remaining)
+                        );
                 } catch (...) {
                     trainer.gateEndBatch();
                     throw;
@@ -2940,20 +2960,38 @@ public:
                 }
             }
         }
+        return measure_loss ? trainer.readBatchLossL1() : std::numeric_limits<float>::quiet_NaN();
     }
 
-    void train_steps_unlocked(const std::vector<int>& indices, int first_step) {
-        if (config.sparse_tile_quantile > 0.0f && !indices.empty()) {
+    float train_steps_unlocked(const std::vector<int>& indices, int first_step) {
+        if (indices.empty()) {
+            return std::numeric_limits<float>::quiet_NaN();
+        }
+        if (!trainer.isCommandBatchInProgress()) {
+            if (config.sparse_tile_quantile > 0.0f) {
+                size_t tiles = 0;
+                for (int idx : indices)
+                    tiles = std::max(tiles, trainer.train_tile_count((size_t)idx));
+                trainer.ensureLossReadbackBuffers(tiles);
+            } else {
+                trainer.ensureLossReadbackBuffers(trainer.train_tile_count((size_t)indices.back()));
+            }
+        } else if (config.sparse_tile_quantile > 0.0f) {
             size_t tiles = 0;
             for (int idx : indices)
                 tiles = std::max(tiles, trainer.train_tile_count((size_t)idx));
             trainer.ensureSparseTileBuffers(tiles);
         }
+        float last_loss = std::numeric_limits<float>::quiet_NaN();
         size_t i = 0;
         while (i < indices.size()) {
             const int step = first_step + (int)i;
             if (buffers.num_splats == 0 || trainer.isCommandBatchInProgress() || !trainer.stepIsDeferrable(config, step)) {
-                train_step_sync((size_t)indices[i], step);
+                const bool is_last = (i + 1 == indices.size());
+                const float step_loss = train_step_sync((size_t)indices[i], step, is_last);
+                if (is_last) {
+                    last_loss = step_loss;
+                }
                 ++i;
                 continue;
             }
@@ -2961,15 +2999,21 @@ public:
             while (i + count < indices.size() && count < VulkanGSTrainer::kGateMaxSteps &&
                    trainer.stepIsDeferrable(config, step + (int)count))
                 ++count;
-            train_steps_gated(indices, first_step, i, count);
+            const bool is_last = (i + count == indices.size());
+            const float batch_loss = train_steps_gated(indices, first_step, i, count, is_last);
+            if (is_last) {
+                last_loss = batch_loss;
+            }
             i += count;
         }
+        return last_loss;
     }
 
-    void train_steps(const std::vector<int>& indices, int first_step) {
+    float train_steps(const std::vector<int>& indices, int first_step) {
+        float last_loss = std::numeric_limits<float>::quiet_NaN();
         {
             std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
-            train_steps_unlocked(indices, first_step);
+            last_loss = train_steps_unlocked(indices, first_step);
         }
         if (!indices.empty()) {
             std::lock_guard<std::mutex> lock(async_opt_mutex_);
@@ -2978,10 +3022,11 @@ public:
                 async_opt_next_step_ = end_step;
             }
         }
+        return last_loss;
     }
 
-    void train_step(size_t train_idx, int step) {
-        train_steps({(int)train_idx}, step);
+    float train_step(size_t train_idx, int step) {
+        return train_steps({(int)train_idx}, step);
     }
 
     // Component 5: Dedicated C++ Vulkan background optimizer worker loop
@@ -3016,6 +3061,7 @@ public:
 
             size_t executed = 0u;
             double elapsed_ms = 0.0;
+            float batch_loss = std::numeric_limits<float>::quiet_NaN();
             std::string step_error;
             try {
                 std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
@@ -3029,7 +3075,7 @@ public:
                     }
                     if (!valid_batch.empty()) {
                         const auto t0 = std::chrono::steady_clock::now();
-                        train_steps_unlocked(valid_batch, batch_first_step);
+                        batch_loss = train_steps_unlocked(valid_batch, batch_first_step);
                         const auto t1 = std::chrono::steady_clock::now();
                         elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
                         executed = valid_batch.size();
@@ -3047,6 +3093,9 @@ public:
                     async_opt_completed_steps_ += executed;
                     async_opt_next_step_ = batch_first_step + static_cast<int>(executed);
                     async_opt_total_step_ms_ += elapsed_ms;
+                    if (std::isfinite(batch_loss)) {
+                        async_opt_last_loss_ = static_cast<double>(batch_loss);
+                    }
                 }
                 if (!step_error.empty()) {
                     async_opt_last_error_ = step_error;
@@ -4403,16 +4452,17 @@ PYBIND11_MODULE(vksplat, m) {
         .def("set_train_image", &VkSplat::set_train_image,
              "Train on the give image for one step.", py::call_guard<py::gil_scoped_release>())
         .def("train_step", &VkSplat::train_step,
-             "Train on the give image for one step.", py::call_guard<py::gil_scoped_release>())
+             "Train on the given image for one step and return measured scalar GPU L1 loss (float, NaN if unexecuted).",
+             py::call_guard<py::gil_scoped_release>())
         .def("train_steps", &VkSplat::train_steps,
              "Run training steps on the given train slots (step numbers first_step, first_step+1, ...), "
-             "batched into as few GPU submits as possible",
+             "batched into as few GPU submits as possible, returning the final step's measured scalar GPU L1 loss (float, NaN if no steps executed).",
              py::arg("indices"), py::arg("first_step"), py::call_guard<py::gil_scoped_release>())
         .def("_force_isect_capacity", &VkSplat::force_isect_capacity,
              "Test hook: shrink the tile-intersection buffers so the next batched step overflows",
              py::arg("capacity"), py::call_guard<py::gil_scoped_release>())
         .def("train_steps_slots", &VkSplat::train_steps,
-             "Alias of train_steps(list_of_train_slots, start_step)",
+             "Alias of train_steps(list_of_train_slots, start_step); returns measured scalar GPU L1 loss of the final step.",
              py::arg("slots"), py::arg("start_step"), py::call_guard<py::gil_scoped_release>())
         .def("start_async_opt_worker", &VkSplat::start_async_opt_worker,
              "Start dedicated C++ Vulkan background optimizer thread (idempotent)",
