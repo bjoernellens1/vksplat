@@ -442,19 +442,23 @@ void VulkanGSRenderer::executeRasterizeBackward(
 }
 
 void VulkanGSRenderer::replayRasterizeBackwardInTileOrder(
-    const VulkanGSRendererUniforms& uniforms, VulkanGSPipelineBuffers& buffers, bool reverse
+    const VulkanGSRendererUniforms& uniforms, VulkanGSPipelineBuffers& buffers, bool reverse,
+    std::optional<uint32_t> single_tile
 ) {
     if (forced_backward_impl != static_cast<int>(RasterBackwardImpl::PerSplat))
         throw std::runtime_error("Ordered backward replay requires the forced PerSplat variant");
+    if (single_tile && *single_tile >= static_cast<uint64_t>(uniforms.grid_width) * uniforms.grid_height)
+        throw std::invalid_argument("Ordered backward replay tile is outside the live raster");
     executeRasterizeBackwardImpl(uniforms, buffers, nullptr,
-                                reverse ? BackwardTileOrder::Descending : BackwardTileOrder::Ascending);
+                                reverse ? BackwardTileOrder::Descending : BackwardTileOrder::Ascending,
+                                single_tile);
 }
 
 void VulkanGSRenderer::executeRasterizeBackwardImpl(
     const VulkanGSRendererUniforms& uniforms,
     VulkanGSPipelineBuffers& buffers,
     const _VulkanBuffer* train_depth_weight_buf,
-    BackwardTileOrder order
+    BackwardTileOrder order, std::optional<uint32_t> single_tile
 ) {
     DEVICE_GUARD;
     const bool ordered = order == BackwardTileOrder::Ascending || order == BackwardTileOrder::Descending;
@@ -615,8 +619,9 @@ void VulkanGSRenderer::executeRasterizeBackwardImpl(
 
     const uint32_t tiles = uniforms.grid_width * uniforms.grid_height;
     auto& work = PerfTimer::work_counters;
-    for (uint32_t i = 0; i < tiles; ++i) {
-        const uint32_t tile = order == BackwardTileOrder::Descending ? tiles - 1 - i : i;
+    const uint32_t count = single_tile ? 1 : tiles;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t tile = single_tile.value_or(order == BackwardTileOrder::Descending ? tiles - 1 - i : i);
         if (i != 0) {
             // Finish the previous tile's reads of the index and make its gradient writes visible.
             memoryBarrier(COMPUTE_SHADER_READ_WRITE, TRANSFER_COMPUTE_SHADER_READ_WRITE);
@@ -630,6 +635,19 @@ void VulkanGSRenderer::executeRasterizeBackwardImpl(
     }
     memoryBarrier(COMPUTE_SHADER_WRITE, TRANSFER_READ);
 
+}
+
+void VulkanGSRenderer::readPerSplatBackwardPartials(size_t intersections, float* partials) {
+    const size_t components = intersections * DeterministicBackward::kComponents;
+    if (intersections == 0 || intersections > DeterministicBackward::kMaxIntersections ||
+        backward_partials_.deviceSize() != components)
+        throw std::runtime_error("PerSplat partial readback extent does not match the live buffer");
+    const auto& source = backward_partials_.deviceBuffer;
+    {
+        DEVICE_GUARD;
+        bufferMemoryBarrier({{source, TRANSFER_COMPUTE_SHADER_WRITE}}, TRANSFER_READ);
+    }
+    downloadDeviceSlice(source, 0, partials, components * sizeof(float));
 }
 
 std::array<_VulkanBuffer*, 7> VulkanGSRenderer::backwardProbeScratch() {

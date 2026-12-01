@@ -31,6 +31,21 @@ def test_probe_rejects_unscoped_work_without_initializing_vulkan():
     assert mod.get_persplat_backward_probe_receipt() == {"status": "no_completed_probe_step"}
 
 
+def test_tile_scope_requires_a_completed_deterministic_probe():
+    sys.path.insert(0, str(sc.ROOT))
+    try:
+        import vksplat
+    finally:
+        sys.path.pop(0)
+
+    mod = vksplat.VkSplat()
+    mod.set_persplat_backward_probe("deterministic")
+    with pytest.raises(vksplat.RuntimeError, match="completed deterministic raster"):
+        mod.snapshot_persplat_probe_partials(1, 0, 30, 2, 0)
+    with pytest.raises(vksplat.RuntimeError, match="completed deterministic raster"):
+        mod.replay_persplat_probe_oracle(1, 0, 30, 2, 0, tile=1)
+
+
 def test_probe_matches_serial_oracle_on_each_of_two_native_steps(tmp_path):
     dataset = sc.build_dataset(tmp_path / "ds", n_points=65)
     mod = sc.new_trainer(dataset, tmp_path / "out")

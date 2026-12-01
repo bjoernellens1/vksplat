@@ -5,6 +5,7 @@
 
 #include "perf_timer.h"
 #include "scheduler.h"
+#include <optional>
 
 
 PACK_STRUCT(struct VulkanGSRendererUniforms {
@@ -56,7 +57,9 @@ public:
         const _VulkanBuffer* train_depth_weight_buf = nullptr
     );
     void replayRasterizeBackwardInTileOrder(const VulkanGSRendererUniforms& uniforms,
-                                            VulkanGSPipelineBuffers& buffers, bool reverse);
+                                            VulkanGSPipelineBuffers& buffers, bool reverse,
+                                            std::optional<uint32_t> single_tile = std::nullopt);
+    void readPerSplatBackwardPartials(size_t intersections, float* partials);
     struct PerSplatProbeReceipt {
         const char* status = "disabled";
         const char* fallback = nullptr;
@@ -148,7 +151,7 @@ private:
     enum class BackwardTileOrder { Concurrent, Ascending, Descending, ConcurrentPerSplat, PerSplatPartials };
     void executeRasterizeBackwardImpl(const VulkanGSRendererUniforms& uniforms,
                                       VulkanGSPipelineBuffers& buffers, const _VulkanBuffer* train_depth_weight_buf,
-                                      BackwardTileOrder order);
+                                      BackwardTileOrder order, std::optional<uint32_t> single_tile = std::nullopt);
     _VulkanBuffer ordered_backward_tile_;
     PerSplatProbeReceipt persplat_probe_receipt_;
     VulkanGSPipelineBuffers backward_radix_scratch_;

@@ -881,10 +881,8 @@ public:
         out["step_queue_submissions"] = persplat_probe_submissions_;
         return out;
     }
-    void replay_persplat_probe_oracle(int expected_step, size_t expected_slot, size_t expected_intersections,
-                                      size_t expected_tiles, uint64_t expected_map_generation) {
-        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
-        std::lock_guard<std::mutex> async_lock(async_opt_mutex_);
+    void require_persplat_probe_raster(int expected_step, size_t expected_slot, size_t expected_intersections,
+                                        size_t expected_tiles, uint64_t expected_map_generation) {
         const auto& receipt = trainer.perSplatProbeReceipt();
         const auto& work = PerfTimer::work_counters;
         if (!persplat_probe_completed_ || std::strcmp(receipt.status, "deterministic") != 0 ||
@@ -901,7 +899,27 @@ public:
             !config.external_strategy_mode || uniforms.use_tile_list != 0 || uniforms.depth_loss_scale != 0.0f ||
             uniforms.ago_telemetry_enabled != 0 || uniforms.render_exclude_flags != 0 || uniforms.freeze_flags != 0)
             throw std::runtime_error("PerSplat probe oracle no longer matches the completed deterministic raster");
-        trainer.replayRasterizeBackwardInTileOrder(uniforms, buffers, false);
+    }
+    py::array_t<float> snapshot_persplat_probe_partials(int expected_step, size_t expected_slot,
+        size_t expected_intersections, size_t expected_tiles, uint64_t expected_map_generation) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        std::lock_guard<std::mutex> async_lock(async_opt_mutex_);
+        require_persplat_probe_raster(expected_step, expected_slot, expected_intersections,
+                                     expected_tiles, expected_map_generation);
+        constexpr py::ssize_t components = DeterministicBackward::kComponents;
+        const std::array<py::ssize_t, 2> shape{static_cast<py::ssize_t>(expected_intersections), components};
+        const std::array<py::ssize_t, 2> strides{components * sizeof(float), sizeof(float)};
+        py::array_t<float> out(shape, strides);
+        trainer.readPerSplatBackwardPartials(expected_intersections, out.mutable_data());
+        return out;
+    }
+    void replay_persplat_probe_oracle(int expected_step, size_t expected_slot, size_t expected_intersections,
+        size_t expected_tiles, uint64_t expected_map_generation, std::optional<uint32_t> tile = std::nullopt) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        std::lock_guard<std::mutex> async_lock(async_opt_mutex_);
+        require_persplat_probe_raster(expected_step, expected_slot, expected_intersections,
+                                     expected_tiles, expected_map_generation);
+        trainer.replayRasterizeBackwardInTileOrder(uniforms, buffers, false, tile);
     }
     py::dict observe_and_apply_rayguard_gpu(
         py::array_t<float, py::array::c_style | py::array::forcecast> depth_m,
@@ -4922,11 +4940,15 @@ PYBIND11_MODULE(vksplat, m) {
              py::arg("mode"))
         .def("get_persplat_backward_probe_receipt", &VkSplat::get_persplat_backward_probe_receipt,
              "Receipt from the last completed probe step, including explicit fallback and auxiliary work.")
-        .def("replay_persplat_probe_oracle", &VkSplat::replay_persplat_probe_oracle,
-             "Replace live gradient scratch with the matched ascending PerSplat oracle. Invoke after saving "
-             "candidate values and before another render or map mutation. Does not update the optimizer.",
+        .def("snapshot_persplat_probe_partials", &VkSplat::snapshot_persplat_probe_partials,
+             "Read the retained float32 intersection partials in logical sorted order before another render or edit.",
              py::arg("expected_step"), py::arg("expected_slot"), py::arg("expected_intersections"),
              py::arg("expected_tiles"), py::arg("expected_map_generation"))
+        .def("replay_persplat_probe_oracle", &VkSplat::replay_persplat_probe_oracle,
+             "Replace live gradient scratch with the matched ascending PerSplat oracle or a single tile. Invoke after saving "
+             "candidate values and before another render or map mutation. Does not update the optimizer.",
+             py::arg("expected_step"), py::arg("expected_slot"), py::arg("expected_intersections"),
+             py::arg("expected_tiles"), py::arg("expected_map_generation"), py::arg("tile") = py::none())
         .def("observe_and_apply_rayguard_gpu", &VkSplat::observe_and_apply_rayguard_gpu,
              "GPU-resident incremental RayGuard: uploads only HxW depth map, accumulates UID-keyed evidence on GPU, applies sparse logit opacity decay, and reads back 16-byte stats",
              py::arg("depth_m"), py::arg("fx"), py::arg("fy"), py::arg("cx"), py::arg("cy"),
