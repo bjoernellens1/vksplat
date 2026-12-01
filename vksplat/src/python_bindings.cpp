@@ -769,10 +769,13 @@ public:
             uid_table.size() != buffers.num_splats)
             throw std::runtime_error("Sorted raster extent or UID association does not match the live buffers");
 
-        py::array_t<std::make_unsigned_t<sortingKey_t>> keys(static_cast<py::ssize_t>(intersections));
-        py::array_t<int32_t> rows(static_cast<py::ssize_t>(intersections));
-        py::array_t<uint64_t> uids(static_cast<py::ssize_t>(intersections));
-        py::array_t<int32_t> offsets(static_cast<py::ssize_t>(tiles + 1));
+        // Explicit strides use the C++ element sizes, including with older pybind11 and NumPy 2.
+        using SortKey = std::make_unsigned_t<sortingKey_t>;
+        const auto count = static_cast<py::ssize_t>(intersections);
+        py::array_t<SortKey> keys({count}, {sizeof(SortKey)});
+        py::array_t<int32_t> rows({count}, {sizeof(int32_t)});
+        py::array_t<uint64_t> uids({count}, {sizeof(uint64_t)});
+        py::array_t<int32_t> offsets({static_cast<py::ssize_t>(tiles + 1)}, {sizeof(int32_t)});
         const auto* row_data = rows.data();
         auto* uid_data = uids.mutable_data();
         trainer.readSortedRasterPrefixes(buffers, intersections, keys.mutable_data(), rows.mutable_data(),

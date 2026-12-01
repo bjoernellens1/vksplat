@@ -46,6 +46,9 @@ def test_sorted_inputs_are_logical_prefixes_after_native_step(tmp_path):
         assert keys.shape == rows.shape == uids.shape == (intersections,)
         assert rows.dtype == np.int32 and uids.dtype == np.uint64
         assert offsets.dtype == np.int32 and offsets.shape == (tiles + 1,)
+        for array in (keys, rows, uids, offsets):
+            assert array.flags.owndata and array.flags.c_contiguous
+            assert array.strides == (array.dtype.itemsize,)
         assert offsets[0] == 0 and offsets[-1] == intersections
         assert np.all(keys[1:] >= keys[:-1])
         assert np.all(np.diff(offsets) >= 0)
