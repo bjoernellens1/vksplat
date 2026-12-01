@@ -67,6 +67,8 @@ def test_probe_matches_serial_oracle_on_each_of_two_native_steps(tmp_path):
     dataset = sc.build_dataset(tmp_path / "ds", n_points=65)
     mod = sc.new_trainer(dataset, tmp_path / "out")
     try:
+        import vksplat
+
         mod.set_external_strategy_mode(True)
         mod.set_persplat_backward_probe("deterministic")
         for step in (1, 2):

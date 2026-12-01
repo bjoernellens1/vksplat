@@ -319,8 +319,8 @@ class ShaderCompiler:
         # Alpha Blending
         tensor_bwd_configs = [(0, 8, 0), (0, 8, 8), (1, 8, 8)]
         jobs.append(("alphablend_shader.slang", [
-            ShaderJob(f"rasterize_forward", {"EXPORT_MODE": forward}),
-            ShaderJob(f"rasterize_forward_depth", {"EXPORT_MODE": forward, "OUTPUT_DEPTH": 1}),
+            ShaderJob("rasterize_forward", {"EXPORT_MODE": forward}),
+            ShaderJob("rasterize_forward_depth", {"EXPORT_MODE": forward, "OUTPUT_DEPTH": 1}),
         ] + [
             ShaderJob(f"rasterize_backward_{i}", {
                 "EXPORT_MODE": backward, "BACKWARD_MODE": min(i, 2),
@@ -356,13 +356,13 @@ class ShaderCompiler:
 
         # Tile Shaders
         jobs.append(("tile_shader.slang", [
-            ShaderJob(f"generate_keys", {"EXPORT_MODE": forward, "ENTRY": 1}),
+            ShaderJob("generate_keys", {"EXPORT_MODE": forward, "ENTRY": 1}),
             ShaderJob("compute_tile_ranges", {"EXPORT_MODE": forward, "ENTRY": 2}),
         ], ["config.slang", "utils.slang"]))
 
         # Vertex Shader
         jobs.append(("vertex_shader.slang", [
-            ShaderJob(f"projection_forward", {"EXPORT_MODE": forward}),
+            ShaderJob("projection_forward", {"EXPORT_MODE": forward}),
         ], ["config.slang", "utils.slang", "spherical_harmonics.slang"]))
 
         # Multi-view RGB-D projection + WLS degree-1 SH initialization
