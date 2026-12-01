@@ -798,6 +798,26 @@ public:
         result["tile_offsets"] = std::move(offsets);
         return result;
     }
+    void replay_first_backward_tile_order(size_t expected_intersections, size_t expected_tiles,
+                                          uint64_t expected_map_generation, bool reverse) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        std::lock_guard<std::mutex> async_lock(async_opt_mutex_);
+        if (async_opt_running_ || trainer.isCommandBatchInProgress())
+            throw std::runtime_error("Ordered backward replay requires a completed synchronous raster");
+        if (expected_intersections == 0 || expected_tiles == 0 || buffers.num_indices != expected_intersections)
+            throw std::runtime_error("Ordered backward extent does not match the live buffers");
+        const size_t tiles = static_cast<size_t>(uniforms.grid_width) * uniforms.grid_height;
+        const auto& work = PerfTimer::work_counters;
+        if (tiles != expected_tiles || buffers.tile_ranges.deviceSize() != tiles + 1 ||
+            work.forward_passes != 1 || work.tile_intersections_last != expected_intersections ||
+            work.backward_dispatches == 0 || trainer.get_map_generation() != expected_map_generation)
+            throw std::runtime_error("Ordered backward replay no longer matches the original first raster");
+        if (!config.external_strategy_mode || uniforms.use_tile_list != 0 ||
+            uniforms.depth_loss_scale != 0.0f || uniforms.ago_telemetry_enabled != 0 ||
+            uniforms.render_exclude_flags != 0 || uniforms.freeze_flags != 0)
+            throw std::runtime_error("Ordered backward replay requires the dense measured RGB-only diagnostic");
+        trainer.replayRasterizeBackwardInTileOrder(uniforms, buffers, reverse);
+    }
     py::dict observe_and_apply_rayguard_gpu(
         py::array_t<float, py::array::c_style | py::array::forcecast> depth_m,
         float fx,
@@ -4784,6 +4804,11 @@ PYBIND11_MODULE(vksplat, m) {
              "Diagnostic Vulkan readback of current sorted keys, rows and tile offsets. Invoke after a completed "
              "synchronous raster, before any further render or map mutation. UIDs come from the current host association.",
              py::arg("expected_intersections"), py::arg("expected_tiles"))
+        .def("replay_first_backward_tile_order", &VkSplat::replay_first_backward_tile_order,
+             "Diagnostic only: replace gradient scratch by replaying the retained first raster with one PerSplat "
+             "workgroup per tile in a fixed order. No optimizer update. Invoke before the next render or map mutation.",
+             py::arg("expected_intersections"), py::arg("expected_tiles"),
+             py::arg("expected_map_generation"), py::arg("reverse"))
         .def("observe_and_apply_rayguard_gpu", &VkSplat::observe_and_apply_rayguard_gpu,
              "GPU-resident incremental RayGuard: uploads only HxW depth map, accumulates UID-keyed evidence on GPU, applies sparse logit opacity decay, and reads back 16-byte stats",
              py::arg("depth_m"), py::arg("fx"), py::arg("fy"), py::arg("cx"), py::arg("cy"),

@@ -33,6 +33,7 @@ void VulkanGSRenderer::cleanup() {
     last_loss_recorded_ = false;
     for (auto* b : {&sparse_residual, &sparse_mask, &sparse_active_tiles, &sparse_args, &sparse_counters, &ago_gpu_counters_buf_})
         destroyBuffer(*b);
+    destroyBuffer(ordered_backward_tile_);
     sparse_capacity = 0;
     destroyBuffer(ago_contrib_step_buf_.deviceBuffer);
     ago_contrib_step_buf_.clear();
@@ -428,10 +429,32 @@ void VulkanGSRenderer::executeRasterizeBackward(
     VulkanGSPipelineBuffers& buffers,
     const _VulkanBuffer* train_depth_weight_buf
 ) {
+    executeRasterizeBackwardImpl(uniforms, buffers, train_depth_weight_buf, BackwardTileOrder::Concurrent);
+}
+
+void VulkanGSRenderer::replayRasterizeBackwardInTileOrder(
+    const VulkanGSRendererUniforms& uniforms, VulkanGSPipelineBuffers& buffers, bool reverse
+) {
+    if (forced_backward_impl != static_cast<int>(RasterBackwardImpl::PerSplat))
+        throw std::runtime_error("Ordered backward replay requires the forced PerSplat variant");
+    executeRasterizeBackwardImpl(uniforms, buffers, nullptr,
+                                reverse ? BackwardTileOrder::Descending : BackwardTileOrder::Ascending);
+}
+
+void VulkanGSRenderer::executeRasterizeBackwardImpl(
+    const VulkanGSRendererUniforms& uniforms,
+    VulkanGSPipelineBuffers& buffers,
+    const _VulkanBuffer* train_depth_weight_buf,
+    BackwardTileOrder order
+) {
     DEVICE_GUARD;
+    const bool ordered = order != BackwardTileOrder::Concurrent;
     std::shared_ptr<void> timer = nullptr;
     RasterBackwardImpl scheduled_impl = RasterBackwardImpl::Default;
-    if (RASTERIZE_BACKWARD_USE_SCHEDULING) {
+    if (ordered) {
+        scheduled_impl = RasterBackwardImpl::PerSplat;
+    }
+    else if (RASTERIZE_BACKWARD_USE_SCHEDULING) {
         using namespace PerfTimer;
         initRasterizationBackwardScheduler();
         scheduled_impl = gate_active ? (RasterBackwardImpl)gate_backward_impl : sampleBackwardAlternative();
@@ -469,6 +492,24 @@ void VulkanGSRenderer::executeRasterizeBackward(
     if (!gate_active && buffers.num_indices == 0)
         return;
 
+    if (ordered) {
+        // Verify the exact pre-dispatch reset in this diagnostic, using real fenced readbacks.
+        bufferMemoryBarrier({
+            {buffers.v_xy_vs.deviceBuffer, TRANSFER_WRITE},
+            {buffers.v_inv_cov_vs_opacity.deviceBuffer, TRANSFER_WRITE},
+            {buffers.v_rgb.deviceBuffer, TRANSFER_WRITE},
+        }, TRANSFER_READ);
+        std::vector<uint32_t> reset(num_elements * 4);
+        for (const auto* gradient : {&buffers.v_xy_vs, &buffers.v_inv_cov_vs_opacity, &buffers.v_rgb}) {
+            const auto words = gradient->deviceSize();
+            if (words == 0 || words > reset.size())
+                throw std::runtime_error("Ordered backward replay reset extent does not match the live buffers");
+            downloadDeviceSlice(gradient->deviceBuffer, 0, reset.data(), words * sizeof(uint32_t));
+            if (std::any_of(reset.begin(), reset.begin() + words, [](uint32_t bits) { return bits != 0; }))
+                throw std::runtime_error("Ordered backward replay reset did not produce zero gradients");
+        }
+    }
+
     std::vector<std::pair<_VulkanBuffer, BarrierMask>> barriers = {
         { buffers.n_contributors.deviceBuffer, COMPUTE_SHADER_WRITE },
         { buffers.v_pixel_state.deviceBuffer, COMPUTE_SHADER_WRITE },
@@ -496,7 +537,7 @@ void VulkanGSRenderer::executeRasterizeBackward(
     else
         dims = {{uniforms.grid_width*uniforms.grid_height, 1}};
     const bool sparse = uniforms.use_tile_list != 0;
-    {
+    if (!ordered) {
         auto& w = PerfTimer::work_counters;
         const uint64_t grid_tiles = (uint64_t)uniforms.grid_width * uniforms.grid_height;
         w.backward_dispatches++;
@@ -512,12 +553,15 @@ void VulkanGSRenderer::executeRasterizeBackward(
         effective_uniforms.depth_loss_scale = 0.0f;
     }
 
-    executeCompute(
-        dims,
-        &effective_uniforms, sizeof(effective_uniforms),
-        RASTERIZE_BACKWARD_USE_SCHEDULING ? pipeline_rasterize_backward[(size_t)scheduled_impl][buffers.is_unsorted_1] :
-            pipeline_rasterize_backward[1][buffers.is_unsorted_1],  // per-splat backward
-        {
+    auto& pipeline = (RASTERIZE_BACKWARD_USE_SCHEDULING || ordered)
+        ? pipeline_rasterize_backward[(size_t)scheduled_impl][buffers.is_unsorted_1]
+        : pipeline_rasterize_backward[1][buffers.is_unsorted_1];
+    if (ordered) {
+        resizeDeviceBuffer(ordered_backward_tile_, sizeof(uint32_t));
+        // The existing shader's tile-list branch only changes which tile a group reads.
+        effective_uniforms.use_tile_list = 1u;
+    }
+    const std::vector<_VulkanBuffer> raster_buffers = {
             // inputs
             buffers.sorted_gauss_idx().deviceBuffer,
             buffers.tile_ranges.deviceBuffer,
@@ -531,7 +575,7 @@ void VulkanGSRenderer::executeRasterizeBackward(
             buffers.v_xy_vs.deviceBuffer,
             buffers.v_inv_cov_vs_opacity.deviceBuffer,
             buffers.v_rgb.deviceBuffer,
-            sparse_active_tiles,
+            ordered ? ordered_backward_tile_ : sparse_active_tiles,
             // group & per-splat tables (read only when uniforms.freeze_flags != 0; any valid buffer is bound otherwise)
             uniforms.freeze_flags ? buffers.group_ids.deviceBuffer : sparse_active_tiles,
             uniforms.freeze_flags ? buffers.group_state.deviceBuffer : sparse_active_tiles,
@@ -546,10 +590,29 @@ void VulkanGSRenderer::executeRasterizeBackward(
             depth_enabled ? buffers.v_depths.deviceBuffer : sparse_active_tiles,
             // S104 Phase 12: device-side atomic counters (written only when (uniforms.render_exclude_flags & 4u) != 0)
             ago_gpu_counters_buf_,
-        },
-        GATE_RASTER_BWD,
-        sparse ? &sparse_args : nullptr
-    );
+    };
+    if (!ordered) {
+        executeCompute(dims, &effective_uniforms, sizeof(effective_uniforms), pipeline, raster_buffers,
+                       GATE_RASTER_BWD, sparse ? &sparse_args : nullptr);
+        return;
+    }
+
+    const uint32_t tiles = uniforms.grid_width * uniforms.grid_height;
+    auto& work = PerfTimer::work_counters;
+    for (uint32_t i = 0; i < tiles; ++i) {
+        const uint32_t tile = order == BackwardTileOrder::Descending ? tiles - 1 - i : i;
+        if (i != 0) {
+            // Finish the previous tile's reads of the index and make its gradient writes visible.
+            memoryBarrier(COMPUTE_SHADER_READ_WRITE, TRANSFER_COMPUTE_SHADER_READ_WRITE);
+        }
+        vkCmdUpdateBuffer(command_buffer, ordered_backward_tile_.buffer, 0, sizeof(tile), &tile);
+        bufferMemoryBarrier({{ordered_backward_tile_, TRANSFER_WRITE}}, COMPUTE_SHADER_READ);
+        executeCompute({{1, 1}}, &effective_uniforms, sizeof(effective_uniforms), pipeline, raster_buffers);
+        ++work.backward_dispatches;
+        ++work.backward_tiles_total;
+        ++work.backward_tiles_dispatched;
+    }
+    memoryBarrier(COMPUTE_SHADER_WRITE, TRANSFER_READ);
 
 }
 

@@ -54,6 +54,8 @@ public:
         VulkanGSPipelineBuffers& buffers,
         const _VulkanBuffer* train_depth_weight_buf = nullptr
     );
+    void replayRasterizeBackwardInTileOrder(const VulkanGSRendererUniforms& uniforms,
+                                            VulkanGSPipelineBuffers& buffers, bool reverse);
     // true when the backward pass of the scheduler pick `impl` is dispatched per pixel (2D) rather than per tile
     static bool backwardImplIsPerPixel(int impl) { return impl == 0; }
 
@@ -118,6 +120,12 @@ public:
     bool readAgoGpuCounters(uint32_t out_counters[4]);
 
 private:
+    enum class BackwardTileOrder { Concurrent, Ascending, Descending };
+    void executeRasterizeBackwardImpl(const VulkanGSRendererUniforms& uniforms,
+                                      VulkanGSPipelineBuffers& buffers, const _VulkanBuffer* train_depth_weight_buf,
+                                      BackwardTileOrder order);
+    _VulkanBuffer ordered_backward_tile_;
+
     enum class RasterBackwardImpl {
         PerPixel = 0,
         PerSplat = 1,
