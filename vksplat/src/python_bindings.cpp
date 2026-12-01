@@ -171,8 +171,9 @@ public:
         mod.attr("check")(spirv_dir);
     }
 
-    void initialize(std::string spirv_dir, int device_id) {
+    void initialize(std::string spirv_dir, int device_id, bool trace_gpu_submissions = false) {
         check_shader_freshness(spirv_dir);
+        trainer.requestSubmissionTimestamps(trace_gpu_submissions);
         buffers.num_splats = 0;
 
         std::vector<std::string> spirv_paths = {
@@ -3149,6 +3150,79 @@ public:
         return last_loss;
     }
 
+    py::dict train_steps_slots_with_gpu_timestamps(const std::vector<int>& slots, int start_step) {
+        float loss;
+        VulkanGSPipeline::SubmissionTimestampCapture report;
+        {
+            py::gil_scoped_release release;
+            std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+            trainer.beginSubmissionTimestampCapture();
+            try {
+                loss = train_steps(slots, start_step);
+            } catch (...) {
+                trainer.finishSubmissionTimestampCapture();
+                throw;
+            }
+            report = trainer.finishSubmissionTimestampCapture();
+        }
+
+        py::list submissions;
+        size_t calibrated_count = 0;
+        for (const auto& entry : report.submissions) {
+            py::dict row;
+            row["submission_id"] = entry.submission_id;
+            row["status"] = entry.unavailable_reason ? "unavailable" : "calibrated";
+            row["submit_before_ns"] = entry.submit_before_ns;
+            row["fence_after_ns"] = entry.fence_after_ns;
+            if (entry.unavailable_reason)
+                row["unavailable_reason"] = entry.unavailable_reason;
+            else
+                ++calibrated_count;
+            if (entry.query_available) {
+                row["start_tick"] = entry.start_tick;
+                row["finish_tick"] = entry.finish_tick;
+            }
+            if (entry.calibration_available) {
+                row["device_anchor_tick"] = entry.device_anchor_tick;
+                row["cpu_anchor_ns"] = entry.cpu_anchor_ns;
+                row["sample_before_ns"] = entry.sample_before_ns;
+                row["sample_after_ns"] = entry.sample_after_ns;
+                row["max_deviation_ns"] = entry.max_deviation_ns;
+            }
+            submissions.append(row);
+        }
+        py::dict trace;
+        trace["schema"] = "vksplat.gpu_submission_timestamps.v1";
+        trace["scope"] = "train_steps_main_command_buffer";
+        trace["submissions"] = submissions;
+        trace["dropped_submissions"] = report.dropped_submissions;
+        if (report.unavailable_reason || report.submissions.empty()) {
+            trace["status"] = "unavailable";
+            trace["unavailable_reason"] = report.unavailable_reason ?
+                report.unavailable_reason : "no_command_submissions";
+        } else {
+            if (calibrated_count == 0) {
+                trace["status"] = "unavailable";
+                trace["unavailable_reason"] = "no_correlated_submissions";
+            } else {
+                trace["status"] = calibrated_count < report.submissions.size() || report.dropped_submissions > 0
+                    ? "partial" : "calibrated";
+            }
+            trace["session_id"] = report.session_id;
+            trace["device_uuid"] = report.device_uuid;
+            trace["queue_family"] = report.queue_family;
+            trace["queue_index"] = 0;
+            trace["timestamp_valid_bits"] = report.timestamp_valid_bits;
+            trace["timestamp_period_ns"] = report.timestamp_period_ns;
+            trace["host_clock_domain"] = "CLOCK_MONOTONIC";
+            trace["extension"] = "VK_KHR_calibrated_timestamps";
+        }
+        py::dict result;
+        result["loss"] = loss;
+        result["gpu_submission_timestamps"] = trace;
+        return result;
+    }
+
     float train_step(size_t train_idx, int step) {
         return train_steps({(int)train_idx}, step);
     }
@@ -4595,7 +4669,8 @@ PYBIND11_MODULE(vksplat, m) {
     
     py::class_<VkSplat>(m, "VkSplat")
         .def(py::init<>())
-        .def("initialize", &VkSplat::initialize, "Initialize the trainer with SPIRV code")
+        .def("initialize", &VkSplat::initialize, "Initialize the trainer with SPIRV code",
+             py::arg("spirv_dir"), py::arg("device_id"), py::arg("trace_gpu_submissions") = false)
         .def("set_train_config", &VkSplat::set_train_config, "Set training configuration")
         .def_property_readonly("num_train", &VkSplat::num_train)
         .def_property_readonly("num_val", &VkSplat::num_val)
@@ -4642,6 +4717,9 @@ PYBIND11_MODULE(vksplat, m) {
         .def("train_steps_slots", &VkSplat::train_steps,
              "Alias of train_steps(list_of_train_slots, start_step); returns measured scalar GPU L1 loss of the final step.",
              py::arg("slots"), py::arg("start_step"), py::call_guard<py::gil_scoped_release>())
+        .def("train_steps_slots_with_gpu_timestamps", &VkSplat::train_steps_slots_with_gpu_timestamps,
+             "Run synchronous training and return time-domain receipts for its physical queue submissions.",
+             py::arg("slots"), py::arg("start_step"))
         .def("start_async_opt_worker", &VkSplat::start_async_opt_worker,
              "Start dedicated C++ Vulkan background optimizer thread (idempotent)",
              py::arg("initial_step") = -1,
