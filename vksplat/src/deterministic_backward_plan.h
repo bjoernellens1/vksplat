@@ -138,6 +138,7 @@ size_t windowCapacity(size_t rows, size_t budget, Measure measure) {
 
 struct ScratchReservation {
     std::array<size_t, 8> allocation_limits{};
+    std::array<bool, 8> release{};
     size_t requested = 0;
     size_t device = 0;
     bool admitted = false;
@@ -155,7 +156,33 @@ ScratchReservation reserveScratch(const std::array<size_t, 8>& required,
     }
     result.device = scratchTotal(result.allocation_limits, [](size_t bytes) { return bytes; });
     result.admitted = result.requested <= budget && result.device <= budget;
-    return result;
+    if (result.admitted)
+        return result;
+
+    ScratchReservation fresh;
+    fresh.requested = scratchTotal(required, [](size_t bytes) { return bytes; });
+    for (size_t i = 0; i < required.size(); ++i)
+        fresh.allocation_limits[i] = required[i] == 0 ? 0 : measure(required[i]);
+    fresh.device = scratchTotal(fresh.allocation_limits, [](size_t bytes) { return bytes; });
+    if (fresh.requested > budget || fresh.device > budget)
+        return result;
+
+    // Reserve the entire new layout before deciding which old capacities can stay.
+    fresh.admitted = true;
+    for (size_t i = 0; i < required.size(); ++i) {
+        if (retained_requested[i] == 0 || retained_requested[i] < required[i])
+            continue;
+        const size_t extra = retained_requested[i] - required[i];
+        const size_t other_device_bytes = fresh.device - fresh.allocation_limits[i];
+        if (extra <= budget - fresh.requested && retained_device[i] <= budget - other_device_bytes) {
+            fresh.requested += extra;
+            fresh.device = other_device_bytes + retained_device[i];
+            fresh.allocation_limits[i] = retained_device[i];
+        } else {
+            fresh.release[i] = true;
+        }
+    }
+    return fresh;
 }
 
 inline const char* validateLayout(const std::vector<int32_t>& rows,

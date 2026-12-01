@@ -64,7 +64,39 @@ int main() {
     const auto accepted = reserveScratch(need, retained, actual, 192, align);
     assert(accepted.admitted && accepted.requested == 125 && accepted.device == 192);
     assert((accepted.allocation_limits == std::array<size_t, 8>{64,64,32,0,0,0,0,32}));
-    assert(!reserveScratch(need, retained, actual, 191, align).admitted);
+    assert(std::count(accepted.release.begin(), accepted.release.end(), true) == 0);
+    const auto rejected = reserveScratch(need, retained, actual, 191, align);
+    assert(!rejected.admitted && std::count(rejected.release.begin(), rejected.release.end(), true) == 0);
+
+    // Growing another radix pass while an old window holds slightly larger
+    // intersection buffers can make both individual layouts fit but their union fail.
+    const auto align256 = [](size_t bytes) { return (bytes + 255) / 256 * 256; };
+    const auto prior = scratchSizes(16383, 1016, true);
+    const auto next = scratchSizes(16306, 1516, true);
+    std::array<size_t, 8> prior_actual{};
+    std::transform(prior.begin(), prior.end(), prior_actual.begin(), align256);
+    assert(scratchTotal(prior, align256) <= kMaxWindowScratchBytes);
+    assert(scratchTotal(next, align256) <= kMaxWindowScratchBytes);
+    const auto rebased = reserveScratch(next, prior, prior_actual, kMaxWindowScratchBytes, align256);
+    assert(rebased.admitted && rebased.requested <= kMaxWindowScratchBytes && rebased.device <= kMaxWindowScratchBytes);
+    assert(std::count(rebased.release.begin(), rebased.release.end(), true) == 1);
+    size_t resident = scratchTotal(prior_actual, [](size_t bytes) { return bytes; });
+    for (size_t i = 0; i < next.size(); ++i) {
+        if (rebased.release[i]) {
+            assert(prior[i] > next[i]);
+            assert(rebased.device - rebased.allocation_limits[i] + prior_actual[i] > kMaxWindowScratchBytes);
+        }
+        if (rebased.release[i] || next[i] > prior[i])
+            resident -= prior_actual[i];
+    }
+    for (size_t i = 0; i < next.size(); ++i) {
+        if (rebased.release[i] || next[i] > prior[i]) {
+            assert(rebased.allocation_limits[i] == align256(next[i]));
+            resident += rebased.allocation_limits[i];
+            assert(resident <= kMaxWindowScratchBytes);
+        }
+    }
+    assert(resident == rebased.device);
 
     // Passing the previous FP32 partial sum into the next window preserves
     // ordinal order. Adding independent window sums changes this witness.

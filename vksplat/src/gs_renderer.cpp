@@ -721,6 +721,7 @@ void VulkanGSRenderer::executePerSplatBackwardProbe(const VulkanGSRendererUnifor
         permit_windows ? std::min<size_t>(receipt.intersections, kMaxIntersections) : receipt.intersections,
         receipt.rows, receipt.tiles, 8u * sizeof(sortingKey_t));
     const auto scratch_buffers = backwardProbeScratch();
+    std::array<bool, 8> released{};
     std::array<size_t, 8> before{};
     for (size_t i = 0; i < before.size(); ++i)
         before[i] = scratch_buffers[i]->allocSize;
@@ -805,9 +806,24 @@ void VulkanGSRenderer::executePerSplatBackwardProbe(const VulkanGSRendererUnifor
         } else if (!preparePerSplatProbeShaders(windowed)) {
             receipt.fallback = "missing_deterministic_shaders";
         } else {
-            for (size_t i = 0; i < sizes.size(); ++i) {
-                if (sizes[i] > before[i])
-                    resizeDeviceBuffer(*scratch_buffers[i], sizes[i], true, reservation.allocation_limits[i]);
+            const auto resize = [&] {
+                for (size_t i = 0; i < sizes.size(); ++i) {
+                    if (sizes[i] > scratch_buffers[i]->allocSize)
+                        resizeDeviceBuffer(*scratch_buffers[i], sizes[i], true, reservation.allocation_limits[i]);
+                }
+            };
+            released = reservation.release;
+            if (std::any_of(released.begin(), released.end(), [](bool release) { return release; })) {
+                // Finish queued commands and drop every replaced buffer before
+                // allocating any new capacity so the live budget also bounds the transition.
+                HOST_GUARD;
+                for (size_t i = 0; i < released.size(); ++i) {
+                    if (released[i] || (before[i] != 0 && sizes[i] > before[i]))
+                        destroyBuffer(*scratch_buffers[i]);
+                }
+                resize();
+            } else {
+                resize();
             }
         }
     }
@@ -843,7 +859,7 @@ void VulkanGSRenderer::executePerSplatBackwardProbe(const VulkanGSRendererUnifor
         const auto& scratch = *scratch_buffers[i];
         receipt.scratch_buffer_bytes += scratch.allocSize;
         receipt.scratch_device_bytes += residentBytes(scratch);
-        if (scratch.allocSize != before[i])
+        if (scratch.allocSize != 0 && (scratch.allocSize != before[i] || released[i]))
             ++receipt.scratch_buffer_allocations;
     }
     receipt.windows = std::move(partition.windows);
