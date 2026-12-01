@@ -33,7 +33,10 @@ struct GpuSubmissionTimestamp {
         }
         const auto submit_age = static_cast<long double>(cpu_anchor_ns - submit_before_ns);
         const auto fence_age = static_cast<long double>(cpu_anchor_ns - fence_after_ns);
-        return static_cast<long double>(start_age) * period_ns <= submit_age + max_deviation_ns &&
+        // The driver deviation bounds one shared clock offset for both endpoints.
+        const auto device_duration = static_cast<long double>(start_age - finish_age) * period_ns;
+        return device_duration <= static_cast<long double>(fence_after_ns - submit_before_ns) &&
+               static_cast<long double>(start_age) * period_ns <= submit_age + max_deviation_ns &&
                static_cast<long double>(finish_age) * period_ns + max_deviation_ns >= fence_age;
     }
 };
