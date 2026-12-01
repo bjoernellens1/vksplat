@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <fstream>
 #include <memory>
@@ -49,6 +50,15 @@ public:
     bool isect_capacity_forced = false;  // test hook: skip the proactive capacity growth once
     size_t last_isects = 0;  // intersection count of the last gated step (sizes the next batch)
     const _VulkanBuffer* current_train_depth_buf = nullptr;  // active frame's depth+weight GPU buffer when D1 depth loss is enabled
+    enum class PerSplatProbeMode { Off, Legacy, Deterministic };
+    PerSplatProbeMode persplat_probe_mode_ = PerSplatProbeMode::Off;
+    bool persplat_probe_completed_ = false;
+    int persplat_probe_step_ = 0;
+    uint64_t persplat_probe_generation_ = 0;
+    uint64_t persplat_probe_forward_passes_ = 0;
+    uint64_t persplat_probe_fence_waits_ = 0;
+    uint64_t persplat_probe_submissions_ = 0;
+    size_t persplat_probe_slot_ = 0;
 
     // Component 5: Dedicated C++ Vulkan background optimizer thread + bounded slot ring buffer.
     // Lock order invariant (deadlock-free):
@@ -190,6 +200,9 @@ public:
             "rasterize_backward_2",
             "rasterize_backward_3",
             "rasterize_backward_4",
+            "rasterize_backward_per_splat_partials",
+            "deterministic_backward_keys",
+            "deterministic_backward_gather",
             "cumsum_single_pass",
             "cumsum_block_scan",
             "cumsum_scan_block_sums",
@@ -256,6 +269,7 @@ public:
         trainer.initialize(spirv_paths_dict, device_id);
 
         PerfTimer::reset();
+        persplat_probe_completed_ = false;
     }
 
     py::dict set_train_config(py::dict train_config) {
@@ -817,6 +831,77 @@ public:
             uniforms.render_exclude_flags != 0 || uniforms.freeze_flags != 0)
             throw std::runtime_error("Ordered backward replay requires the dense measured RGB-only diagnostic");
         trainer.replayRasterizeBackwardInTileOrder(uniforms, buffers, reverse);
+    }
+    void set_persplat_backward_probe(const std::string& mode) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        std::lock_guard<std::mutex> async_lock(async_opt_mutex_);
+        if (async_opt_running_ || trainer.isCommandBatchInProgress())
+            throw std::runtime_error("PerSplat probe requires an inactive asynchronous optimizer and command batch");
+        if (mode == "legacy")
+            persplat_probe_mode_ = PerSplatProbeMode::Legacy;
+        else if (mode == "deterministic")
+            persplat_probe_mode_ = PerSplatProbeMode::Deterministic;
+        else if (mode == "off")
+            persplat_probe_mode_ = PerSplatProbeMode::Off;
+        else
+            throw std::invalid_argument("PerSplat probe mode must be off, legacy or deterministic");
+        persplat_probe_completed_ = false;
+    }
+    py::dict get_persplat_backward_probe_receipt() {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        py::dict out;
+        if (!persplat_probe_completed_) {
+            out["status"] = "no_completed_probe_step";
+            return out;
+        }
+        const auto& receipt = trainer.perSplatProbeReceipt();
+        out["status"] = receipt.status;
+        out["fallback"] = receipt.fallback ? py::cast(receipt.fallback) : py::none();
+        out["step"] = persplat_probe_step_;
+        out["native_slot"] = persplat_probe_slot_;
+        out["map_generation"] = persplat_probe_generation_;
+        out["intersections"] = receipt.intersections;
+        out["tiles"] = receipt.tiles;
+        out["rows"] = receipt.rows;
+        out["pack_workgroups"] = receipt.pack_workgroups;
+        out["radix_workgroups"] = receipt.radix_workgroups;
+        out["radix_passes"] = receipt.radix_passes;
+        out["gather_workgroups"] = receipt.gather_workgroups;
+        out["candidate_aux_dispatches"] = receipt.radix_passes * 3 +
+            (receipt.pack_workgroups != 0) + (receipt.gather_workgroups != 0);
+        out["validation_readback_bytes"] = receipt.readback_bytes;
+        out["validation_readback_staging_growth_bytes"] = receipt.readback_staging_growth_bytes;
+        out["partial_clear_bytes"] = receipt.partial_clear_bytes;
+        out["radix_histogram_clear_bytes"] = receipt.radix_histogram_clear_bytes;
+        out["scratch_buffer_bytes"] = receipt.scratch_buffer_bytes;
+        out["scratch_device_bytes"] = receipt.scratch_device_bytes;
+        out["scratch_buffer_allocations"] = receipt.scratch_buffer_allocations;
+        out["layout_host_bytes"] = receipt.layout_host_bytes;
+        out["step_fence_waits"] = persplat_probe_fence_waits_;
+        out["step_queue_submissions"] = persplat_probe_submissions_;
+        return out;
+    }
+    void replay_persplat_probe_oracle(int expected_step, size_t expected_slot, size_t expected_intersections,
+                                      size_t expected_tiles, uint64_t expected_map_generation) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        std::lock_guard<std::mutex> async_lock(async_opt_mutex_);
+        const auto& receipt = trainer.perSplatProbeReceipt();
+        const auto& work = PerfTimer::work_counters;
+        if (!persplat_probe_completed_ || std::strcmp(receipt.status, "deterministic") != 0 ||
+            async_opt_running_ || trainer.isCommandBatchInProgress() ||
+            persplat_probe_step_ != expected_step || persplat_probe_slot_ != expected_slot ||
+            persplat_probe_forward_passes_ != work.forward_passes ||
+            static_cast<uint32_t>(expected_step) != uniforms.step ||
+            expected_intersections != receipt.intersections || buffers.num_indices != expected_intersections ||
+            work.tile_intersections_last != expected_intersections ||
+            expected_tiles != receipt.tiles || buffers.tile_ranges.deviceSize() != expected_tiles + 1 ||
+            static_cast<size_t>(uniforms.grid_width) * uniforms.grid_height != expected_tiles ||
+            buffers.num_splats != receipt.rows || persplat_probe_generation_ != expected_map_generation ||
+            trainer.get_map_generation() != expected_map_generation ||
+            !config.external_strategy_mode || uniforms.use_tile_list != 0 || uniforms.depth_loss_scale != 0.0f ||
+            uniforms.ago_telemetry_enabled != 0 || uniforms.render_exclude_flags != 0 || uniforms.freeze_flags != 0)
+            throw std::runtime_error("PerSplat probe oracle no longer matches the completed deterministic raster");
+        trainer.replayRasterizeBackwardInTileOrder(uniforms, buffers, false);
     }
     py::dict observe_and_apply_rayguard_gpu(
         py::array_t<float, py::array::c_style | py::array::forcecast> depth_m,
@@ -2788,10 +2873,15 @@ public:
         }
     }
     
-    void rasterize_backward() {
+    void rasterize_backward(bool probe = false) {
         set_freeze_flags();
         try {
-            trainer.executeRasterizeBackward(uniforms, buffers, current_train_depth_buf);
+            if (probe) {
+                trainer.executePerSplatBackwardProbe(uniforms, buffers, current_train_depth_buf,
+                    persplat_probe_mode_ == PerSplatProbeMode::Deterministic, config.external_strategy_mode);
+            } else {
+                trainer.executeRasterizeBackward(uniforms, buffers, current_train_depth_buf);
+            }
         } catch (const std::runtime_error& err) {
             _THROW_ERROR(std::string(err.what()) + ". trainer.executeRasterizeBackward failed");
         }
@@ -2804,13 +2894,13 @@ public:
         rasterize_forward();
     }
 
-    void backward_optimize(int step, bool profile = false) {
+    void backward_optimize(int step, bool profile = false, bool probe = false) {
         auto deviceGuard = DeviceGuard(&trainer);
 
         if (profile) {
             trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_BwdStart, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
         }
-        rasterize_backward();
+        rasterize_backward(probe);
         if (profile) {
             trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_BwdEnd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
             trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_OptStart, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
@@ -2970,6 +3060,11 @@ public:
     // Steps with host-visible work (densify, prune, reset, Morton sort) and calls made inside an open
     // command batch: the intersection count is read back mid-forward (one extra fence per step).
     float train_step_sync(size_t train_idx, int step, bool measure_loss = false) {
+        const bool probe = persplat_probe_mode_ != PerSplatProbeMode::Off;
+        VulkanGSPipeline::SubmissionProbe submissions(trainer, probe);
+        const auto fences_before = probe ? PerfTimer::work_counters.fence_waits_total : 0;
+        if (probe)
+            persplat_probe_completed_ = false;
         begin_step(train_idx, step);
         const bool profile = trainer.get_ago_stage_profiling();
         {
@@ -3024,16 +3119,24 @@ public:
             if (measure_loss && (trainer.gateActive() || buffers.num_indices > 0)) {
                 trainer.recordBatchLossL1(uniforms, buffers);
             }
-            backward_optimize(step, profile);
+            backward_optimize(step, profile, probe);
             post_backward_step(step);
         }
         if (profile && !trainer.isCommandBatchInProgress()) {
             trainer.collectAgoStageTimings();
         }
-        if (measure_loss && !trainer.isCommandBatchInProgress()) {
-            return trainer.readBatchLossL1();
+        const float loss = measure_loss && !trainer.isCommandBatchInProgress()
+            ? trainer.readBatchLossL1() : std::numeric_limits<float>::quiet_NaN();
+        if (probe) {
+            persplat_probe_step_ = step;
+            persplat_probe_slot_ = train_idx;
+            persplat_probe_generation_ = trainer.get_map_generation();
+            persplat_probe_forward_passes_ = PerfTimer::work_counters.forward_passes;
+            persplat_probe_fence_waits_ = PerfTimer::work_counters.fence_waits_total - fences_before;
+            persplat_probe_submissions_ = submissions.count;
+            persplat_probe_completed_ = true;
         }
-        return std::numeric_limits<float>::quiet_NaN();
+        return loss;
     }
 
     // One step recorded into the open gated batch: no host readback and no fence; see step_gate.slang.
@@ -3158,6 +3261,9 @@ public:
     }
 
     float train_steps_unlocked(const std::vector<int>& indices, int first_step) {
+        const bool probe = persplat_probe_mode_ != PerSplatProbeMode::Off;
+        if (probe && (indices.size() != 1 || trainer.isCommandBatchInProgress()))
+            throw std::runtime_error("PerSplat probe needs exactly one slot in its own synchronous command batch");
         if (indices.empty()) {
             return std::numeric_limits<float>::quiet_NaN();
         }
@@ -3180,7 +3286,7 @@ public:
         size_t i = 0;
         while (i < indices.size()) {
             const int step = first_step + (int)i;
-            if (buffers.num_splats == 0 || trainer.isCommandBatchInProgress() || !trainer.stepIsDeferrable(config, step)) {
+            if (probe || buffers.num_splats == 0 || trainer.isCommandBatchInProgress() || !trainer.stepIsDeferrable(config, step)) {
                 const bool is_last = (i + 1 == indices.size());
                 const float step_loss = train_step_sync((size_t)indices[i], step, is_last);
                 if (is_last) {
@@ -3304,6 +3410,8 @@ public:
 
     void start_async_opt_worker(int initial_step = -1, size_t max_queue_size = 256u, size_t batch_size = 2u) {
         std::lock_guard<std::mutex> lock(async_opt_mutex_);
+        if (persplat_probe_mode_ != PerSplatProbeMode::Off)
+            throw std::runtime_error("Asynchronous optimizer cannot start while a PerSplat probe is enabled");
         if (async_opt_running_) {
             return;
         }
@@ -4809,6 +4917,16 @@ PYBIND11_MODULE(vksplat, m) {
              "workgroup per tile in a fixed order. No optimizer update. Invoke before the next render or map mutation.",
              py::arg("expected_intersections"), py::arg("expected_tiles"),
              py::arg("expected_map_generation"), py::arg("reverse"))
+        .def("set_persplat_backward_probe", &VkSplat::set_persplat_backward_probe,
+             "L0 only: off, matched synchronous legacy PerSplat, or bounded deterministic PerSplat.",
+             py::arg("mode"))
+        .def("get_persplat_backward_probe_receipt", &VkSplat::get_persplat_backward_probe_receipt,
+             "Receipt from the last completed probe step, including explicit fallback and auxiliary work.")
+        .def("replay_persplat_probe_oracle", &VkSplat::replay_persplat_probe_oracle,
+             "Replace live gradient scratch with the matched ascending PerSplat oracle. Invoke after saving "
+             "candidate values and before another render or map mutation. Does not update the optimizer.",
+             py::arg("expected_step"), py::arg("expected_slot"), py::arg("expected_intersections"),
+             py::arg("expected_tiles"), py::arg("expected_map_generation"))
         .def("observe_and_apply_rayguard_gpu", &VkSplat::observe_and_apply_rayguard_gpu,
              "GPU-resident incremental RayGuard: uploads only HxW depth map, accumulates UID-keyed evidence on GPU, applies sparse logit opacity decay, and reads back 16-byte stats",
              py::arg("depth_m"), py::arg("fx"), py::arg("fy"), py::arg("cx"), py::arg("cy"),

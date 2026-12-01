@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gs_pipeline.h"
+#include "deterministic_backward_plan.h"
 
 #include "perf_timer.h"
 #include "scheduler.h"
@@ -56,12 +57,36 @@ public:
     );
     void replayRasterizeBackwardInTileOrder(const VulkanGSRendererUniforms& uniforms,
                                             VulkanGSPipelineBuffers& buffers, bool reverse);
+    struct PerSplatProbeReceipt {
+        const char* status = "disabled";
+        const char* fallback = nullptr;
+        uint64_t intersections = 0;
+        uint64_t tiles = 0;
+        uint64_t rows = 0;
+        uint64_t pack_workgroups = 0;
+        uint64_t radix_workgroups = 0;
+        uint64_t radix_passes = 0;
+        uint64_t gather_workgroups = 0;
+        uint64_t readback_bytes = 0;
+        uint64_t readback_staging_growth_bytes = 0;
+        uint64_t partial_clear_bytes = 0;
+        uint64_t radix_histogram_clear_bytes = 0;
+        uint64_t scratch_buffer_bytes = 0;
+        uint64_t scratch_device_bytes = 0;
+        uint64_t scratch_buffer_allocations = 0;
+        uint64_t layout_host_bytes = 0;
+    };
+    void executePerSplatBackwardProbe(const VulkanGSRendererUniforms& uniforms,
+                                    VulkanGSPipelineBuffers& buffers, const _VulkanBuffer* depth,
+                                    bool deterministic, bool external_strategy);
+    const PerSplatProbeReceipt& perSplatProbeReceipt() const { return persplat_probe_receipt_; }
     // true when the backward pass of the scheduler pick `impl` is dispatched per pixel (2D) rather than per tile
     static bool backwardImplIsPerPixel(int impl) { return impl == 0; }
 
     // read_count: legacy path, blocks on a fence to learn the intersection count on the host
     void executeCalculateIndexBufferOffset(VulkanGSPipelineBuffers& buffers, bool read_count=true);
-    void executeSort(const VulkanGSRendererUniforms& uniforms, VulkanGSPipelineBuffers& buffers, int num_bits);
+    void executeSort(const VulkanGSRendererUniforms& uniforms, VulkanGSPipelineBuffers& buffers,
+                     int num_bits, bool backward_sidecar = false);
     // Diagnostic only, after the completed raster and before its resident buffers are reused.
     void readSortedRasterPrefixes(VulkanGSPipelineBuffers& buffers, size_t intersections,
                                   void* keys, int32_t* rows, size_t offsets, int32_t* tile_offsets);
@@ -120,11 +145,22 @@ public:
     bool readAgoGpuCounters(uint32_t out_counters[4]);
 
 private:
-    enum class BackwardTileOrder { Concurrent, Ascending, Descending };
+    enum class BackwardTileOrder { Concurrent, Ascending, Descending, ConcurrentPerSplat, PerSplatPartials };
     void executeRasterizeBackwardImpl(const VulkanGSRendererUniforms& uniforms,
                                       VulkanGSPipelineBuffers& buffers, const _VulkanBuffer* train_depth_weight_buf,
                                       BackwardTileOrder order);
     _VulkanBuffer ordered_backward_tile_;
+    PerSplatProbeReceipt persplat_probe_receipt_;
+    VulkanGSPipelineBuffers backward_radix_scratch_;
+    Buffer<float> backward_partials_;
+    std::array<_VulkanBuffer*, 7> backwardProbeScratch();
+    void executePerSplatGather(const VulkanGSRendererUniforms& uniforms, VulkanGSPipelineBuffers& buffers,
+                              const DeterministicBackward::Plan& plan);
+    bool preparePerSplatProbeShaders();
+    std::array<std::string, 3> backward_probe_shader_paths_;
+    _ComputePipeline pipeline_backward_partials_ = _ComputePipeline(22);
+    _ComputePipeline pipeline_backward_keys_ = _ComputePipeline(3);
+    _ComputePipeline pipeline_backward_gather_ = _ComputePipeline(6);
 
     enum class RasterBackwardImpl {
         PerPixel = 0,

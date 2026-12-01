@@ -737,6 +737,7 @@ void VulkanGSPipeline::endCommandBatch(bool use_fence) {
         use_fence ? fence : VK_NULL_HANDLE) != VK_SUCCESS) {
         _THROW_ERROR("Failed to submit batch");
     }
+    countProbeSubmission();
     
     commandBatchInProgress = false;
 

@@ -29,7 +29,11 @@ layout(binding=5) StructuredBuffer<float4> final_pixel_state;
 layout(binding=6) StructuredBuffer<int32_t> n_contributors;
 layout(binding=7) StructuredBuffer<float4> v_current_pixel_state;
 
+#if DETERMINISTIC_PER_SPLAT
+layout(binding=8) RWStructuredBuffer<float> out_intersection_partials;
+#else
 layout(binding=8) RWByteAddressBuffer out_v_xy_vs;
+#endif
 layout(binding=9) RWByteAddressBuffer out_v_inv_cov_vs_opacity;
 layout(binding=10) RWByteAddressBuffer out_v_rgb;
 layout(binding=11) StructuredBuffer<uint32_t> active_tiles;  // compacted tile list when uniforms.use_tile_list
@@ -286,6 +290,25 @@ void main(
       #endif
         if (active && splat_id >= 0) {
             const uint freeze = splat_freeze_mode(splat_id, uniforms.freeze_flags, uniforms.num_groups, group_ids, group_state, splat_state);
+          #if DETERMINISTIC_PER_SPLAT
+            // PIXEL_BATCH_SIZE == TILE_SIZE. Distinct active threads cover
+            // disjoint ordinals, each in exactly one tile range and one round.
+            // The cleared record also covers clipped and culled tail entries.
+            const uint base = 9u * uint(splat_gid);
+            if (freeze == 0) {
+                out_intersection_partials[base + 0] = v_xy_vs.x;
+                out_intersection_partials[base + 1] = v_xy_vs.y;
+                out_intersection_partials[base + 2] = v_inv_cov_vs_opacity.x;
+                out_intersection_partials[base + 3] = v_inv_cov_vs_opacity.y;
+                out_intersection_partials[base + 4] = v_inv_cov_vs_opacity.z;
+                out_intersection_partials[base + 5] = v_inv_cov_vs_opacity.w;
+            }
+            if (freeze != 2) {
+                out_intersection_partials[base + 6] = v_rgb.x;
+                out_intersection_partials[base + 7] = v_rgb.y;
+                out_intersection_partials[base + 8] = v_rgb.z;
+            }
+          #else
             if (freeze == 0) {
                 _ATOMIC_ADD(out_v_xy_vs, 2*splat_id+0, v_xy_vs.x);
                 _ATOMIC_ADD(out_v_xy_vs, 2*splat_id+1, v_xy_vs.y);
@@ -308,6 +331,7 @@ void main(
                     _ATOMIC_ADD(out_ago_abs_grad, splat_id, ago_abs_grad);
                 }
             }
+          #endif
         }
 
     }  // for (int i = 0; i < rounds; i++)

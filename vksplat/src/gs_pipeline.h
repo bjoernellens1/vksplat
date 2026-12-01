@@ -69,6 +69,23 @@ public:
     void retireDeviceBuffer(const _VulkanBuffer& old_buffer) { retired_buffers.push_back(old_buffer); }
 
     void beginCommandBatch();
+    class SubmissionProbe {
+    public:
+        SubmissionProbe(VulkanGSPipeline& pipeline, bool enabled)
+            : pipeline_(enabled ? &pipeline : nullptr) {
+            if (pipeline_)
+                pipeline_->submission_probe_count_ = &count;
+        }
+        ~SubmissionProbe() {
+            if (pipeline_)
+                pipeline_->submission_probe_count_ = nullptr;
+        }
+        SubmissionProbe(const SubmissionProbe&) = delete;
+        SubmissionProbe& operator=(const SubmissionProbe&) = delete;
+        uint64_t count = 0;
+    private:
+        VulkanGSPipeline* pipeline_;
+    };
     void endCommandBatch(bool use_fence = true);
     void waitIdle() { if (device != VK_NULL_HANDLE) vkDeviceWaitIdle(device); }
     bool isCommandBatchInProgress() const {
@@ -339,10 +356,15 @@ protected:
     void createHostReadbackBuffer(size_t size_bytes, VkBuffer& buffer, VkDeviceMemory& memory, void*& mapped_ptr);
     void destroyHostReadbackBuffer(VkBuffer& buffer, VkDeviceMemory& memory);
     void fullBarrier();
+    void countProbeSubmission() {
+        if (submission_probe_count_)
+            ++*submission_probe_count_;
+    }
 
     void _displayImage(Buffer<float>& pixels, int width, bool reverse_alpha);
 
 private:
+    uint64_t* submission_probe_count_ = nullptr;
     void destroyComputePipeline(_ComputePipeline &pipeline);
 };
 

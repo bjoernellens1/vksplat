@@ -383,6 +383,7 @@ void VulkanGSPipeline::uploadDeviceAsync(_VulkanBuffer& dst, const void* src, si
     submit.pCommandBuffers = &slot.cb;
     if (vkQueueSubmit(command_queue, 1, &submit, slot.fence) != VK_SUCCESS)
         _THROW_ERROR("Failed to submit upload batch");
+    countProbeSubmission();
     slot.pending = true;
 }
 
@@ -432,6 +433,7 @@ void VulkanGSPipeline::submitAppendRecording() {
     submit.pCommandBuffers = &append_cb;
     if (vkQueueSubmit(command_queue, 1, &submit, append_fence) != VK_SUCCESS)
         _THROW_ERROR("Failed to submit append batch");
+    countProbeSubmission();
     append_pending = true;
 }
 

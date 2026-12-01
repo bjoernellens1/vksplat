@@ -39,6 +39,7 @@ class ShaderJob:
     """Represents a single shader compilation job"""
     name: str
     defines: Dict[str, int]
+    fp_mode: Optional[str] = None
 
 
 class ShaderCompiler:
@@ -175,7 +176,10 @@ class ShaderCompiler:
         
         # Add target and other args
         cmd.extend(["-target", target])
-        cmd.extend(self.config.slangc_compile_args.split())
+        args = self.config.slangc_compile_args.split()
+        if job.fp_mode is not None:
+            args[args.index("-fp-mode") + 1] = job.fp_mode
+        cmd.extend(args)
         cmd.extend(["-o", str(output_file)])
         
         output = subprocess.run(cmd, capture_output=True, text=True, check=True)
@@ -325,11 +329,22 @@ class ShaderCompiler:
                 "GROUP_REDUCE_BEFORE_ATOMIC": tensor_bwd_configs[max(i-2,0)][2],
             })
             for i in range(2+len(tensor_bwd_configs))
+        ] + [
+            ShaderJob("rasterize_backward_per_splat_partials", {
+                "EXPORT_MODE": backward, "BACKWARD_MODE": 1,
+                "USE_SUBGROUP_OPERATIONS": 0, "SPLAT_BATCH_SIZE": 8,
+                "GROUP_REDUCE_BEFORE_ATOMIC": 0, "DETERMINISTIC_PER_SPLAT": 1,
+            }),
         ], ["config.slang", "utils.slang",
             "alphablend_shader_bwd_per_pixel.slang",
             "alphablend_shader_bwd_per_splat.slang",
             "alphablend_shader_bwd_tensor.slang"
         ]))
+
+        jobs.append(("deterministic_backward.slang", [
+            ShaderJob("deterministic_backward_keys", {"ENTRY": 0}),
+            ShaderJob("deterministic_backward_gather", {"ENTRY": 1}, fp_mode="precise"),
+        ], []))
 
         # Tile Shaders
         jobs.append(("tile_shader.slang", [
