@@ -36,6 +36,9 @@ public:
     static constexpr size_t kMaxTrackedSlots = 4096;
 
     ActionId enqueue(const std::vector<int>& slots, size_t capacity, bool tracked) {
+        if (failed_) {
+            throw std::runtime_error("Async optimizer worker failed; stop and restart it before submitting slots");
+        }
         ActionId submission_id = 0;
         if (tracked) {
             if (slots.empty()) {
@@ -63,6 +66,9 @@ public:
         return submission_id;
     }
 
+    bool failed() const noexcept { return failed_; }
+    void restart() noexcept { failed_ = false; }
+
     bool empty() const noexcept { return queue_.empty(); }
     size_t size() const noexcept { return queue_.size(); }
     uint64_t dropped_slots() const noexcept { return dropped_slots_; }
@@ -73,21 +79,21 @@ public:
         return slot;
     }
 
-    void cancel_pending() {
+    void cancel_pending(std::string_view reason = "worker_stopped") {
         while (!empty()) {
-            record(queue_.front(), CompletionStatus::CANCELLED, "worker_stopped");
+            record(queue_.front(), CompletionStatus::CANCELLED, reason);
             queue_.pop_front();
         }
     }
 
-    void record_batch(
+    bool record_batch(
         const std::vector<AsyncOptSlot>& batch, std::optional<size_t> train_slots, bool has_splats,
         bool settled, std::string_view error
     ) {
+        bool tracked = false;
+        bool batch_failed = false;
         for (const auto& slot : batch) {
-            if (slot.submission_id == 0) {
-                continue;
-            }
+            tracked = tracked || slot.submission_id != 0;
             if (train_slots && !slot.available(*train_slots)) {
                 record(slot, CompletionStatus::REJECTED_STALE, "train_slot_unavailable");
             } else if (train_slots && !has_splats) {
@@ -95,10 +101,17 @@ public:
             } else if (train_slots && settled) {
                 record(slot, CompletionStatus::OK, "");
             } else {
+                batch_failed = true;
                 record(slot, CompletionStatus::FAILED_EXECUTION,
                        error.empty() ? std::string_view("native_batch_unconfirmed") : error);
             }
         }
+        if (tracked && batch_failed) {
+            failed_ = true;
+            cancel_pending("worker_failed");
+            return true;
+        }
+        return false;
     }
 
     std::vector<AsyncOptSlotOutcome> poll_outcomes() {
@@ -118,6 +131,7 @@ private:
     ActionId next_submission_id_ = 1;
     size_t outstanding_ = 0;
     uint64_t dropped_slots_ = 0;
+    bool failed_ = false;
 };
 
 }  // namespace vksplat::ago

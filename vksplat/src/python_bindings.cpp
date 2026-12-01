@@ -3166,7 +3166,7 @@ public:
             {
                 std::unique_lock<std::mutex> lock(async_opt_mutex_);
                 async_opt_cv_.wait(lock, [this]() {
-                    return async_opt_stop_requested_ || !async_opt_queue_.empty();
+                    return async_opt_stop_requested_ || (!async_opt_queue_.failed() && !async_opt_queue_.empty());
                 });
                 if (async_opt_stop_requested_) {
                     async_opt_queue_.cancel_pending();
@@ -3218,7 +3218,9 @@ public:
 
             {
                 std::lock_guard<std::mutex> lock(async_opt_mutex_);
-                if (executed > 0u) {
+                const bool worker_failed = async_opt_queue_.record_batch(
+                    batch, train_slots, has_splats, settled, step_error);
+                if (executed > 0u && !worker_failed) {
                     async_opt_completed_steps_ += executed;
                     async_opt_next_step_ = batch_first_step + static_cast<int>(executed);
                     async_opt_total_step_ms_ += elapsed_ms;
@@ -3228,8 +3230,9 @@ public:
                 }
                 if (!step_error.empty()) {
                     async_opt_last_error_ = step_error;
+                } else if (worker_failed) {
+                    async_opt_last_error_ = "native_batch_unconfirmed";
                 }
-                async_opt_queue_.record_batch(batch, train_slots, has_splats, settled, step_error);
                 async_opt_in_flight_ = false;
                 if (async_opt_queue_.empty()) {
                     async_opt_drained_cv_.notify_all();
@@ -3252,6 +3255,7 @@ public:
         async_opt_in_flight_ = false;
         async_opt_last_error_.clear();
         async_opt_thread_ = std::thread(&VkSplat::async_opt_worker_loop, this);
+        async_opt_queue_.restart();
         async_opt_running_ = true;
     }
 

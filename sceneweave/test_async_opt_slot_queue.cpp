@@ -45,15 +45,34 @@ int main() {
     // have been submitted before the exception. Stale slots remain distinguishable.
     const auto third = queue.enqueue({0, -1}, 4, true);
     batch = {queue.pop(), queue.pop()};
+    const auto tail = queue.enqueue({1, 1}, 4, true);
+    queue.enqueue({2}, 4, false);
     queue.record_batch(batch, 3, true, false, "device refused batch");
+    assert(queue.empty());  // flush can settle without dispatching the pending tail
     outcomes = queue.poll_outcomes();
-    assert(outcomes.size() == 2);
+    assert(outcomes.size() == 4);
     assert(outcomes[0].slot.submission_id == third);
     assert(outcomes[0].status == CompletionStatus::FAILED_EXECUTION);
     assert(outcomes[0].reason == "device refused batch");
     assert(outcomes[1].status == CompletionStatus::REJECTED_STALE);
+    for (size_t i = 0; i < 2; ++i) {
+        const auto& outcome = outcomes[i + 2];
+        assert(outcome.slot.submission_id == tail && outcome.slot.ordinal == i);
+        assert(outcome.status == CompletionStatus::CANCELLED && outcome.reason == "worker_failed");
+    }
+    for (bool tracked : {false, true}) {
+        bool rejected = false;
+        try {
+            queue.enqueue({0}, 4, tracked);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        assert(rejected);
+    }
 
+    queue.restart();
     const auto fourth = queue.enqueue({0}, 4, true);
+    assert(fourth > tail);
     queue.record_batch({queue.pop()}, 3, false, false, "");
     outcomes = queue.poll_outcomes();
     assert(outcomes.size() == 1 && outcomes[0].slot.submission_id == fourth);
@@ -72,4 +91,28 @@ int main() {
     assert(queue.pop().index == 2);
     assert(queue.poll_outcomes().size() == AsyncOptSlotQueue::kMaxTrackedSlots);
     assert(queue.enqueue({1}, 1, true) > fourth);
+    const auto no_fence_tail = queue.enqueue({0}, 2, true);
+    queue.record_batch({queue.pop()}, 3, true, false, "");
+    assert(queue.failed() && queue.empty());
+    outcomes = queue.poll_outcomes();
+    assert(outcomes.size() == 2);
+    assert(outcomes[0].reason == "native_batch_unconfirmed");
+    assert(outcomes[1].slot.submission_id == no_fence_tail && outcomes[1].reason == "worker_failed");
+
+    // A mixed batch's failed legacy dispatch also fences the worker, even if
+    // the tracked slot in the same batch was independently proven unavailable.
+    queue.restart();
+    queue.enqueue({1}, 4, false);
+    const auto mixed = queue.enqueue({5, 0}, 4, true);
+    queue.record_batch({queue.pop(), queue.pop()}, 3, true, false, "device refused batch");
+    assert(queue.failed() && queue.empty());
+    outcomes = queue.poll_outcomes();
+    assert(outcomes.size() == 2 && outcomes[0].slot.submission_id == mixed);
+    assert(outcomes[0].status == CompletionStatus::REJECTED_STALE);
+    assert(outcomes[1].status == CompletionStatus::CANCELLED);
+
+    queue.restart();
+    queue.enqueue({0, 0}, 4, false);
+    queue.record_batch({queue.pop()}, 3, true, true, "");
+    assert(!queue.failed() && queue.size() == 1 && queue.poll_outcomes().empty());
 }
