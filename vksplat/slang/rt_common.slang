@@ -40,7 +40,8 @@ float4 rt_load4(StructuredBuffer<float> buf, uint i) {
 // Peak response of one oriented Gaussian along a ray (3DGRT/GOF convention): in the Gaussian's scaled local
 // frame og/rg the ray is og + t rg, the peak is at t* = -B/A and the alpha there is opacity * exp(-d2/2) with
 // d2 = |og x rg|^2 / A (the Lagrange form, free of the cancellation in C - B^2/A).
-// Returns true when t* lies in (tmin, tmax) and alpha >= alpha_thr.
+// Returns true when t* lies in (tmin, tmax) and alpha >= alpha_thr. The cheap range test runs before the
+// cross product / exp, so a candidate whose peak is behind the current best hit costs no transcendental.
 bool rt_gaussian_peak(
     float3 o, float3 d, float3 mean, float3 scale, float4 quat, float opacity,
     float tmin, float tmax, float alpha_thr, out float t_star
@@ -53,12 +54,22 @@ bool rt_gaussian_peak(
     float A = dot(rg, rg);
     if (!(A > 1e-12))
         return false;
-    float B = dot(og, rg);
-    t_star = -B / A;
+    t_star = -dot(og, rg) / A;
+    if (!(t_star > tmin && t_star < tmax))
+        return false;
     float3 cr = cross(og, rg);
     float d2 = dot(cr, cr) / A;
-    float alpha = opacity * exp(-0.5 * d2);
-    return t_star > tmin && t_star < tmax && alpha >= alpha_thr;
+    return opacity * exp(-0.5 * d2) >= alpha_thr;
+}
+
+// Half-extent multiplier (in sigmas) outside which a Gaussian of peak opacity `opacity` is below alpha_min: the
+// exact bound of {x : opacity * exp(-m2(x)/2) >= alpha_min} is m <= sqrt(2 ln(opacity / alpha_min)). It is
+// clamped to [0, k_sigma]; a tiny relative margin absorbs float rounding. alpha_min <= 0 keeps plain k_sigma.
+float rt_alpha_extent(float opacity, float alpha_min, float k_sigma) {
+    if (!(alpha_min > 0.0))
+        return k_sigma;
+    float k = sqrt(max(2.0 * log(max(opacity, 1e-30) / alpha_min), 0.0));
+    return min(k * 1.002 + 1e-3, k_sigma);
 }
 
 // unit axis of the Gaussian with the smallest scale (the surfel normal), flipped to face the ray origin

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstring>
 
+uint32_t findMemoryType(VkPhysicalDevice physical_device, uint32_t type_filter, VkMemoryPropertyFlags properties);  // buffer.cpp
+
 namespace {
 
 constexpr VkBufferUsageFlags kAsInput = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
@@ -11,7 +13,7 @@ struct NearestUniforms { uint32_t num_rays, cull_mask; float tmin, tmax; };
 struct GaussianUniforms { uint32_t num_rays; float tmin, tmax, alpha_thr; };
 struct FreeSpaceUniforms { uint32_t num_points, num_cams; float eps, tmax, tmin; };
 struct DonorUniforms { uint32_t num_points, num_rays; float tmin, tmax, alpha_thr, phase, lift; };
-struct AabbUniforms { uint32_t num_splats, use_eligible; float k_sigma, opacity_min; };
+struct AabbUniforms { uint32_t num_splats, use_eligible; float k_sigma, opacity_min, alpha_min; };
 
 [[noreturn]] void fail(const std::string& msg) { throw std::runtime_error("vksplat RT: " + msg); }
 
@@ -82,8 +84,15 @@ void RTScene::release() {
     destroyAccel(gauss_);
     destroyAccel(tlas_);
     for (_VulkanBuffer* b : {&tri_vtx_, &tri_idx_, &aabb_, &scratch_, &instances_, &eligible_, &dummy_,
-                             &in_o_, &in_d_, &in_pts_, &in_nrm_, &in_cam_})
+                             &in_o_, &in_d_, &in_pts_, &in_nrm_, &in_fpts_, &in_cam_})
         vk_.destroyBuffer(*b);
+    if (stage_buf_ != VK_NULL_HANDLE) {
+        vkDestroyBuffer(vk_.device, stage_buf_, nullptr);
+        vkFreeMemory(vk_.device, stage_mem_, nullptr);   // also unmaps
+        stage_buf_ = VK_NULL_HANDLE;
+        stage_mem_ = VK_NULL_HANDLE;
+        stage_ptr_ = nullptr;
+    }
     for (auto& b : res_)
         vk_.destroyBuffer(b);
     auto& all = vk_.all_compute_pipelines;
@@ -245,8 +254,13 @@ void RTScene::rebuildTLAS() {
     };
     add(tri_, 0x1u, 0u);
     add(gauss_, 0x2u, 1u);
-    vkCmdUpdateBuffer(vk_.command_buffer, instances_.buffer, 0, count * sizeof(inst[0]), inst);
-    barrier();
+    // the instance records only change with a BLAS address; an UPDATE refit keeps both, so skip the copy + barrier
+    if (inst_tri_addr_ != tri_.address || inst_gauss_addr_ != gauss_.address) {
+        vkCmdUpdateBuffer(vk_.command_buffer, instances_.buffer, 0, count * sizeof(inst[0]), inst);
+        barrier();
+        inst_tri_addr_ = tri_.address;
+        inst_gauss_addr_ = gauss_.address;
+    }
 
     VkAccelerationStructureGeometryKHR geom = {};
     geom.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
@@ -391,20 +405,22 @@ void RTScene::setGaussianMask(const uint32_t* mask, size_t count) {
 }
 
 void RTScene::runAabbKernel(VulkanGSPipelineBuffers& b, size_t n) {
-    AabbUniforms u = {(uint32_t)n, use_eligible_ ? 1u : 0u, gauss_k_sigma_, gauss_opacity_min_};
+    AabbUniforms u = {(uint32_t)n, use_eligible_ ? 1u : 0u, gauss_k_sigma_, gauss_opacity_min_, gauss_alpha_min_};
     args_.assign({b.xyz_ws.deviceBuffer, b.rotations.deviceBuffer, b.scales_opacs.deviceBuffer,
                   use_eligible_ ? eligible_ : dummy_, aabb_});
     vk_.executeCompute({{n, 256}}, &u, sizeof(u), pl_aabb_, args_);
 }
 
-// Shared by buildGaussians / refitGaussians. `update` requests the in-place UPDATE path; it is taken only when the
-// BLAS was built with ALLOW_UPDATE, the primitive count is unchanged and no storage had to be reallocated.
+// Shared by buildGaussians / refitGaussians.
 bool RTScene::refitGaussians(VulkanGSPipelineBuffers& b, bool force_rebuild) {
     requireScene(false, true);
     return gaussianPass(b, force_rebuild);
 }
 
-bool RTScene::gaussianPass(VulkanGSPipelineBuffers& b, bool force_rebuild) {
+// Host half of a Gaussian refit: validation and every allocation / driver size query, no command recording.
+// `update` requests the in-place UPDATE path; it is taken only when the BLAS was built with ALLOW_UPDATE, the
+// primitive count is unchanged and no storage had to be reallocated.
+RTScene::GaussPlan RTScene::prepareGaussians(VulkanGSPipelineBuffers& b, bool force_rebuild) {
     requireScene(false, false);
     const size_t n = b.num_splats;
     if (n == 0)
@@ -422,22 +438,29 @@ bool RTScene::gaussianPass(VulkanGSPipelineBuffers& b, bool force_rebuild) {
     const size_t aabb_before = aabb_.allocSize;
     ensureBuffer(aabb_, 24 * (size_t)capacity, kAsInput, true);
 
-    VkAccelerationStructureGeometryKHR geom = {};
-    geom.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
-    geom.geometryType = VK_GEOMETRY_TYPE_AABBS_KHR;
-    geom.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
-    geom.geometry.aabbs.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR;
-    geom.geometry.aabbs.data.deviceAddress = bufferAddress(vk_, aabb_);
-    geom.geometry.aabbs.stride = 24;
+    GaussPlan plan;
+    plan.n = (uint32_t)n;
+    plan.geom.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+    plan.geom.geometryType = VK_GEOMETRY_TYPE_AABBS_KHR;
+    plan.geom.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+    plan.geom.geometry.aabbs.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR;
+    plan.geom.geometry.aabbs.data.deviceAddress = bufferAddress(vk_, aabb_);
+    plan.geom.geometry.aabbs.stride = 24;
 
-    const auto sizes = queryBlasSizes(geom, gauss_.flags, capacity);
-    ensureAccel(gauss_, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, sizes.accelerationStructureSize);
+    // the driver size query depends only on (capacity, flags): cache it across refits
+    if (gauss_sizes_capacity_ != capacity || gauss_sizes_flags_ != gauss_.flags) {
+        gauss_sizes_ = queryBlasSizes(plan.geom, gauss_.flags, capacity);
+        gauss_sizes_capacity_ = capacity;
+        gauss_sizes_flags_ = gauss_.flags;
+    }
+    ensureAccel(gauss_, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, gauss_sizes_.accelerationStructureSize);
     gauss_.prim_capacity = capacity;
-    gauss_.build_scratch = sizes.buildScratchSize;
-    gauss_.update_scratch = sizes.updateScratchSize;
+    gauss_.build_scratch = gauss_sizes_.buildScratchSize;
+    gauss_.update_scratch = gauss_sizes_.updateScratchSize;
 
     const bool reallocated = grow || aabb_.allocSize != aabb_before || stats_.as_allocations != allocs_before;
-    const bool update = gauss_allow_update_ && !force_rebuild && !reallocated && n == gauss_.prims;
+    plan.update = gauss_allow_update_ && !force_rebuild && !reallocated && n == gauss_.prims &&
+                  !(gauss_max_updates_ > 0 && gauss_updates_since_build_ >= gauss_max_updates_);
 
     if (tlas_.handle == VK_NULL_HANDLE) {
         tlas_.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
@@ -448,27 +471,43 @@ bool RTScene::gaussianPass(VulkanGSPipelineBuffers& b, bool force_rebuild) {
         bindTLAS();
     }
     ensureScratch(std::max({gauss_.build_scratch, gauss_.update_scratch, tlas_.build_scratch}));
+    return plan;
+}
 
+// Recording half: AABB kernel -> BLAS build / UPDATE -> TLAS, one timestamp after each (stamp_index advances 3).
+// The caller holds a DeviceGuard and has issued the barrier for the optimizer's / staged writes.
+void RTScene::recordGaussians(VulkanGSPipelineBuffers& b, const GaussPlan& plan, uint32_t& stamp_index) {
+    runAabbKernel(b, plan.n);
+    barrier();
+    stamp(stamp_index++);
+    recordBlas(gauss_, plan.geom, plan.n, plan.update);
+    barrier();
+    stamp(stamp_index++);
+    rebuildTLAS();
+    barrier();
+    stamp(stamp_index++);
+}
+
+void RTScene::commitGaussians(const GaussPlan& plan) {
+    gauss_.prims = plan.n;
+    stats_.gaussians = plan.n;
+    stats_.gaussian_updatable = gauss_allow_update_;
+    if (plan.update) { stats_.gaussian_refits++; gauss_updates_since_build_++; }
+    else { stats_.gaussian_builds++; gauss_updates_since_build_ = 0; }
+}
+
+bool RTScene::gaussianPass(VulkanGSPipelineBuffers& b, bool force_rebuild) {
+    const GaussPlan plan = prepareGaussians(b, force_rebuild);
     const bool nested = vk_.isCommandBatchInProgress();
+    uint32_t si = 0;
     {
         DeviceGuard dg(&vk_);
         vkCmdResetQueryPool(vk_.command_buffer, query_pool_, 0, kQueries);
         barrier();  // the optimizer's writes to the splat buffers
-        stamp(0);
-        runAabbKernel(b, n);
-        barrier();
-        stamp(1);
-        recordBlas(gauss_, geom, (uint32_t)n, update);
-        barrier();
-        stamp(2);
-        rebuildTLAS();
-        barrier();
-        stamp(3);
+        stamp(si++);
+        recordGaussians(b, plan, si);
     }
-    gauss_.prims = (uint32_t)n;
-    stats_.gaussians = (uint32_t)n;
-    stats_.gaussian_updatable = gauss_allow_update_;
-    if (update) stats_.gaussian_refits++; else stats_.gaussian_builds++;
+    commitGaussians(plan);
     double ms[4];
     if (!nested && readStamps(4, ms)) {
         timings_.aabb_ms = ms[1] - ms[0];
@@ -476,17 +515,22 @@ bool RTScene::gaussianPass(VulkanGSPipelineBuffers& b, bool force_rebuild) {
         timings_.tlas_ms = ms[3] - ms[2];
         timings_.build_total_ms = ms[3];
     }
-    return update;
+    return plan.update;
 }
 
 void RTScene::buildGaussians(
-    VulkanGSPipelineBuffers& b, float k_sigma, float opacity_min, bool allow_update, bool prefer_fast_trace
+    VulkanGSPipelineBuffers& b, float k_sigma, float opacity_min, bool allow_update, bool prefer_fast_trace,
+    float alpha_min, uint32_t max_updates
 ) {
     requireScene(false, false);
     if (!(k_sigma > 0.0f))
         fail("k_sigma must be positive");
+    if (!(alpha_min >= 0.0f) || alpha_min >= 1.0f)
+        fail("alpha_min must be in [0, 1)");
     gauss_k_sigma_ = k_sigma;
     gauss_opacity_min_ = opacity_min;
+    gauss_alpha_min_ = alpha_min;
+    gauss_max_updates_ = max_updates;
     gauss_allow_update_ = allow_update;
     gauss_.flags = (allow_update ? (VkBuildAccelerationStructureFlagsKHR)VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR
                                  : (VkBuildAccelerationStructureFlagsKHR)0) |
@@ -531,16 +575,96 @@ void RTScene::setCameras(const float* cams, size_t n) {
     uploadVec3(in_cam_, cams, n);
     n_cams_ = n;
 }
+void RTScene::setFreeSpacePoints(const float* points, size_t n) {
+    requireScene(false, false);
+    uploadVec3(in_fpts_, points, n);
+    n_fpts_ = n;
+}
 
-#define RT_TIMED_DISPATCH(DISPATCH_EXPR)                                                          \
+// Host half of one query: validation and result sizing (may reallocate; never called inside a recording).
+void RTScene::sizeQuery(const BatchQuery& q) {
+    switch (q.kind) {
+    case QueryKind::NEAREST:
+        requireScene(true, false);
+        if (n_rays_ == 0)
+            fail("no rays uploaded");
+        ensureResult(Res::TRI_T, n_rays_, 4);
+        ensureResult(Res::TRI_PRIM, n_rays_, 4);
+        ensureResult(Res::TRI_INST, n_rays_, 4);
+        break;
+    case QueryKind::GAUSSIAN:
+        requireScene(false, true);
+        if (n_rays_ == 0)
+            fail("no rays uploaded");
+        if (q.alpha_thr < gauss_alpha_min_ * (1.0f - 1e-6f))
+            fail("alpha_thr is below the alpha_min the Gaussian BLAS was built for; rebuild with a smaller alpha_min");
+        ensureResult(Res::G_T, n_rays_, 4);
+        ensureResult(Res::G_IDX, n_rays_, 4);
+        ensureResult(Res::G_NRM, n_rays_, 12);
+        break;
+    case QueryKind::FREE_SPACE:
+        requireScene(true, false);
+        if (n_fpts_ == 0 || n_cams_ == 0)
+            fail("no points / cameras uploaded");
+        ensureResult(Res::FS_T, n_fpts_ * n_cams_, 4);
+        ensureResult(Res::FS_CLS, n_fpts_ * n_cams_, 4);
+        break;
+    case QueryKind::DONOR:
+        requireScene(false, true);
+        if (n_points_ == 0 || q.num_rays == 0)
+            fail("no points uploaded / zero rays per point");
+        if (q.alpha_thr < gauss_alpha_min_ * (1.0f - 1e-6f))
+            fail("alpha_thr is below the alpha_min the Gaussian BLAS was built for; rebuild with a smaller alpha_min");
+        ensureResult(Res::DN_IDX, n_points_ * q.num_rays, 4);
+        ensureResult(Res::DN_DIST, n_points_ * q.num_rays, 4);
+        break;
+    }
+}
+
+// Recording half of one query: bind the resident buffers and dispatch (callers hold a DeviceGuard).
+void RTScene::recordQuery(const VulkanGSPipelineBuffers* b, const BatchQuery& q) {
+    auto R = [&](Res r) -> _VulkanBuffer& { return res_[(size_t)r]; };
+    switch (q.kind) {
+    case QueryKind::NEAREST: {
+        NearestUniforms u = {(uint32_t)n_rays_, 0x1u, q.tmin, q.tmax};
+        args_.assign({in_o_, in_d_, R(Res::TRI_T), R(Res::TRI_PRIM), R(Res::TRI_INST)});
+        vk_.executeCompute({{n_rays_, 256}}, &u, sizeof(u), pl_nearest_, args_);
+        break;
+    }
+    case QueryKind::GAUSSIAN: {
+        GaussianUniforms u = {(uint32_t)n_rays_, q.tmin, q.tmax, q.alpha_thr};
+        args_.assign({in_o_, in_d_, b->xyz_ws.deviceBuffer, b->rotations.deviceBuffer, b->scales_opacs.deviceBuffer,
+                      R(Res::G_T), R(Res::G_IDX), R(Res::G_NRM)});
+        vk_.executeCompute({{n_rays_, 256}}, &u, sizeof(u), pl_gauss_, args_);
+        break;
+    }
+    case QueryKind::FREE_SPACE: {
+        FreeSpaceUniforms u = {(uint32_t)n_fpts_, (uint32_t)n_cams_, q.eps, q.tmax, q.tmin};
+        args_.assign({in_fpts_, in_cam_, R(Res::FS_T), R(Res::FS_CLS)});
+        vk_.executeCompute({{n_fpts_ * n_cams_, 256}}, &u, sizeof(u), pl_free_, args_);
+        break;
+    }
+    case QueryKind::DONOR: {
+        DonorUniforms u = {(uint32_t)n_points_, q.num_rays, q.tmin, q.tmax, q.alpha_thr, q.phase, q.lift};
+        args_.assign({in_pts_, in_nrm_, b->xyz_ws.deviceBuffer, b->rotations.deviceBuffer, b->scales_opacs.deviceBuffer,
+                      R(Res::DN_IDX), R(Res::DN_DIST)});
+        vk_.executeCompute({{n_points_ * q.num_rays, 256}}, &u, sizeof(u), pl_donor_, args_);
+        break;
+    }
+    }
+}
+
+// Single-query ops: sizing, then one timed dispatch (its own submit unless an outer batch is open).
+#define RT_SINGLE_QUERY(BUFFERS, SPEC)                                                            \
     {                                                                                             \
+        sizeQuery(SPEC);                                                                          \
         const bool nested = vk_.isCommandBatchInProgress();                                       \
         {                                                                                         \
             DeviceGuard dg(&vk_);                                                                 \
             vkCmdResetQueryPool(vk_.command_buffer, query_pool_, 0, kQueries);                    \
             barrier();                                                                            \
             stamp(0);                                                                             \
-            DISPATCH_EXPR;                                                                        \
+            recordQuery(BUFFERS, SPEC);                                                           \
             barrier();                                                                            \
             stamp(1);                                                                             \
         }                                                                                         \
@@ -551,55 +675,262 @@ void RTScene::setCameras(const float* cams, size_t n) {
     }
 
 void RTScene::traceNearest(float tmin, float tmax) {
-    requireScene(true, false);
-    if (n_rays_ == 0)
-        fail("no rays uploaded");
-    ensureResult(Res::TRI_T, n_rays_, 4);
-    ensureResult(Res::TRI_PRIM, n_rays_, 4);
-    ensureResult(Res::TRI_INST, n_rays_, 4);
-    NearestUniforms u = {(uint32_t)n_rays_, 0x1u, tmin, tmax};
-    args_.assign({in_o_, in_d_, res_[(size_t)Res::TRI_T], res_[(size_t)Res::TRI_PRIM], res_[(size_t)Res::TRI_INST]});
-    RT_TIMED_DISPATCH(vk_.executeCompute({{n_rays_, 256}}, &u, sizeof(u), pl_nearest_, args_));
+    BatchQuery q;
+    q.kind = QueryKind::NEAREST;
+    q.tmin = tmin;
+    q.tmax = tmax;
+    RT_SINGLE_QUERY(nullptr, q);
 }
 
 void RTScene::traceGaussians(VulkanGSPipelineBuffers& b, float tmin, float tmax, float alpha_thr) {
-    requireScene(false, true);
-    if (n_rays_ == 0)
-        fail("no rays uploaded");
-    ensureResult(Res::G_T, n_rays_, 4);
-    ensureResult(Res::G_IDX, n_rays_, 4);
-    ensureResult(Res::G_NRM, n_rays_, 12);
-    GaussianUniforms u = {(uint32_t)n_rays_, tmin, tmax, alpha_thr};
-    args_.assign({in_o_, in_d_, b.xyz_ws.deviceBuffer, b.rotations.deviceBuffer, b.scales_opacs.deviceBuffer,
-                  res_[(size_t)Res::G_T], res_[(size_t)Res::G_IDX], res_[(size_t)Res::G_NRM]});
-    RT_TIMED_DISPATCH(vk_.executeCompute({{n_rays_, 256}}, &u, sizeof(u), pl_gauss_, args_));
+    BatchQuery q;
+    q.kind = QueryKind::GAUSSIAN;
+    q.tmin = tmin;
+    q.tmax = tmax;
+    q.alpha_thr = alpha_thr;
+    RT_SINGLE_QUERY(&b, q);
 }
 
 void RTScene::freeSpaceCheck(float eps, float tmin, float tmax) {
-    requireScene(true, false);
-    if (n_points_ == 0 || n_cams_ == 0)
-        fail("no points / cameras uploaded");
-    const size_t total = n_points_ * n_cams_;
-    ensureResult(Res::FS_T, total, 4);
-    ensureResult(Res::FS_CLS, total, 4);
-    FreeSpaceUniforms u = {(uint32_t)n_points_, (uint32_t)n_cams_, eps, tmax, tmin};
-    args_.assign({in_pts_, in_cam_, res_[(size_t)Res::FS_T], res_[(size_t)Res::FS_CLS]});
-    RT_TIMED_DISPATCH(vk_.executeCompute({{total, 256}}, &u, sizeof(u), pl_free_, args_));
+    BatchQuery q;
+    q.kind = QueryKind::FREE_SPACE;
+    q.eps = eps;
+    q.tmin = tmin;
+    q.tmax = tmax;
+    RT_SINGLE_QUERY(nullptr, q);
 }
 
 void RTScene::donorQuery(
     VulkanGSPipelineBuffers& b, uint32_t num_rays, float tmin, float tmax, float alpha_thr, float phase, float lift
 ) {
-    requireScene(false, true);
-    if (n_points_ == 0 || num_rays == 0)
-        fail("no points uploaded / zero rays per point");
-    const size_t total = n_points_ * num_rays;
-    ensureResult(Res::DN_IDX, total, 4);
-    ensureResult(Res::DN_DIST, total, 4);
-    DonorUniforms u = {(uint32_t)n_points_, num_rays, tmin, tmax, alpha_thr, phase, lift};
-    args_.assign({in_pts_, in_nrm_, b.xyz_ws.deviceBuffer, b.rotations.deviceBuffer, b.scales_opacs.deviceBuffer,
-                  res_[(size_t)Res::DN_IDX], res_[(size_t)Res::DN_DIST]});
-    RT_TIMED_DISPATCH(vk_.executeCompute({{total, 256}}, &u, sizeof(u), pl_donor_, args_));
+    BatchQuery q;
+    q.kind = QueryKind::DONOR;
+    q.num_rays = num_rays;
+    q.tmin = tmin;
+    q.tmax = tmax;
+    q.alpha_thr = alpha_thr;
+    q.phase = phase;
+    q.lift = lift;
+    RT_SINGLE_QUERY(&b, q);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// batched tick: staged inputs + refit + queries + readback copies in ONE submit / fence
+// ---------------------------------------------------------------------------------------------------------------
+
+void RTScene::ensureStage(size_t bytes) {
+    bytes = std::max<size_t>(bytes, 4096);
+    if (stage_size_ >= bytes)
+        return;
+    const size_t capacity = std::max(bytes, stage_size_ + (stage_size_ >> 1));
+    HostGuard hg(&vk_);  // the previous staging buffer may still be referenced by an earlier command of an outer batch
+    if (stage_buf_ != VK_NULL_HANDLE) {
+        vkDestroyBuffer(vk_.device, stage_buf_, nullptr);
+        vkFreeMemory(vk_.device, stage_mem_, nullptr);
+        stage_buf_ = VK_NULL_HANDLE;
+        stage_mem_ = VK_NULL_HANDLE;
+        stage_ptr_ = nullptr;
+        stage_size_ = 0;
+    }
+    VkBufferCreateInfo bi = {};
+    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.size = capacity;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(vk_.device, &bi, nullptr, &stage_buf_) != VK_SUCCESS)
+        fail("cannot create the batch staging buffer");
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(vk_.device, stage_buf_, &req);
+    // prefer HOST_CACHED: readbacks from write-combined memory run at ~100 MB/s (measured ~25 ms for 3 MB)
+    constexpr VkMemoryPropertyFlags kHost = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t type = findMemoryType(vk_.physical_device, req.memoryTypeBits, kHost | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (type == UINT32_MAX)
+        type = findMemoryType(vk_.physical_device, req.memoryTypeBits, kHost);
+    VkMemoryAllocateInfo ai = {};
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = type;
+    void* mapped = nullptr;
+    if (type == UINT32_MAX || vkAllocateMemory(vk_.device, &ai, nullptr, &stage_mem_) != VK_SUCCESS ||
+        vkBindBufferMemory(vk_.device, stage_buf_, stage_mem_, 0) != VK_SUCCESS ||
+        vkMapMemory(vk_.device, stage_mem_, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
+        vkDestroyBuffer(vk_.device, stage_buf_, nullptr);
+        if (stage_mem_ != VK_NULL_HANDLE)
+            vkFreeMemory(vk_.device, stage_mem_, nullptr);
+        stage_buf_ = VK_NULL_HANDLE;
+        stage_mem_ = VK_NULL_HANDLE;
+        fail("cannot allocate the batch staging memory");
+    }
+    stage_ptr_ = static_cast<char*>(mapped);
+    stage_size_ = capacity;
+}
+
+// Copies `n` vec3 into the staging buffer at `offset` and records the staging -> device copy (DeviceGuard held).
+void RTScene::stageVec3(_VulkanBuffer& dst, const float* data, size_t n, size_t& offset) {
+    const size_t bytes = 12 * n;
+    std::memcpy(stage_ptr_ + offset, data, bytes);
+    VkBufferCopy c = {offset, 0, bytes};
+    vkCmdCopyBuffer(vk_.command_buffer, stage_buf_, dst.buffer, 1, &c);
+    offset += (bytes + 15) & ~size_t(15);
+}
+
+bool RTScene::runBatch(
+    VulkanGSPipelineBuffers& b, bool refit, bool force_rebuild, const std::vector<BatchQuery>& queries, bool fetch
+) {
+    requireScene(false, false);
+    if (queries.size() > 4)
+        fail("a batch holds at most one query per kind");
+    bool seen[4] = {};
+    for (const BatchQuery& q : queries) {
+        if (seen[(size_t)q.kind])
+            fail("a batch holds at most one query per kind");
+        seen[(size_t)q.kind] = true;
+    }
+    const bool nested = vk_.isCommandBatchInProgress();
+    if (fetch && nested)
+        fail("rt_batch(fetch=True) cannot run inside an outer command batch (results are not complete yet)");
+
+    // ---- host half: every allocation, size query and validation happens before any command is recorded ----------
+    GaussPlan plan;
+    if (refit)
+        plan = prepareGaussians(b, force_rebuild);
+    size_t in_bytes = 0;
+    auto reserve = [&](size_t n) { in_bytes += (12 * n + 15) & ~size_t(15); };
+    for (const BatchQuery& q : queries) {
+        switch (q.kind) {
+        case QueryKind::GAUSSIAN:
+        case QueryKind::NEAREST:
+            if (q.origins) {
+                if (!q.directions || q.n_rays == 0)
+                    fail("rays need origins and directions");
+                ensureBuffer(in_o_, 12 * q.n_rays);
+                ensureBuffer(in_d_, 12 * q.n_rays);
+                n_rays_ = q.n_rays;
+                reserve(q.n_rays);
+                reserve(q.n_rays);
+            }
+            break;
+        case QueryKind::FREE_SPACE:
+            if (q.points) {
+                ensureBuffer(in_fpts_, 12 * q.n_points);
+                n_fpts_ = q.n_points;
+                reserve(q.n_points);
+            }
+            if (q.cameras) {
+                ensureBuffer(in_cam_, 12 * q.n_cams);
+                n_cams_ = q.n_cams;
+                reserve(q.n_cams);
+            }
+            break;
+        case QueryKind::DONOR:
+            if (q.points) {
+                if (!q.normals)
+                    fail("donor samples need normals");
+                ensureBuffer(in_pts_, 12 * q.n_points);
+                ensureBuffer(in_nrm_, 12 * q.n_points);
+                n_points_ = q.n_points;
+                reserve(q.n_points);
+                reserve(q.n_points);
+            }
+            break;
+        }
+    }
+    for (const BatchQuery& q : queries)
+        sizeQuery(q);
+    batch_out_valid_.fill(false);
+    size_t out_bytes = 0;
+    auto place = [&](Res r) {
+        batch_out_off_[(size_t)r] = in_bytes + out_bytes;
+        batch_out_valid_[(size_t)r] = true;
+        out_bytes += (res_[(size_t)r].size + 15) & ~size_t(15);
+    };
+    if (fetch) {
+        for (const BatchQuery& q : queries) {
+            switch (q.kind) {
+            case QueryKind::NEAREST: place(Res::TRI_T); place(Res::TRI_PRIM); place(Res::TRI_INST); break;
+            case QueryKind::GAUSSIAN: place(Res::G_T); place(Res::G_IDX); place(Res::G_NRM); break;
+            case QueryKind::FREE_SPACE: place(Res::FS_T); place(Res::FS_CLS); break;
+            case QueryKind::DONOR: place(Res::DN_IDX); place(Res::DN_DIST); break;
+            }
+        }
+    }
+    ensureStage(in_bytes + out_bytes);
+
+    // ---- recording half: one submit, one fence --------------------------------------------------------------------
+    uint32_t si = 0;
+    uint32_t query_stamp[4] = {};
+    {
+        DeviceGuard dg(&vk_);
+        vkCmdResetQueryPool(vk_.command_buffer, query_pool_, 0, kQueries);
+        size_t off = 0;
+        for (const BatchQuery& q : queries) {
+            switch (q.kind) {
+            case QueryKind::GAUSSIAN:
+            case QueryKind::NEAREST:
+                if (q.origins) {
+                    stageVec3(in_o_, q.origins, q.n_rays, off);
+                    stageVec3(in_d_, q.directions, q.n_rays, off);
+                }
+                break;
+            case QueryKind::FREE_SPACE:
+                if (q.points) stageVec3(in_fpts_, q.points, q.n_points, off);
+                if (q.cameras) stageVec3(in_cam_, q.cameras, q.n_cams, off);
+                break;
+            case QueryKind::DONOR:
+                if (q.points) {
+                    stageVec3(in_pts_, q.points, q.n_points, off);
+                    stageVec3(in_nrm_, q.normals, q.n_points, off);
+                }
+                break;
+            }
+        }
+        barrier();  // staged inputs + the optimizer's writes to the splat buffers
+        stamp(si++);
+        if (refit)
+            recordGaussians(b, plan, si);
+        for (const BatchQuery& q : queries) {
+            recordQuery(&b, q);
+            barrier();
+            query_stamp[(size_t)q.kind] = si;
+            stamp(si++);
+        }
+        if (fetch) {
+            for (size_t r = 0; r < (size_t)Res::COUNT; ++r) {
+                if (!batch_out_valid_[r])
+                    continue;
+                VkBufferCopy c = {0, batch_out_off_[r], res_[r].size};
+                vkCmdCopyBuffer(vk_.command_buffer, res_[r].buffer, stage_buf_, 1, &c);
+            }
+        }
+    }  // submit + fence wait (unless an outer batch is open)
+    if (refit)
+        commitGaussians(plan);
+    stats_.queries += queries.size();
+    double ms[kQueries];
+    if (!nested && readStamps(si, ms)) {
+        const uint32_t g0 = 1;  // stamp 0 is the start, refit stamps follow
+        if (refit) {
+            timings_.aabb_ms = ms[g0] - ms[0];
+            timings_.blas_ms = ms[g0 + 1] - ms[g0];
+            timings_.tlas_ms = ms[g0 + 2] - ms[g0 + 1];
+            timings_.build_total_ms = ms[g0 + 2] - ms[0];
+        }
+        uint32_t prev = refit ? g0 + 2 : 0;
+        for (const BatchQuery& q : queries) {
+            const uint32_t k = query_stamp[(size_t)q.kind];
+            timings_.batch_query_ms[(size_t)q.kind] = ms[k] - ms[prev];
+            timings_.trace_ms = ms[k] - ms[prev];
+            prev = k;
+        }
+        timings_.batch_gpu_ms = ms[si - 1] - ms[0];
+    }
+    return refit && plan.update;
+}
+
+void RTScene::batchResult(Res r, void* dst, size_t bytes) const {
+    if (!batch_out_valid_[(size_t)r] || bytes > res_[(size_t)r].size)
+        fail("result was not fetched by the last batch");
+    std::memcpy(dst, stage_ptr_ + batch_out_off_[(size_t)r], bytes);
 }
 
 void RTScene::fetch(Res r, void* dst, size_t bytes) {

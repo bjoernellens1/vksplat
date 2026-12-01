@@ -16,10 +16,14 @@
 
 #define RT_MASK_TRIANGLES 1u
 #define RT_MASK_GAUSSIANS 2u
+// The triangle BLAS is built with VK_GEOMETRY_OPAQUE: force it, so no candidate stop ever reaches the shader, and
+// skip the procedural (Gaussian) instance outright.
+#define RT_TRIANGLE_FLAGS (RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES)
 
 // Procedural-primitive loop shared by entries 1 and 3: returns the nearest Gaussian whose peak alpha along the ray
 // clears the threshold. A candidate is committed only when it is nearer than the best hit so far, because
-// CommitProceduralPrimitiveHit(t) requires t inside the ray's current [tmin, tmax].
+// CommitProceduralPrimitiveHit(t) requires t inside the ray's current [tmin, tmax]. Every commit shrinks the ray's
+// TMax, so the traversal prunes all boxes behind the best hit so far (nearest-hit semantics need no first-hit exit).
 #define RT_GAUSSIAN_TRACE(tlas, xyz_ws, rotations, scales_opacs, o, d, tmin, tmax, alpha_thr, out_t, out_idx) \
     { \
         RayDesc ray_; \
@@ -28,8 +32,8 @@
         ray_.TMin = (tmin); \
         ray_.TMax = (tmax); \
         float best_ = (tmax); \
-        RayQuery<RAY_FLAG_NONE> q_; \
-        q_.TraceRayInline(tlas, RAY_FLAG_NONE, RT_MASK_GAUSSIANS, ray_); \
+        RayQuery<RAY_FLAG_SKIP_TRIANGLES> q_; \
+        q_.TraceRayInline(tlas, RAY_FLAG_SKIP_TRIANGLES, RT_MASK_GAUSSIANS, ray_); \
         while (q_.Proceed()) { \
             if (q_.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) { \
                 uint g_ = q_.CandidatePrimitiveIndex(); \
@@ -77,8 +81,8 @@ void main(uint3 thread_id : SV_DispatchThreadID, uniform RtNearestUniforms u) {
     ray.Direction = rt_load3(directions, i);
     ray.TMin = u.tmin;
     ray.TMax = u.tmax;
-    RayQuery<RAY_FLAG_NONE> q;
-    q.TraceRayInline(tlas, RAY_FLAG_NONE, u.cull_mask, ray);
+    RayQuery<RT_TRIANGLE_FLAGS> q;
+    q.TraceRayInline(tlas, RT_TRIANGLE_FLAGS, u.cull_mask, ray);
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
             q.CommitNonOpaqueTriangleHit();
@@ -178,8 +182,8 @@ void main(uint3 thread_id : SV_DispatchThreadID, uniform RtFreeSpaceUniforms u) 
     ray.Direction = v / len;
     ray.TMin = u.tmin;
     ray.TMax = max(u.tmax, len + 2.0 * u.eps);
-    RayQuery<RAY_FLAG_NONE> q;
-    q.TraceRayInline(tlas, RAY_FLAG_NONE, RT_MASK_TRIANGLES, ray);
+    RayQuery<RT_TRIANGLE_FLAGS> q;
+    q.TraceRayInline(tlas, RT_TRIANGLE_FLAGS, RT_MASK_TRIANGLES, ray);
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
             q.CommitNonOpaqueTriangleHit();

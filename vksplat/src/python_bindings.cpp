@@ -4445,9 +4445,10 @@ public:
         rt().setGaussianMask(m.data(), m.shape(0));
     }
 
-    void build_rt_gaussians(float k_sigma, float opacity_min, bool allow_update, bool prefer_fast_trace) {
+    void build_rt_gaussians(float k_sigma, float opacity_min, bool allow_update, bool prefer_fast_trace, float alpha_min,
+                            uint32_t max_updates) {
         std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
-        rt().buildGaussians(buffers, k_sigma, opacity_min, allow_update, prefer_fast_trace);
+        rt().buildGaussians(buffers, k_sigma, opacity_min, allow_update, prefer_fast_trace, alpha_min, max_updates);
     }
 
     bool refit_rt_gaussians(bool force_rebuild) {
@@ -4503,7 +4504,7 @@ public:
         if (!points.is_none()) {
             auto p = points.cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
             rt_check_vec3(p, "points");
-            r.setPoints(p.data(), p.shape(0));
+            r.setFreeSpacePoints(p.data(), p.shape(0));
         }
         if (!cameras.is_none()) {
             auto c = cameras.cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
@@ -4513,7 +4514,7 @@ public:
         r.freeSpaceCheck(eps, tmin, tmax);
         if (!fetch)
             return py::none();
-        const py::ssize_t m = (py::ssize_t)r.numPoints(), c = (py::ssize_t)r.numCameras();
+        const py::ssize_t m = (py::ssize_t)r.numFreeSpacePoints(), c = (py::ssize_t)r.numCameras();
         return py::make_tuple(rt_to_numpy<float>(r, RTScene::Res::FS_T, {m, c}),
                               rt_to_numpy<int32_t>(r, RTScene::Res::FS_CLS, {m, c}));
     }
@@ -4540,6 +4541,98 @@ public:
                               rt_to_numpy<float>(r, RTScene::Res::DN_DIST, {m, k}));
     }
 
+    // One submit + one fence for a whole tick: staged inputs, optional refit, up to one query per kind, optional readback.
+    // `queries` is a list of dicts {"op": "gaussian"|"nearest"|"free_space"|"donor", ...} (see docs/RT_RAY_QUERY.md).
+    py::dict rt_batch(bool refit, bool force_rebuild, py::list queries, bool fetch) {
+        using FA = py::array_t<float, py::array::c_style | py::array::forcecast>;
+        std::vector<RTScene::BatchQuery> specs;
+        std::vector<FA> keep;   // keeps the (possibly converted) input arrays alive for the call
+        auto arr = [&](py::dict d, const char* key) -> const float* {
+            if (!d.contains(key) || d[key].is_none())
+                return nullptr;
+            keep.push_back(d[key].cast<FA>());
+            rt_check_vec3(keep.back(), key);
+            return keep.back().data();
+        };
+        auto count = [&](const char* key, py::dict d) -> size_t {
+            return (d.contains(key) && !d[key].is_none()) ? (size_t)keep.back().shape(0) : 0;
+        };
+        auto num = [](py::dict d, const char* key, double dflt) { return d.contains(key) ? d[key].cast<double>() : dflt; };
+        for (py::handle h : queries) {
+            py::dict d = h.cast<py::dict>();
+            const std::string op = d["op"].cast<std::string>();
+            RTScene::BatchQuery q;
+            q.tmin = (float)num(d, "tmin", 1e-4);
+            q.alpha_thr = (float)num(d, "alpha_thr", 0.1);
+            if (op == "gaussian" || op == "nearest") {
+                q.kind = op == "gaussian" ? RTScene::QueryKind::GAUSSIAN : RTScene::QueryKind::NEAREST;
+                q.tmax = (float)num(d, "tmax", 1e6);
+                q.origins = arr(d, "origins");
+                q.n_rays = count("origins", d);
+                q.directions = arr(d, "directions");
+                if (q.origins && (!q.directions || count("directions", d) != q.n_rays))
+                    throw std::runtime_error("origins and directions must have the same length");
+            } else if (op == "free_space") {
+                q.kind = RTScene::QueryKind::FREE_SPACE;
+                q.eps = (float)num(d, "eps", 0.02);
+                q.tmax = (float)num(d, "tmax", 1e4);
+                q.points = arr(d, "points");
+                q.n_points = count("points", d);
+                q.cameras = arr(d, "cameras");
+                q.n_cams = count("cameras", d);
+            } else if (op == "donor") {
+                q.kind = RTScene::QueryKind::DONOR;
+                q.num_rays = (uint32_t)num(d, "num_rays", 8);
+                q.tmax = (float)num(d, "max_dist", 1.0);
+                q.phase = (float)num(d, "phase", 0.0);
+                q.lift = (float)num(d, "lift", 0.0);
+                q.points = arr(d, "points");
+                q.n_points = count("points", d);
+                q.normals = arr(d, "normals");
+                if (q.points && (!q.normals || count("normals", d) != q.n_points))
+                    throw std::runtime_error("points and normals must have the same length");
+            } else {
+                throw std::runtime_error("unknown rt_batch op '" + op + "'");
+            }
+            specs.push_back(q);
+        }
+        bool in_place = false;
+        {
+            py::gil_scoped_release release;
+            std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+            in_place = rt().runBatch(buffers, refit, force_rebuild, specs, fetch);
+        }
+        py::dict out;
+        out["refit_in_place"] = in_place;
+        if (!fetch)
+            return out;
+        RTScene& r = rt();
+        auto get = [&](RTScene::Res res, auto dummy, std::vector<py::ssize_t> shape) {
+            using T = decltype(dummy);
+            py::array_t<T> a(shape);
+            r.batchResult(res, a.mutable_data(), (size_t)a.nbytes());
+            return a;
+        };
+        for (const auto& q : specs) {
+            if (q.kind == RTScene::QueryKind::GAUSSIAN) {
+                const py::ssize_t n = (py::ssize_t)r.numRays();
+                out["gaussian"] = py::make_tuple(get(RTScene::Res::G_T, float(), {n}), get(RTScene::Res::G_IDX, int32_t(), {n}),
+                                                 get(RTScene::Res::G_NRM, float(), {n, 3}));
+            } else if (q.kind == RTScene::QueryKind::NEAREST) {
+                const py::ssize_t n = (py::ssize_t)r.numRays();
+                out["nearest"] = py::make_tuple(get(RTScene::Res::TRI_T, float(), {n}), get(RTScene::Res::TRI_PRIM, int32_t(), {n}),
+                                                get(RTScene::Res::TRI_INST, int32_t(), {n}));
+            } else if (q.kind == RTScene::QueryKind::FREE_SPACE) {
+                const py::ssize_t m = (py::ssize_t)r.numFreeSpacePoints(), c = (py::ssize_t)r.numCameras();
+                out["free_space"] = py::make_tuple(get(RTScene::Res::FS_T, float(), {m, c}), get(RTScene::Res::FS_CLS, int32_t(), {m, c}));
+            } else {
+                const py::ssize_t m = (py::ssize_t)r.numPoints(), k = (py::ssize_t)q.num_rays;
+                out["donor"] = py::make_tuple(get(RTScene::Res::DN_IDX, int32_t(), {m, k}), get(RTScene::Res::DN_DIST, float(), {m, k}));
+            }
+        }
+        return out;
+    }
+
     py::dict rt_get_timings() {
         std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         RTScene& r = rt();
@@ -4548,6 +4641,9 @@ public:
         py::dict d;
         d["aabb_ms"] = t.aabb_ms; d["blas_ms"] = t.blas_ms; d["tlas_ms"] = t.tlas_ms;
         d["build_total_ms"] = t.build_total_ms; d["trace_ms"] = t.trace_ms;
+        d["batch_gpu_ms"] = t.batch_gpu_ms;
+        d["batch_ms_gaussian"] = t.batch_query_ms[0]; d["batch_ms_nearest"] = t.batch_query_ms[1];
+        d["batch_ms_free_space"] = t.batch_query_ms[2]; d["batch_ms_donor"] = t.batch_query_ms[3];
         d["triangle_builds"] = s.triangle_builds; d["gaussian_builds"] = s.gaussian_builds;
         d["gaussian_refits"] = s.gaussian_refits; d["tlas_builds"] = s.tlas_builds; d["queries"] = s.queries;
         d["as_allocations"] = s.as_allocations; d["as_bytes"] = s.as_bytes; d["scratch_bytes"] = s.scratch_bytes;
@@ -5288,9 +5384,11 @@ PYBIND11_MODULE(vksplat, m) {
              py::arg("mask"))
         .def("build_rt_gaussians", &VkSplat::build_rt_gaussians, "Build the Gaussian AABB BLAS from the live splat buffers",
              py::arg("k_sigma") = 3.0f, py::arg("opacity_min") = 0.01f, py::arg("allow_update") = true,
-             py::arg("prefer_fast_trace") = false, py::call_guard<py::gil_scoped_release>())
+             py::arg("prefer_fast_trace") = false, py::arg("alpha_min") = 0.1f, py::arg("max_updates") = 16u, py::call_guard<py::gil_scoped_release>())
         .def("refit_rt_gaussians", &VkSplat::refit_rt_gaussians, "Recompute AABBs and refit (or rebuild) the Gaussian BLAS; True if refit in place",
              py::arg("force_rebuild") = false, py::call_guard<py::gil_scoped_release>())
+        .def("rt_batch", &VkSplat::rt_batch, "Staged inputs + optional Gaussian refit + queries + readback in ONE submit; returns a dict per op",
+             py::arg("refit") = false, py::arg("force_rebuild") = false, py::arg("queries") = py::list(), py::arg("fetch") = true)
         .def("rt_set_rays", &VkSplat::rt_set_rays, "Upload resident query rays", py::arg("origins"), py::arg("directions"))
         .def("rt_trace_nearest", &VkSplat::rt_trace_nearest, "Nearest triangle hit (t, prim, inst); fetch=False keeps results on the device",
              py::arg("origins") = py::none(), py::arg("directions") = py::none(), py::arg("tmin") = 1e-4f,

@@ -282,20 +282,65 @@ def test_lifetime_stress_rebuild_with_training():
         mod.cleanup()
 
 
-def test_hot_path_has_no_sync_or_readback():
-    """Static guard: the trace / build / refit functions of rt_scene.cpp contain no readback, wait or host guard
-    (HostGuard only inside the grow-only allocation helpers and release)."""
+def _fn_body(text, fn):
+    m = re.search(r"\bRTScene::" + fn + r"\(.*?\n}\n", text, re.S)
+    assert m, fn
+    return m.group(0)
+
+
+def test_hot_path_has_no_sync_readback_or_allocation():
+    """Static guard: the trace / build / refit / batch recording functions of rt_scene.cpp contain no readback, wait,
+    host guard, device allocation or per-call container allocation (HostGuard only inside the grow-only allocation
+    helpers and release); the batched tick records into ONE DeviceGuard and has no sync inside it."""
     text = (SRC / "rt_scene.cpp").read_text()
     text = re.sub(r"//[^\n]*", "", text)
-    forbidden = ["downloadDeviceSlice", "fetch(", "vkQueueWaitIdle", "vkDeviceWaitIdle", "vkWaitForFences",
-                 "HostGuard", "HOST_GUARD", "vkMapMemory", "resizeDeviceBuffer"]
-    for fn in ["traceNearest", "traceGaussians", "freeSpaceCheck", "donorQuery", "runAabbKernel", "rebuildTLAS", "recordBlas"]:
-        m = re.search(r"\bRTScene::" + fn + r"\(.*?\n}\n", text, re.S)
-        assert m, fn
-        for bad in forbidden:
-            assert bad not in m.group(0), f"{fn} must not contain {bad}"
+    sync = ["downloadDeviceSlice", "uploadDeviceSlice", "fetch(", "vkQueueWaitIdle", "vkDeviceWaitIdle",
+            "vkWaitForFences", "vkQueueSubmit", "HostGuard", "HOST_GUARD", "vkMapMemory", "resizeDeviceBuffer"]
+    alloc = ["vkCreateBuffer", "vkAllocateMemory", "createBuffer", "ensureBuffer(", "ensureResult(", "ensureAccel(",
+             "ensureScratch(", "ensureStage(", "queryBlasSizes(", "queryTlasSizes(", "std::vector", "std::string",
+             "std::make_unique", "new "]
+    for fn in ["traceNearest", "traceGaussians", "freeSpaceCheck", "donorQuery", "runAabbKernel", "rebuildTLAS",
+               "recordBlas", "recordGaussians", "recordQuery", "stageVec3", "gaussianPass"]:
+        body = _fn_body(text, fn)
+        for bad in sync:
+            assert bad not in body, f"{fn} must not contain {bad}"
+    for fn in ["recordGaussians", "recordQuery", "stageVec3", "rebuildTLAS", "recordBlas", "runAabbKernel"]:
+        body = _fn_body(text, fn)
+        for bad in alloc:
+            assert bad not in body, f"{fn} must not allocate ({bad})"
+    # BLAS size queries are cached: only prepareGaussians may call the driver, and only behind the cache key
+    assert "queryBlasSizes(" not in _fn_body(text, "gaussianPass")
+    prep = _fn_body(text, "prepareGaussians")
+    assert prep.count("queryBlasSizes(") == 1 and "gauss_sizes_capacity_ != capacity" in prep
+    # the batch: host half (allocations) strictly before its single DeviceGuard; nothing that syncs or allocates after
+    body = _fn_body(text, "runBatch")
+    assert body.count("DeviceGuard") == 1 and body.count("vkQueueSubmit") == 0
+    for bad in sync:
+        assert bad not in body, f"runBatch must not contain {bad}"
+    rec = body[body.index("DeviceGuard dg"):body.index("commitGaussians(plan)")]
+    for bad in alloc + sync:
+        assert bad not in rec, f"runBatch recording half must not contain {bad}"
+    # the staging buffer is cached host memory (readbacks from write-combined memory are ~100 MB/s)
+    assert "VK_MEMORY_PROPERTY_HOST_CACHED_BIT" in _fn_body(text, "ensureStage")
     # the host-side input uploads and the explicit result accessor are the only readback / upload sites
     assert text.count("downloadDeviceSlice") == 1
+    # the Python batch entry point makes no single-op sync calls and releases the GIL around the one submit
+    bind = (SRC / "python_bindings.cpp").read_text()
+    m = re.search(r"py::dict rt_batch\(.*?\n    }\n", bind, re.S)
+    assert m and "runBatch(" in m.group(0) and "gil_scoped_release" in m.group(0)
+    for bad in ["setRays(", "setPoints(", "setCameras(", "downloadDeviceSlice", "fetch("]:
+        assert bad not in m.group(0)
+
+
+def test_shader_traversal_flags_and_extent():
+    """Static guard on the shaders: triangle queries force opaque / skip procedural, the Gaussian trace skips
+    triangles and never needs a closest-hit stage, and the AABB kernel uses the opacity-aware extent."""
+    q = (SRC.parent / "slang" / "rt_queries.slang").read_text()
+    assert q.count("RT_TRIANGLE_FLAGS") >= 5 and "RAY_FLAG_FORCE_OPAQUE" in q
+    assert q.count("RAY_FLAG_SKIP_TRIANGLES") >= 2
+    assert "RAY_FLAG_NONE" not in re.sub(r"//[^\n]*", "", q), "every query must pass explicit traversal flags"
+    a = (SRC.parent / "slang" / "rt_aabb.slang").read_text()
+    assert "rt_alpha_extent(" in a and "alpha_min" in a
 
 
 def test_no_rt_path_is_unchanged():
@@ -308,3 +353,168 @@ def test_no_rt_path_is_unchanged():
     out = subprocess.run([sys.executable, "-c", code, "x", str(sc.ROOT / "shader") + "/"], env=env,
                          capture_output=True, text=True, timeout=120)
     assert "RT False" in out.stdout and "ERR" in out.stdout and "unavailable" in out.stdout, out.stdout + out.stderr
+
+
+# ---------------------------------------------------------------- performance pass (alpha-aware AABBs, batched tick)
+
+def make_trained_like(n, seed=0):
+    """Surfel scene shaped like a trained map: flat splats on the walls / floor / ceiling of a 4 x 3 x 2.5 m room,
+    heavy-tailed tangent scales, a few large low-opacity floaters, Beta-distributed opacity. Returns the splat tuple
+    plus camera-like rays (4 viewpoints, directions toward random surfels)."""
+    rng = np.random.default_rng(seed)
+    ext = np.array([4.0, 3.0, 2.5])
+    face = rng.integers(0, 6, n)
+    axis, side = face % 3, (face // 3).astype(np.float64)
+    xyz = rng.uniform(0, 1, (n, 3)) * ext
+    xyz[np.arange(n), axis] = side * ext[axis]
+    xyz += rng.normal(scale=0.01, size=(n, 3))
+    q = np.zeros((n, 4)); q[:, 0] = 1.0  # identity: local z = world z
+    # rotate local z onto the face normal axis (x: about y, y: about -x), then a random spin about the normal
+    for ax, quat in ((0, (0.7071068, 0, 0.7071068, 0)), (1, (0.7071068, -0.7071068, 0, 0))):
+        q[axis == ax] = quat
+    spin = rng.uniform(0, 2 * np.pi, n)
+    qs = np.stack([np.cos(spin / 2), np.zeros(n), np.zeros(n), np.sin(spin / 2)], 1)
+    w1, x1, y1, z1 = q.T; w2, x2, y2, z2 = qs.T
+    q = np.stack([w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2, w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+                  w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2, w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2], 1)
+    tang = np.exp(rng.normal(np.log(0.03), 0.6, n))
+    sc_ = np.stack([tang, tang * rng.uniform(0.5, 1.0, n), np.full(n, 0.004)], 1)
+    op = rng.beta(0.8, 1.4, n)
+    big = rng.random(n) < 0.02   # floaters: large and faint
+    sc_[big] *= 8.0
+    op[big] = rng.uniform(0.02, 0.3, big.sum())
+    cams = rng.uniform(0.3, 0.7, (4, 3)) * ext
+    o = cams[rng.integers(0, 4, 50_000)]
+    d = xyz[rng.integers(0, n, 50_000)] - o
+    d /= np.linalg.norm(d, axis=1, keepdims=True)
+    g = (xyz.astype(np.float32), q.astype(np.float32), sc_.astype(np.float32), op.astype(np.float32),
+         np.zeros((n, 16, 3), np.float32))
+    return g, o.astype(np.float32), d.astype(np.float32), cams.astype(np.float32)
+
+
+def test_alpha_aware_extent_is_exact_and_rejects_lower_thresholds(eng):
+    """The opacity-aware box is a bound of {alpha >= alpha_min}: identical hits to the plain 3-sigma box for every
+    alpha_thr >= alpha_min, on a scene with a wide opacity range; a lower threshold is refused, not answered wrongly."""
+    g, o, d, _ = make_trained_like(4000, seed=21)
+    set_gaussians(eng, g)
+    o, d = o[:4000], d[:4000]
+    res = {}
+    for name, amin in (("plain", 0.0), ("aware", 0.1)):
+        eng.build_rt_gaussians(k_sigma=3.0, opacity_min=0.01, allow_update=False, alpha_min=amin)
+        res[name] = {a: eng.rt_trace_gaussians(o, d, alpha_thr=a) for a in (0.1, 0.3, 0.7)}
+    n_hit = 0
+    for a in (0.1, 0.3, 0.7):
+        tp, ip, np_ = res["plain"][a]
+        ta, ia, na = res["aware"][a]
+        assert ((tp >= 0) == (ta >= 0)).all(), f"hit set differs at alpha_thr={a}"
+        both = tp >= 0
+        n_hit += int(both.sum())
+        assert np.abs(tp[both] - ta[both]).max() <= 1e-6 * (1 + np.abs(tp[both]).max())
+        assert (ip[both] == ia[both]).mean() >= 0.999
+    assert n_hit > 1000
+    # the same hits against the float64 reference (threshold exactly at the build's alpha_min)
+    xyz, rot, sc_, op, _ = g
+    t_ref, _ = gaussian_nearest(o.astype(np.float64), d.astype(np.float64), xyz, sc_, rot, op, 1e-4, 1e6, 0.1)
+    assert_t_parity(res["aware"][0.1][0], t_ref, 1e-3)
+    eng.build_rt_gaussians(k_sigma=3.0, opacity_min=0.01, allow_update=False, alpha_min=0.1)
+    with pytest.raises(Exception, match="alpha_min"):
+        eng.rt_trace_gaussians(o, d, alpha_thr=0.05)
+    eng.build_rt_gaussians(k_sigma=3.0, opacity_min=0.01, allow_update=False, alpha_min=0.0)
+    eng.rt_trace_gaussians(o, d, alpha_thr=0.05)  # plain boxes accept any threshold reachable within k_sigma
+
+
+def test_batch_matches_single_calls_in_one_submit(eng):
+    """rt_batch = refit + queries (+ staged inputs, + readback) in ONE submit / fence and bit-identical results."""
+    g = make_gaussians(1500, 31)
+    set_gaussians(eng, g)
+    v, f = random_mesh(0, 500, 32)
+    eng.build_rt_triangles(v, f)
+    eng.build_rt_gaussians(allow_update=True)
+    o, d = make_rays(1200, 33)
+    rng = np.random.default_rng(34)
+    pts = rng.uniform(-0.8, 0.8, (400, 3)).astype(np.float32)
+    nrm = rng.normal(size=(400, 3)).astype(np.float32)
+    fpts = rng.uniform(-1, 1, (300, 3)).astype(np.float32)
+    cams = (3.0 * rng.normal(size=(3, 3))).astype(np.float32)
+    qs = [{"op": "gaussian", "origins": o, "directions": d, "alpha_thr": 0.1},
+          {"op": "nearest"},   # shares the staged rays
+          {"op": "free_space", "points": fpts, "cameras": cams, "eps": 0.02},
+          {"op": "donor", "points": pts, "normals": nrm, "num_rays": 6, "max_dist": 0.4}]
+    # reference: the legacy per-op calls (each its own submit)
+    assert eng.refit_rt_gaussians() is True
+    ref_g = eng.rt_trace_gaussians(o, d)
+    ref_n = eng.rt_trace_nearest()
+    ref_f = eng.rt_free_space_check(fpts, cams, eps=0.02)
+    ref_d = eng.rt_donor_query(pts, nrm, num_rays=6, max_dist=0.4)
+    out = eng.rt_batch(refit=True, queries=qs, fetch=True)   # grows/ stages once
+    assert out["refit_in_place"] is True
+    eng.reset_sync_counters()
+    out = eng.rt_batch(refit=True, queries=qs, fetch=True)
+    c = eng.get_sync_counters()
+    assert c["queue_submits"] == 1 and c["fence_wait_calls"] == 1, c   # staged inputs + refit + 4 queries + readback
+    for got, ref in ((out["gaussian"], ref_g), (out["nearest"], ref_n), (out["free_space"], ref_f), (out["donor"], ref_d)):
+        for a, b in zip(got, ref):
+            assert a.shape == b.shape and np.array_equal(a, b)
+    tm = eng.rt_get_timings()
+    assert tm["batch_gpu_ms"] > 0 and tm["batch_ms_donor"] > 0 and tm["aabb_ms"] >= 0
+    # resident inputs, no readback: still one submit; fetch=False returns no arrays
+    eng.reset_sync_counters()
+    out2 = eng.rt_batch(refit=True, queries=[{"op": "gaussian"}, {"op": "donor", "num_rays": 6, "max_dist": 0.4}], fetch=False)
+    assert set(out2) == {"refit_in_place"} and eng.get_sync_counters()["queue_submits"] == 1
+    with pytest.raises(Exception, match="one query per kind"):
+        eng.rt_batch(queries=[{"op": "gaussian"}, {"op": "gaussian"}])
+    with pytest.raises(Exception, match="unknown rt_batch op"):
+        eng.rt_batch(queries=[{"op": "bogus"}])
+
+
+def test_max_updates_forces_periodic_rebuild(eng):
+    g = make_gaussians(800, 41)
+    set_gaussians(eng, g)
+    eng.build_rt_gaussians(allow_update=True, max_updates=2)
+    assert [eng.refit_rt_gaussians() for _ in range(7)] == [True, True, False, True, True, False, True]
+    eng.build_rt_gaussians(allow_update=True)   # default max_updates=16: every 17th refit is a rebuild
+    assert [eng.refit_rt_gaussians() for _ in range(18)] == [True] * 16 + [False, True]
+    eng.build_rt_gaussians(allow_update=True, max_updates=0)   # 0: never forced
+    assert all(eng.refit_rt_gaussians() for _ in range(20))
+
+
+def _best_trace_ms(m, reps=12):
+    vals = []
+    for _ in range(reps):
+        m.rt_trace_gaussians(fetch=False)
+        vals.append(m.rt_get_timings()["trace_ms"])
+    return min(vals), float(np.median(vals))
+
+
+# Measured on the AMD Radeon 8060S (RADV), 100k trained-like surfels, 50k camera rays, load average ~50, GPU timestamps:
+# 0.36 ms (min and p50) with the opacity-aware boxes vs 2.4 ms with plain 3-sigma boxes. The bounds are ~3x / ~8x the
+# measured aware numbers (the GPU is shared; a loaded box was seen at 3x): the absolute bounds are ~5x / ~14x and a
+# measurement is retried, the back-to-back ratio against the plain boxes (~6.6x) is the load-robust check.
+TRACE_50K_MIN_BOUND_MS = 2.0
+TRACE_50K_P50_BOUND_MS = 5.0
+
+
+def test_trained_scene_trace_perf_pin(eng):
+    """Regression pin for the candidate-count fix: the 50k-ray Gaussian trace on a trained-like 100k-splat scene stays
+    far below its pre-pass cost, and the opacity-aware boxes are at least 2x faster than the plain ones (back-to-back)."""
+    g, o, d, _ = make_trained_like(100_000, seed=5)
+    set_gaussians(eng, g)
+    eng.rt_set_rays(o, d)
+    for attempt in range(3):   # a load spike on the shared GPU is retried; a real regression fails every attempt
+        eng.build_rt_gaussians(allow_update=False, alpha_min=0.1)
+        _best_trace_ms(eng, 3)  # warm
+        aware_min, aware_p50 = _best_trace_ms(eng)
+        eng.build_rt_gaussians(allow_update=False, alpha_min=0.0)
+        _best_trace_ms(eng, 3)
+        plain_min, _ = _best_trace_ms(eng)
+        if (aware_min < TRACE_50K_MIN_BOUND_MS and aware_p50 < TRACE_50K_P50_BOUND_MS
+                and aware_min <= 0.5 * plain_min):
+            break
+    else:
+        pytest.fail(f"trained-like 50k-ray trace regressed: aware min/p50 {aware_min:.2f}/{aware_p50:.2f} ms, "
+                    f"plain min {plain_min:.2f} ms")
+    # one-submit tick on the same scene: refit + trace + donor stays one submit and well under the per-op sum
+    eng.build_rt_gaussians(allow_update=True, alpha_min=0.1)
+    eng.reset_sync_counters()
+    eng.rt_batch(refit=True, queries=[{"op": "gaussian"}], fetch=False)
+    assert eng.get_sync_counters()["queue_submits"] == 1
