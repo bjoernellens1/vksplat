@@ -5,6 +5,7 @@
 #include <string>
 #include <map>
 #include <algorithm>  // std::sort
+#include <atomic>
 #include <cstring>  // memcpy
 #include <functional>
 #include <array>
@@ -144,6 +145,33 @@ public:
     };
 
     std::map<std::string, std::variant<uint32_t, std::vector<uint32_t>, bool, std::string>> get_device_info() const;
+
+    struct SyncCounters {
+        uint64_t host_guard_calls = 0;
+        uint64_t end_command_batch_calls = 0;
+        uint64_t fence_wait_calls = 0;
+        uint64_t fence_wait_ns = 0;
+        uint64_t queue_submits = 0;
+    };
+    void recordHostGuardCall() {
+        sync_host_guard_calls_.fetch_add(1u, std::memory_order_relaxed);
+    }
+    SyncCounters getSyncCounters() const {
+        SyncCounters c;
+        c.host_guard_calls = sync_host_guard_calls_.load(std::memory_order_relaxed);
+        c.end_command_batch_calls = sync_end_command_batch_calls_.load(std::memory_order_relaxed);
+        c.fence_wait_calls = sync_fence_wait_calls_.load(std::memory_order_relaxed);
+        c.fence_wait_ns = sync_fence_wait_ns_.load(std::memory_order_relaxed);
+        c.queue_submits = sync_queue_submits_.load(std::memory_order_relaxed);
+        return c;
+    }
+    void resetSyncCounters() {
+        sync_host_guard_calls_.store(0u, std::memory_order_relaxed);
+        sync_end_command_batch_calls_.store(0u, std::memory_order_relaxed);
+        sync_fence_wait_calls_.store(0u, std::memory_order_relaxed);
+        sync_fence_wait_ns_.store(0u, std::memory_order_relaxed);
+        sync_queue_submits_.store(0u, std::memory_order_relaxed);
+    }
 
 protected:
 
@@ -343,6 +371,11 @@ protected:
     void _displayImage(Buffer<float>& pixels, int width, bool reverse_alpha);
 
 private:
+    std::atomic<uint64_t> sync_host_guard_calls_{0};
+    std::atomic<uint64_t> sync_end_command_batch_calls_{0};
+    std::atomic<uint64_t> sync_fence_wait_calls_{0};
+    std::atomic<uint64_t> sync_fence_wait_ns_{0};
+    std::atomic<uint64_t> sync_queue_submits_{0};
     void destroyComputePipeline(_ComputePipeline &pipeline);
 };
 
@@ -391,6 +424,7 @@ public:
     HostGuard(VulkanGSPipeline* pipeline, const char* debugInfo1 = nullptr, const int debugInfo2 = -1) {
         // printf("HostGuard constructor\n");
         this->pipeline = pipeline;
+        pipeline->recordHostGuardCall();
         cbip = pipeline->isCommandBatchInProgress();
         if (cbip) {
             pipeline->endCommandBatch();

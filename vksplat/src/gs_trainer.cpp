@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <cmath>
+#include <unordered_set>
 
 #ifdef max
 #undef max
@@ -5243,6 +5244,129 @@ void VulkanGSTrainer::set_splat_states_sparse(
     }
 }
 
+size_t VulkanGSTrainer::set_splat_states_by_uid(
+    VulkanGSPipelineBuffers& buffers,
+    const uint64_t* uids,
+    const uint32_t* states,
+    size_t count,
+    uint64_t expected_map_generation
+) {
+    if (expected_map_generation != get_map_generation()) {
+        throw std::runtime_error(
+            "Stale map_generation in set_splat_states_by_uid: expected " +
+            std::to_string(expected_map_generation) + ", current " +
+            std::to_string(get_map_generation())
+        );
+    }
+    if (count == 0 || buffers.num_splats == 0 || uids == nullptr || states == nullptr)
+        return 0u;
+    const size_t n_live = std::min(static_cast<size_t>(buffers.num_splats), splat_uids.size());
+    std::unordered_map<uint64_t, uint32_t> uid_to_row;
+    uid_to_row.reserve(n_live);
+    for (size_t r = 0; r < n_live; ++r) {
+        if (splat_uids[r] != 0u)
+            uid_to_row[splat_uids[r]] = static_cast<uint32_t>(r);
+    }
+    std::vector<uint32_t> rows;
+    std::vector<uint32_t> resolved_states;
+    rows.reserve(count);
+    resolved_states.reserve(count);
+    for (size_t k = 0; k < count; ++k) {
+        auto it = uid_to_row.find(uids[k]);
+        if (it == uid_to_row.end())
+            continue;
+        rows.push_back(it->second);
+        resolved_states.push_back(states[k]);
+    }
+    if (!rows.empty()) {
+        set_splat_states_sparse(buffers, rows.data(), resolved_states.data(), rows.size());
+    }
+    return rows.size();
+}
+
+size_t VulkanGSTrainer::set_splat_states_and_param_masks_by_uid(
+    VulkanGSPipelineBuffers& buffers,
+    const uint64_t* uids,
+    const uint32_t* states,
+    const uint32_t* param_masks,
+    size_t count,
+    uint64_t expected_map_generation
+) {
+    if (expected_map_generation != get_map_generation()) {
+        throw std::runtime_error(
+            "Stale map_generation in set_splat_states_and_param_masks_by_uid: expected " +
+            std::to_string(expected_map_generation) + ", current " +
+            std::to_string(get_map_generation())
+        );
+    }
+    if (count == 0 || buffers.num_splats == 0 || uids == nullptr || states == nullptr || param_masks == nullptr)
+        return 0u;
+    const size_t n_live = std::min(static_cast<size_t>(buffers.num_splats), splat_uids.size());
+    std::unordered_map<uint64_t, uint32_t> uid_to_row;
+    uid_to_row.reserve(n_live);
+    for (size_t r = 0; r < n_live; ++r) {
+        if (splat_uids[r] != 0u)
+            uid_to_row[splat_uids[r]] = static_cast<uint32_t>(r);
+    }
+    std::vector<uint32_t> rows;
+    std::vector<uint32_t> resolved_states;
+    std::vector<uint32_t> resolved_masks;
+    rows.reserve(count);
+    resolved_states.reserve(count);
+    resolved_masks.reserve(count);
+    for (size_t k = 0; k < count; ++k) {
+        auto it = uid_to_row.find(uids[k]);
+        if (it == uid_to_row.end())
+            continue;
+        rows.push_back(it->second);
+        resolved_states.push_back(states[k]);
+        resolved_masks.push_back(param_masks[k]);
+    }
+    if (rows.empty())
+        return 0u;
+
+    set_splat_states_sparse(buffers, rows.data(), resolved_states.data(), rows.size());
+
+    HOST_GUARD;
+    constexpr uint32_t kPgMaskAll = 63u;
+    const size_t n_total = static_cast<size_t>(buffers.num_splats);
+    const bool full_upload =
+        (per_gaussian_param_masks_host_.size() < n_total) ||
+        (per_gaussian_param_mask_count_ < n_total) ||
+        (per_gaussian_param_masks_buf_.deviceSize() < n_total);
+    if (per_gaussian_param_masks_host_.size() < n_total) {
+        per_gaussian_param_masks_host_.resize(n_total, kPgMaskAll);
+    } else if (per_gaussian_param_masks_host_.size() > n_total) {
+        per_gaussian_param_masks_host_.resize(n_total);
+    }
+    uint32_t lo = static_cast<uint32_t>(n_total);
+    uint32_t hi = 0u;
+    for (size_t k = 0; k < rows.size(); ++k) {
+        const uint32_t r = rows[k];
+        per_gaussian_param_masks_host_[r] = resolved_masks[k];
+        lo = std::min(lo, r);
+        hi = std::max(hi, r);
+    }
+    per_gaussian_param_mask_count_ = n_total;
+    if (full_upload) {
+        resizeDeviceBuffer(per_gaussian_param_masks_buf_, n_total);
+        uploadDeviceSlice(
+            per_gaussian_param_masks_buf_.deviceBuffer,
+            0u,
+            per_gaussian_param_masks_host_.data(),
+            n_total * sizeof(uint32_t)
+        );
+    } else if (lo <= hi) {
+        uploadDeviceSlice(
+            per_gaussian_param_masks_buf_.deviceBuffer,
+            static_cast<size_t>(lo) * sizeof(uint32_t),
+            &per_gaussian_param_masks_host_[lo],
+            static_cast<size_t>(hi - lo + 1u) * sizeof(uint32_t)
+        );
+    }
+    return rows.size();
+}
+
 void VulkanGSTrainer::set_splat_anchors(
     VulkanGSPipelineBuffers& buffers,
     const float* anchors_8,
@@ -6055,27 +6179,40 @@ void VulkanGSTrainer::update_group_sparse(
     }, COMPUTE_SHADER_READ_WRITE);
 }
 
-std::vector<int32_t> VulkanGSTrainer::compact_retracted(VulkanGSPipelineBuffers& buffers) {
+std::vector<int32_t> VulkanGSTrainer::compact_by_keep_indices(
+    VulkanGSPipelineBuffers& buffers,
+    const std::vector<uint32_t>& keep
+) {
     const size_t old_n = buffers.num_splats;
+    const size_t new_n = keep.size();
     std::vector<int32_t> index_map(old_n, -1);
-    std::vector<uint32_t> keep;
-    keep.reserve(old_n);
-    for (size_t i = 0; i < old_n; ++i) {
-        const int32_t gid = i < splat_group_ids.size() ? splat_group_ids[i] : -1;
-        const uint32_t st = i < splat_states.size() ? splat_states[i] : 0xFFFFFFFFu;
-        const bool retracted = (gid >= 0 && (size_t)gid < buffers.group_state.size() && buffers.group_state[gid] == 3u) || (st == 4u);
-        if (!retracted) {
-            index_map[i] = static_cast<int32_t>(keep.size());
-            keep.push_back(static_cast<uint32_t>(i));
+    bool is_identity = (new_n == old_n);
+    for (size_t k = 0; k < new_n; ++k) {
+        const uint32_t src = keep[k];
+        if (src >= old_n) {
+            throw std::out_of_range("compact_by_keep_indices: keep index out of range");
+        }
+        index_map[src] = static_cast<int32_t>(k);
+        if (is_identity && src != static_cast<uint32_t>(k)) {
+            is_identity = false;
         }
     }
-    const size_t new_n = keep.size();
-    if (new_n == old_n)
+    if (is_identity)
         return index_map;
     if (new_n == 0)
-        throw std::invalid_argument("compact_retracted: every splat is retracted");
+        throw std::invalid_argument("compact_by_keep_indices: cannot compact down to 0 splats");
     if (num_anchored_splats > 0)
-        throw std::invalid_argument("compact_retracted: not supported with an anchored-splat snapshot");
+        throw std::invalid_argument("compact_by_keep_indices: not supported with an anchored-splat snapshot");
+
+    // Capture explicit active-index dispatch state before bumpMapGeneration() invalidates it.
+    const bool had_active_dispatch =
+        use_active_index_dispatch_ &&
+        !use_ago_indirect_dispatch_ &&
+        (active_set_generation_ == map_generation_);
+    std::vector<uint32_t> old_active_indices;
+    if (had_active_dispatch) {
+        old_active_indices = get_active_indices_host();
+    }
 
     ensureGroupBuffersOnDevice(buffers, old_n);
     resizeDeviceBuffer(group_op_rows, new_n);
@@ -6175,9 +6312,97 @@ std::vector<int32_t> VulkanGSTrainer::compact_retracted(VulkanGSPipelineBuffers&
             std::memcpy(&out_anc[8 * k], &splat_anchors_host[8 * keep[k]], 8 * sizeof(float));
         splat_anchors_host = std::move(out_anc);
     }
+    if (!per_gaussian_param_masks_host_.empty()) {
+        std::vector<uint32_t> old_masks = per_gaussian_param_masks_host_;
+        if (old_masks.size() < old_n) {
+            old_masks.resize(old_n, 63u);  // PG_MASK_ALL (all 6 bits incl. SH_REST)
+        }
+        std::vector<uint32_t> new_masks(new_n);
+        for (size_t k = 0; k < new_n; ++k) {
+            new_masks[k] = old_masks[keep[k]];
+        }
+        set_per_gaussian_param_masks(new_masks.data(), new_masks.size());
+    }
+
     buffers.num_splats = new_n;
     bumpMapGeneration();
+
+    if (had_active_dispatch) {
+        std::vector<uint32_t> remapped_active;
+        remapped_active.reserve(old_active_indices.size());
+        for (uint32_t old_idx : old_active_indices) {
+            if (old_idx < old_n) {
+                const int32_t new_idx = index_map[old_idx];
+                if (new_idx >= 0) {
+                    remapped_active.push_back(static_cast<uint32_t>(new_idx));
+                }
+            }
+        }
+        set_active_indices_gpu(remapped_active, new_n);
+    }
     return index_map;
+}
+
+std::vector<int32_t> VulkanGSTrainer::compact_retracted(VulkanGSPipelineBuffers& buffers) {
+    const size_t old_n = buffers.num_splats;
+    std::vector<uint32_t> keep;
+    keep.reserve(old_n);
+    for (size_t i = 0; i < old_n; ++i) {
+        const int32_t gid = i < splat_group_ids.size() ? splat_group_ids[i] : -1;
+        const uint32_t st = i < splat_states.size() ? splat_states[i] : 0xFFFFFFFFu;
+        const bool retracted = (gid >= 0 && (size_t)gid < buffers.group_state.size() && buffers.group_state[gid] == 3u) || (st == 4u);
+        if (!retracted) {
+            keep.push_back(static_cast<uint32_t>(i));
+        }
+    }
+    if (keep.empty() && old_n > 0)
+        throw std::invalid_argument("compact_retracted: every splat is retracted");
+    return compact_by_keep_indices(buffers, keep);
+}
+
+VulkanGSTrainer::RemoveUidsResult VulkanGSTrainer::remove_uids(
+    VulkanGSPipelineBuffers& buffers,
+    const std::vector<uint64_t>& uids_to_remove,
+    size_t protected_prefix_count
+) {
+    const size_t old_n = buffers.num_splats;
+    RemoveUidsResult result{};
+    result.surviving_count = old_n;
+    result.new_map_generation = map_generation_;
+    if (uids_to_remove.empty() || old_n == 0u || splat_uids.empty()) {
+        return result;
+    }
+
+    std::unordered_set<uint64_t> remove_set(uids_to_remove.begin(), uids_to_remove.end());
+    const size_t prot_limit = std::min(protected_prefix_count, old_n);
+    std::vector<uint32_t> keep;
+    keep.reserve(old_n);
+    for (size_t i = 0; i < old_n; ++i) {
+        const bool matched = (i < splat_uids.size()) && (remove_set.find(splat_uids[i]) != remove_set.end());
+        if (matched) {
+            if (i < prot_limit) {
+                ++result.rejected_protected_count;
+                keep.push_back(static_cast<uint32_t>(i));
+            } else {
+                result.reclaimed_uids.push_back(splat_uids[i]);
+            }
+        } else {
+            keep.push_back(static_cast<uint32_t>(i));
+        }
+    }
+
+    if (result.reclaimed_uids.empty()) {
+        return result;
+    }
+    if (keep.empty()) {
+        throw std::invalid_argument("remove_uids: cannot compact down to 0 splats");
+    }
+
+    compact_by_keep_indices(buffers, keep);
+    result.reclaimed_count = result.reclaimed_uids.size();
+    result.surviving_count = buffers.num_splats;
+    result.new_map_generation = map_generation_;
+    return result;
 }
 
 // Reserved-capacity append. The logical splat count (buffers.num_splats, uniforms, dispatch sizes) is
@@ -6248,8 +6473,11 @@ size_t VulkanGSTrainer::append_splats_preserving_optimizer(
     if (new_splat_states != nullptr) {
         std::memcpy(add_sst.data(), new_splat_states, n_add * sizeof(uint32_t));
     } else if (!splat_states.empty()) {
+        // Defer grouped splats (gid >= 0) to group_state (0xFFFFFFFFu = LEGACY_GROUP) so
+        // NORMAL measured groups (e.g., NEW_RESIDUAL=3) are NEVER frozen as PREDICTED_UNOBSERVED (0u),
+        // while IMAGINED groups (group_state==1) stay frozen until explicitly unlocked per-splat.
         for (size_t i = 0; i < n_add; ++i)
-            add_sst[i] = (add_gids[i] >= 0) ? 0u : 5u;
+            add_sst[i] = (add_gids[i] >= 0) ? 0xFFFFFFFFu : 5u;
     }
 
     uint8_t* stage = beginAppendRecording(staging_bytes);

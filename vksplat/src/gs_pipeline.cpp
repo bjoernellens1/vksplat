@@ -1,6 +1,7 @@
 #include "gs_pipeline.h"
 #include "perf_timer.h"
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 
@@ -718,6 +719,7 @@ void VulkanGSPipeline::beginCommandBatch() {
 void VulkanGSPipeline::endCommandBatch(bool use_fence) {
     if (!commandBatchInProgress)
         _THROW_ERROR("No command batch in progress");
+    sync_end_command_batch_calls_.fetch_add(1u, std::memory_order_relaxed);
 
     if (timestampNumWritten > 0) {
         while (timestampStackDepth > 0)
@@ -737,9 +739,12 @@ void VulkanGSPipeline::endCommandBatch(bool use_fence) {
         use_fence ? fence : VK_NULL_HANDLE) != VK_SUCCESS) {
         _THROW_ERROR("Failed to submit batch");
     }
+    sync_queue_submits_.fetch_add(1u, std::memory_order_relaxed);
     
     commandBatchInProgress = false;
 
+    const auto wait_t0 = std::chrono::steady_clock::now();
+    sync_fence_wait_calls_.fetch_add(1u, std::memory_order_relaxed);
     if (use_fence) {
         PerfTimer::work_counters.fence_waits_total++;
       #if SSE2_AVAILABLE
@@ -764,6 +769,10 @@ void VulkanGSPipeline::endCommandBatch(bool use_fence) {
             _THROW_ERROR("Failed to reset fence");
     }
     else vkQueueWaitIdle(command_queue);
+    const auto wait_t1 = std::chrono::steady_clock::now();
+    const uint64_t wait_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(wait_t1 - wait_t0).count());
+    sync_fence_wait_ns_.fetch_add(wait_ns, std::memory_order_relaxed);
 
     PerfTimer::hostTic();
 

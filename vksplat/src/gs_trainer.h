@@ -238,6 +238,7 @@ public:
     const std::vector<int32_t>& get_splat_group_ids() const { return splat_group_ids; }
     const std::vector<int32_t>& get_splat_entity_ids() const { return splat_entity_ids; }
     const std::vector<uint32_t>& get_splat_states() const { return splat_states; }
+    const std::vector<uint32_t>& get_splat_states_host() const { return splat_states; }
     size_t get_mcmc_relocated_count() const { return mcmc_relocated_count; }
     size_t get_mcmc_added_count() const { return mcmc_added_count; }
     void set_growth_cap(size_t ceiling) { runtime_growth_cap.store(ceiling, std::memory_order_relaxed); }
@@ -620,6 +621,21 @@ public:
     void set_group_states(VulkanGSPipelineBuffers& buffers, const int32_t* gids, const uint32_t* states, size_t count);
     void ago_set_group_render_excluded(VulkanGSPipelineBuffers& buffers, int32_t group_id, bool excluded);
     void set_splat_states_sparse(VulkanGSPipelineBuffers& buffers, const uint32_t* rows, const uint32_t* states, size_t count);
+    size_t set_splat_states_by_uid(
+        VulkanGSPipelineBuffers& buffers,
+        const uint64_t* uids,
+        const uint32_t* states,
+        size_t count,
+        uint64_t expected_map_generation
+    );
+    size_t set_splat_states_and_param_masks_by_uid(
+        VulkanGSPipelineBuffers& buffers,
+        const uint64_t* uids,
+        const uint32_t* states,
+        const uint32_t* param_masks,
+        size_t count,
+        uint64_t expected_map_generation
+    );
     void set_splat_anchors(VulkanGSPipelineBuffers& buffers, const float* anchors_8, size_t count);
     void set_splat_anchors_sparse(VulkanGSPipelineBuffers& buffers, const uint32_t* rows, const float* anchors_8, size_t count);
     void reanchor_splats_sparse(VulkanGSPipelineBuffers& buffers, const uint32_t* rows,
@@ -716,6 +732,23 @@ public:
     // Removes every splat of a RETRACTED (3) group from all per-splat buffers (one GPU gather per buffer, no
     // readback; the keep list comes from the host group mirror). Returns old index -> new index (-1 = removed).
     std::vector<int32_t> compact_retracted(VulkanGSPipelineBuffers& buffers);
+
+    struct RemoveUidsResult {
+        size_t reclaimed_count = 0u;
+        size_t surviving_count = 0u;
+        uint64_t new_map_generation = 0u;
+        size_t rejected_protected_count = 0u;
+        std::vector<uint64_t> reclaimed_uids;
+    };
+
+    // Physically compacts and reclaims GPU splat slots matching uids_to_remove, preserving surviving
+    // parameters, Adam moments, per-Gaussian param masks, and active-index dispatch alignment.
+    // Slots < protected_prefix_count are never removed and are counted in rejected_protected_count.
+    RemoveUidsResult remove_uids(
+        VulkanGSPipelineBuffers& buffers,
+        const std::vector<uint64_t>& uids_to_remove,
+        size_t protected_prefix_count = 0u
+    );
 
     struct AppearanceInitResult {
         std::vector<float> sh_coeffs;   // (N * 16 * 3)
@@ -818,6 +851,10 @@ private:
     Buffer<uint32_t> rayguard_stats_;    // (4) GPU atomic stats [proposed, skipped_protected, applied, 0]
     std::vector<uint64_t> rayguard_uids_;
     void syncRayGuardEvidenceOnDevice(VulkanGSPipelineBuffers& buffers);
+    std::vector<int32_t> compact_by_keep_indices(
+        VulkanGSPipelineBuffers& buffers,
+        const std::vector<uint32_t>& keep
+    );
 
     // Reusable device buffers for appearance_init.slang
     Buffer<float> appear_means_;

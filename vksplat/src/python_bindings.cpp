@@ -253,6 +253,7 @@ public:
         }
 
         trainer.initialize(spirv_paths_dict, device_id);
+        trainer.resetSyncCounters();
 
         PerfTimer::reset();
     }
@@ -567,6 +568,44 @@ public:
         std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         trainer.set_splat_states_sparse(buffers, rows.data(), states.data(), static_cast<size_t>(rows.size()));
     }
+    size_t set_splat_states_by_uid(
+        py::array_t<uint64_t, py::array::c_style | py::array::forcecast> uids,
+        py::array_t<uint32_t, py::array::c_style | py::array::forcecast> states,
+        uint64_t expected_map_generation
+    ) {
+        if (uids.ndim() != 1 || states.ndim() != 1)
+            throw std::invalid_argument("uids and states must be 1D arrays");
+        if (uids.size() != states.size())
+            throw std::invalid_argument("uids and states must have the same length");
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        return trainer.set_splat_states_by_uid(
+            buffers,
+            uids.data(),
+            states.data(),
+            static_cast<size_t>(uids.size()),
+            expected_map_generation
+        );
+    }
+    size_t set_splat_states_and_param_masks_by_uid(
+        py::array_t<uint64_t, py::array::c_style | py::array::forcecast> uids,
+        py::array_t<uint32_t, py::array::c_style | py::array::forcecast> states,
+        py::array_t<uint32_t, py::array::c_style | py::array::forcecast> param_masks,
+        uint64_t expected_map_generation
+    ) {
+        if (uids.ndim() != 1 || states.ndim() != 1 || param_masks.ndim() != 1)
+            throw std::invalid_argument("uids, states, and param_masks must be 1D arrays");
+        if (uids.size() != states.size() || uids.size() != param_masks.size())
+            throw std::invalid_argument("uids, states, and param_masks must have the same length");
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        return trainer.set_splat_states_and_param_masks_by_uid(
+            buffers,
+            uids.data(),
+            states.data(),
+            param_masks.data(),
+            static_cast<size_t>(uids.size()),
+            expected_map_generation
+        );
+    }
     void set_splat_surfel_2d_mask(py::array_t<uint8_t, py::array::c_style | py::array::forcecast> mask_arr) {
         constexpr uint32_t kSurfel2DFlag = 0x00010000u;
         constexpr uint32_t kLegacyState = 0xFFFFFFFFu;
@@ -832,6 +871,32 @@ public:
         std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         std::vector<int32_t> index_map = trainer.compact_retracted(buffers);
         return py::array_t<int32_t>({index_map.size()}, {sizeof(int32_t)}, index_map.data());
+    }
+    py::dict remove_uids(
+        py::array_t<uint64_t, py::array::c_style | py::array::forcecast> uids_arr,
+        size_t protected_prefix_count = 0u
+    ) {
+        auto info = uids_arr.request();
+        if (info.ndim != 1) {
+            throw std::invalid_argument("remove_uids: uids must be a 1D uint64 array");
+        }
+        const uint64_t* ptr = static_cast<const uint64_t*>(info.ptr);
+        std::vector<uint64_t> uids(ptr, ptr + static_cast<size_t>(info.shape[0]));
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        auto res = trainer.remove_uids(buffers, uids, protected_prefix_count);
+        py::array_t<uint64_t> reclaimed_arr(
+            {static_cast<py::ssize_t>(res.reclaimed_uids.size())},
+            {static_cast<py::ssize_t>(sizeof(uint64_t))},
+            res.reclaimed_uids.data()
+        );
+        py::dict out;
+        out["reclaimed_count"] = res.reclaimed_count;
+        out["surviving_count"] = res.surviving_count;
+        out["new_map_generation"] = res.new_map_generation;
+        out["rejected_protected_count"] = res.rejected_protected_count;
+        out["reclaimed_uids"] = reclaimed_arr;
+        out["committed_uids"] = reclaimed_arr;
+        return out;
     }
     void retract_group_sparse(int32_t group_id) {
         std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
@@ -1162,7 +1227,7 @@ public:
                 : (u_vec.empty() ? 1u : (*std::max_element(u_vec.begin(), u_vec.end()) + 1u));
             trainer.set_splat_uids_vec(std::move(u_vec), next_u);
         }
-        if (snap.contains(py::str("splat_states"))) {
+        if (snap.contains(py::str("splat_states")) && !snap["splat_states"].is_none()) {
             set_splat_states(snap["splat_states"].cast<py::array_t<uint32_t>>());
         } else {
             trainer.set_splat_states_vec({});
@@ -2264,9 +2329,65 @@ public:
         snap["has_default_grad"] = snap.contains(py::str("default_grad"));
         snap["has_default_radii"] = snap.contains(py::str("default_radii"));
 
+        py::array_t<uint32_t> group_state_arr;
+        const uint32_t* group_state_ptr = nullptr;
+        size_t group_state_len = 0u;
         if (buffers.group_state.deviceBuffer.buffer != VK_NULL_HANDLE && buffers.group_state.deviceSize() > 0) {
-            snap["group_state"] = buffer_to_array<uint32_t, uint32_t>(buffers.group_state);
+            group_state_arr = buffer_to_array<uint32_t, uint32_t>(buffers.group_state);
+            snap["group_state"] = group_state_arr;
+            group_state_ptr = group_state_arr.data();
+            group_state_len = static_cast<size_t>(group_state_arr.size());
         }
+
+        const auto& pg_masks = trainer.get_per_gaussian_param_masks_host();
+        if (!pg_masks.empty()) {
+            snap["per_gaussian_param_masks"] = py::array_t<uint32_t>(
+                {static_cast<py::ssize_t>(pg_masks.size())},
+                {static_cast<py::ssize_t>(sizeof(uint32_t))},
+                pg_masks.data()
+            );
+        } else {
+            snap["per_gaussian_param_masks"] = py::none();
+        }
+
+        const auto& splat_sts = trainer.get_splat_states_host();
+        if (!splat_sts.empty()) {
+            snap["splat_states"] = py::array_t<uint32_t>(
+                {static_cast<py::ssize_t>(splat_sts.size())},
+                {static_cast<py::ssize_t>(sizeof(uint32_t))},
+                splat_sts.data()
+            );
+        } else {
+            snap["splat_states"] = py::none();
+        }
+
+        const auto& gids = trainer.get_splat_group_ids();
+        std::vector<uint8_t> render_excl_vec(n, 0u);
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t gid = (i < gids.size()) ? gids[i] : -1;
+            const bool group_retracted =
+                (gid >= 0 && static_cast<size_t>(gid) < group_state_len && group_state_ptr[gid] == 3u);
+            const uint32_t st = (i < splat_sts.size()) ? splat_sts[i] : 0xFFFFFFFFu;
+            render_excl_vec[i] = ((op_mut(i) <= 1e-4f) || group_retracted || (st == 4u)) ? 1u : 0u;
+        }
+        snap["render_excluded"] = py::array_t<bool>(
+            {static_cast<py::ssize_t>(n)},
+            {static_cast<py::ssize_t>(sizeof(bool))},
+            reinterpret_cast<const bool*>(render_excl_vec.data())
+        );
+
+        const auto we = trainer.get_work_elimination_receipt();
+        const double active_dispatch_fraction =
+            (we.dense_dispatch_splats_total > 0u)
+                ? (static_cast<double>(we.active_dispatch_splats_total) / static_cast<double>(we.dense_dispatch_splats_total))
+                : 1.0;
+        py::dict active_receipt;
+        active_receipt["active_dispatch_steps"] = we.active_dispatch_steps;
+        active_receipt["active_dispatch_splats_total"] = we.active_dispatch_splats_total;
+        active_receipt["dense_dispatch_splats_total"] = we.dense_dispatch_splats_total;
+        active_receipt["active_dispatch_fraction"] = active_dispatch_fraction;
+        active_receipt["active_index_dispatch_active"] = we.active_index_dispatch_active;
+        snap["active_dispatch_receipt"] = active_receipt;
 
         if (trainer.get_use_active_index_dispatch() &&
             trainer.get_active_set_generation() == trainer.get_map_generation()) {
@@ -2395,7 +2516,7 @@ public:
                     : (u_vec.empty() ? 1u : (*std::max_element(u_vec.begin(), u_vec.end()) + 1u));
                 trainer.set_splat_uids_vec(std::move(u_vec), next_u);
             }
-            if (snap.contains(py::str("splat_states"))) {
+            if (snap.contains(py::str("splat_states")) && !snap["splat_states"].is_none()) {
                 set_splat_states(snap["splat_states"].cast<py::array_t<uint32_t>>());
             } else {
                 trainer.set_splat_states_vec({});
@@ -2473,6 +2594,16 @@ public:
             trainer.set_ago_telemetry_host(tel_arr.data(), static_cast<size_t>(tel_arr.size()));
         } else {
             trainer.set_ago_telemetry_host(nullptr, 0);
+        }
+
+        // Restore or clear per-Gaussian param masks if present in snapshot
+        if (snap.contains(py::str("per_gaussian_param_masks"))) {
+            if (!snap["per_gaussian_param_masks"].is_none()) {
+                auto m_arr = snap["per_gaussian_param_masks"].cast<py::array_t<uint32_t, py::array::c_style | py::array::forcecast>>();
+                trainer.set_per_gaussian_param_masks(m_arr.data(), static_cast<size_t>(m_arr.size()));
+            } else {
+                trainer.clear_per_gaussian_param_masks();
+            }
         }
 
         // Bump map_generation_ cleanly and restore active_set if one was active
@@ -4202,6 +4333,22 @@ public:
         return d;
     }
 
+    py::dict get_sync_counters() {
+        auto c = trainer.getSyncCounters();
+        py::dict d;
+        d["host_guard_calls"] = c.host_guard_calls;
+        d["end_command_batch_calls"] = c.end_command_batch_calls;
+        d["fence_wait_calls"] = c.fence_wait_calls;
+        d["fence_wait_ns"] = c.fence_wait_ns;
+        d["fence_wait_ms"] = static_cast<double>(c.fence_wait_ns) * 1e-6;
+        d["queue_submits"] = c.queue_submits;
+        return d;
+    }
+
+    void reset_sync_counters() {
+        trainer.resetSyncCounters();
+    }
+
     void set_local_cell_credits(
         py::array_t<int32_t, py::array::c_style | py::array::forcecast> splat_cell_ids,
         py::array_t<int32_t, py::array::c_style | py::array::forcecast> cell_credits
@@ -4668,6 +4815,8 @@ PYBIND11_MODULE(vksplat, m) {
              "Cumulative tile-intersection (num_indices) and backward-dispatch counters since initialize; no extra readback")
         .def("get_vram_breakdown", &VkSplat::get_vram_breakdown, "Get VRAM for each buffer at the current moment")
         .def("get_gpu_memory_stats", &VkSplat::get_gpu_memory_stats, "Get exact Vulkan buffer allocations and adapter VRAM usage in MB")
+        .def("get_sync_counters", &VkSplat::get_sync_counters, "Get Vulkan HostGuard/command-batch/fence-wait/queue-submit sync instrumentation counters")
+        .def("reset_sync_counters", &VkSplat::reset_sync_counters, "Reset Vulkan sync instrumentation counters to zero")
         .def("set_local_cell_credits", &VkSplat::set_local_cell_credits,
              "Set GPU-resident per-splat local cell IDs and per-cell growth credits",
              py::arg("splat_cell_ids"), py::arg("cell_credits"))
@@ -4693,6 +4842,12 @@ PYBIND11_MODULE(vksplat, m) {
         .def("get_splat_states", &VkSplat::get_splat_states, "Get per-splat evidence states (uint32)")
         .def("set_splat_states", &VkSplat::set_splat_states, "Set per-splat evidence states (uint32)", py::arg("states"))
         .def("set_splat_states_sparse", &VkSplat::set_splat_states_sparse, "Sparse update of per-splat evidence states", py::arg("rows"), py::arg("states"))
+        .def("set_splat_states_by_uid", &VkSplat::set_splat_states_by_uid,
+             "P0-A: Generation-checked UID-resolved atomic update of per-splat evidence states; throws RuntimeError on stale expected_map_generation and returns updated count",
+             py::arg("uids"), py::arg("states"), py::arg("expected_map_generation"))
+        .def("set_splat_states_and_param_masks_by_uid", &VkSplat::set_splat_states_and_param_masks_by_uid,
+             "P0-B: Generation-checked UID-resolved atomic update of both splat_states and per_gaussian_param_masks (initializing untouched rows to PG_MASK_ALL=63 if empty); throws RuntimeError on stale expected_map_generation and returns updated count",
+             py::arg("uids"), py::arg("states"), py::arg("param_masks"), py::arg("expected_map_generation"))
         .def("set_splat_surfel_2d_mask", &VkSplat::set_splat_surfel_2d_mask, "Mark per-splat SURFEL_2D primitive flags (bit 16) and zero normal scale", py::arg("mask"))
         .def("promote_surfels_to_3d", &VkSplat::promote_surfels_to_3d, "Promote selected SURFEL_2D rows to GAUSSIAN_3D with measured normal scale sigma_n", py::arg("rows"), py::arg("sigma_n"))
         .def("set_splat_anchors", &VkSplat::set_splat_anchors, "Set per-splat (N, 8) normalized anchors [p_xyz, w_depth, n_xyz, w_plane]", py::arg("anchors"))
@@ -4721,6 +4876,9 @@ PYBIND11_MODULE(vksplat, m) {
         .def("clamp_scales", &VkSplat::clamp_scales, "GPU clamp of scales without readback: ungrouped splats to max_scale on all axes; grouped splats (group_id >= 0) to tangent_cap on x, y and max_scale on z", py::arg("max_scale"), py::arg("tangent_cap"), py::call_guard<py::gil_scoped_release>())
         .def("update_group_sparse", &VkSplat::update_group_sparse, "Rewrite xyz/scales/quats of one group's splats (rows in ascending splat index) and reset their geometry Adam moments, on GPU without readback", py::arg("group_id"), py::arg("xyz_norm"), py::arg("scales_norm"), py::arg("quats_norm"))
         .def("compact_retracted", &VkSplat::compact_retracted, "Remove all splats of RETRACTED groups from every per-splat buffer; returns the old->new index map (int32, -1 = removed). One host-side keep-list build, GPU gather, no readback.")
+        .def("remove_uids", &VkSplat::remove_uids,
+             "Physically compact and reclaim GPU splat slots matching uids (preserving surviving parameters, Adam moments, param masks, active-index dispatch, and protected prefix slots)",
+             py::arg("uids"), py::arg("protected_prefix_count") = 0)
         .def("set_async_frame_upload", &VkSplat::set_async_frame_upload, "Asynchronous keyframe upload (staging ring + fence-free transfer submit, default on); off = old blocking copy", py::arg("enabled"))
         .def("set_freeze_skip_backward", &VkSplat::set_freeze_skip_backward, "Enable/disable skipping the raster-backward gradient atomics of frozen (IMAGINED/protected LOCKED) splats", py::arg("enabled"))
         .def("retract_group_sparse", &VkSplat::retract_group_sparse, "Retract a structural group on GPU without full-map host readback", py::arg("group_id"), py::call_guard<py::gil_scoped_release>())
