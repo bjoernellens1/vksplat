@@ -5,6 +5,7 @@
 #include "buffer.h"
 #include "gs_trainer.h"
 #include "ago/core/scheduler.h"
+#include "ago/runtime/async_opt_slot_queue.h"
 #include "ago/runtime/gpu_executor.h"
 #ifdef VKSPLAT_HAS_RUST_CONTROL_PLANE
 #include "ago/core/rust_control_plane_ffi.h"
@@ -14,10 +15,10 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
-#include <deque>
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <type_traits>
 #ifdef __linux__
@@ -74,7 +75,7 @@ public:
     std::condition_variable async_opt_cv_;
     std::condition_variable async_opt_drained_cv_;
     std::thread async_opt_thread_;
-    std::deque<int> async_opt_queue_;
+    vksplat::ago::AsyncOptSlotQueue async_opt_queue_;
     bool async_opt_running_ = false;
     bool async_opt_stop_requested_ = false;
     bool async_opt_in_flight_ = false;
@@ -82,7 +83,6 @@ public:
     size_t async_opt_batch_size_ = 2u;
     int async_opt_next_step_ = 0;
     uint64_t async_opt_completed_steps_ = 0u;
-    uint64_t async_opt_dropped_slots_ = 0u;
     double async_opt_last_loss_ = 0.0;
     double async_opt_total_step_ms_ = 0.0;
     std::string async_opt_last_error_;
@@ -3394,7 +3394,7 @@ public:
 
     // Component 5: Dedicated C++ Vulkan background optimizer worker loop
     void async_opt_worker_loop() {
-        std::vector<int> batch;
+        std::vector<vksplat::ago::AsyncOptSlot> batch;
         batch.reserve(8);
         std::vector<int> valid_batch;
         valid_batch.reserve(8);
@@ -3408,15 +3408,14 @@ public:
                     return async_opt_stop_requested_ || !async_opt_queue_.empty();
                 });
                 if (async_opt_stop_requested_) {
-                    async_opt_queue_.clear();
+                    async_opt_queue_.cancel_pending();
                     async_opt_in_flight_ = false;
                     async_opt_drained_cv_.notify_all();
                     break;
                 }
                 const size_t n_take = std::min(async_opt_batch_size_, async_opt_queue_.size());
                 for (size_t i = 0; i < n_take; ++i) {
-                    batch.push_back(async_opt_queue_.front());
-                    async_opt_queue_.pop_front();
+                    batch.push_back(async_opt_queue_.pop());
                 }
                 batch_first_step = async_opt_next_step_;
                 async_opt_in_flight_ = true;
@@ -3426,22 +3425,28 @@ public:
             double elapsed_ms = 0.0;
             float batch_loss = std::numeric_limits<float>::quiet_NaN();
             std::string step_error;
+            std::optional<size_t> train_slots;
+            bool has_splats = false;
+            bool settled = false;
             try {
                 std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
-                const size_t n_train = trainer.num_train();
-                if (n_train > 0u && buffers.num_splats > 0u) {
+                train_slots = trainer.num_train();
+                has_splats = buffers.num_splats > 0u;
+                if (*train_slots > 0u && has_splats) {
                     valid_batch.clear();
-                    for (int slot : batch) {
-                        if (slot >= 0 && static_cast<size_t>(slot) < n_train) {
-                            valid_batch.push_back(slot);
+                    for (const auto& slot : batch) {
+                        if (slot.available(*train_slots)) {
+                            valid_batch.push_back(slot.index);
                         }
                     }
                     if (!valid_batch.empty()) {
+                        const bool own_batch = !trainer.isCommandBatchInProgress();
                         const auto t0 = std::chrono::steady_clock::now();
                         batch_loss = train_steps_unlocked(valid_batch, batch_first_step);
                         const auto t1 = std::chrono::steady_clock::now();
                         elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
                         executed = valid_batch.size();
+                        settled = own_batch && !trainer.isCommandBatchInProgress();
                     }
                 }
             } catch (const std::exception& e) {
@@ -3463,6 +3468,7 @@ public:
                 if (!step_error.empty()) {
                     async_opt_last_error_ = step_error;
                 }
+                async_opt_queue_.record_batch(batch, train_slots, has_splats, settled, step_error);
                 async_opt_in_flight_ = false;
                 if (async_opt_queue_.empty()) {
                     async_opt_drained_cv_.notify_all();
@@ -3486,14 +3492,19 @@ public:
         async_opt_stop_requested_ = false;
         async_opt_in_flight_ = false;
         async_opt_last_error_.clear();
-        async_opt_running_ = true;
         async_opt_thread_ = std::thread(&VkSplat::async_opt_worker_loop, this);
+        async_opt_running_ = true;
     }
 
     void stop_async_opt_worker() {
         std::thread worker_to_join;
         {
-            std::lock_guard<std::mutex> lock(async_opt_mutex_);
+            std::unique_lock<std::mutex> lock(async_opt_mutex_);
+            if (async_opt_stop_requested_) {
+                // A concurrent caller owns the worker thread and its join.
+                async_opt_drained_cv_.wait(lock, [this]() { return !async_opt_stop_requested_; });
+                return;
+            }
             if (!async_opt_running_ && !async_opt_thread_.joinable()) {
                 return;
             }
@@ -3509,30 +3520,65 @@ public:
             async_opt_running_ = false;
             async_opt_stop_requested_ = false;
             async_opt_in_flight_ = false;
-            async_opt_queue_.clear();
+            async_opt_queue_.cancel_pending();
             async_opt_drained_cv_.notify_all();
         }
     }
 
-    void enqueue_opt_slots(const std::vector<int>& slots, int start_step = -1) {
-        if (slots.empty()) {
-            return;
-        }
+    vksplat::ago::ActionId enqueue_async_opt_slots(
+        const std::vector<int>& slots, int start_step, bool tracked
+    ) {
+        vksplat::ago::ActionId submission_id;
         {
             std::lock_guard<std::mutex> lock(async_opt_mutex_);
-            if (start_step >= 0 && async_opt_queue_.empty() && !async_opt_in_flight_) {
-                async_opt_next_step_ = start_step;
+            if (tracked && (!async_opt_running_ || async_opt_stop_requested_)) {
+                throw std::runtime_error("Tracked optimizer submission requires a running worker");
             }
-            const size_t cap = std::max<size_t>(1u, async_opt_max_queue_size_);
-            for (int slot : slots) {
-                while (async_opt_queue_.size() >= cap) {
-                    async_opt_queue_.pop_front();
-                    ++async_opt_dropped_slots_;
-                }
-                async_opt_queue_.push_back(slot);
+            const bool update_step = start_step >= 0 && async_opt_queue_.empty() && !async_opt_in_flight_;
+            submission_id = async_opt_queue_.enqueue(slots, async_opt_max_queue_size_, tracked);
+            if (update_step) {
+                async_opt_next_step_ = start_step;
             }
         }
         async_opt_cv_.notify_one();
+        return submission_id;
+    }
+
+    void enqueue_opt_slots(const std::vector<int>& slots, int start_step = -1) {
+        if (!slots.empty()) {
+            enqueue_async_opt_slots(slots, start_step, false);
+        }
+    }
+
+    vksplat::ago::ActionId enqueue_tracked_opt_slots(const std::vector<int>& slots, int start_step = -1) {
+        return enqueue_async_opt_slots(slots, start_step, true);
+    }
+
+    py::list poll_async_opt_slot_outcomes() {
+        std::vector<vksplat::ago::AsyncOptSlotOutcome> outcomes;
+        {
+            std::lock_guard<std::mutex> lock(async_opt_mutex_);
+            outcomes = async_opt_queue_.poll_outcomes();
+        }
+        py::list result;
+        for (const auto& outcome : outcomes) {
+            using vksplat::ago::CompletionStatus;
+            const char* status = "failed";
+            switch (outcome.status) {
+            case CompletionStatus::OK: status = "completed"; break;
+            case CompletionStatus::CANCELLED: status = "cancelled"; break;
+            case CompletionStatus::REJECTED_STALE: status = "stale"; break;
+            default: break;
+            }
+            py::dict row;
+            row["submission_id"] = outcome.slot.submission_id;
+            row["ordinal"] = outcome.slot.ordinal;
+            row["slot"] = outcome.slot.index;
+            row["status"] = status;
+            row["reason"] = outcome.reason.empty() ? py::none() : py::cast(outcome.reason);
+            result.append(row);
+        }
+        return result;
     }
 
     void flush_async_opt_worker() {
@@ -3558,7 +3604,7 @@ public:
             in_flight = async_opt_in_flight_;
             completed = async_opt_completed_steps_;
             queued = async_opt_queue_.size();
-            dropped = async_opt_dropped_slots_;
+            dropped = async_opt_queue_.dropped_slots();
             last_loss = async_opt_last_loss_;
             total_step_ms = async_opt_total_step_ms_;
             next_step = async_opt_next_step_;
@@ -4847,6 +4893,11 @@ PYBIND11_MODULE(vksplat, m) {
              py::arg("slots"),
              py::arg("start_step") = -1,
              py::call_guard<py::gil_scoped_release>())
+        .def("enqueue_tracked_opt_slots", &VkSplat::enqueue_tracked_opt_slots,
+             "Enqueue slots and return a native submission ID. Poll slot outcomes until every ordinal settles.",
+             py::arg("slots"), py::arg("start_step") = -1, py::call_guard<py::gil_scoped_release>())
+        .def("poll_async_opt_slot_outcomes", &VkSplat::poll_async_opt_slot_outcomes,
+             "Drain terminal tracked slot outcomes with submission_id, ordinal, slot, status and reason. Does not wait for Vulkan.")
         .def("flush_async_opt_worker", &VkSplat::flush_async_opt_worker,
              "Wait until all queued and in-flight background optimizer slots have drained",
              py::call_guard<py::gil_scoped_release>())
