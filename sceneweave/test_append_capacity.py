@@ -98,6 +98,42 @@ def test_group_ids_and_state_stay_in_sync_after_growth(tmp_path):
     assert np.array_equal(state, expect)
 
 
+@pytest.mark.parametrize("n_old", [16, 32], ids=["partial-sh-block", "aligned-sh-block"])
+def test_sh_append_reallocation_preserves_live_rows(tmp_path, n_old):
+    dataset = sc.build_dataset(tmp_path / "ds", n_images=2, n_points=n_old)
+    mod = sc.new_trainer(dataset, tmp_path / "out")
+    mod.train_step(0, 0)  # populate the retained Adam moments before growing
+    old_states = np.full(n_old, 1, dtype=np.uint32)
+    mod.set_splat_states(old_states)
+    before = mod.snapshot_optimizer_state()
+    old_uids = np.asarray(before["splat_uids"]).copy()
+    assert len(old_uids) == n_old
+    assert np.any(before["g_xyz_ws"] != 0)
+    counters = mod.get_work_counters()
+    generation = mod.get_map_generation()
+
+    n_add = 129  # exceed the padded SH allocation in both controls
+    new_batch = sc.make_batch(np.random.default_rng(42), n_add, 3)
+    new_states = np.full(n_add, 2, dtype=np.uint32)
+    assert mod.append_splats_preserving_optimizer(*new_batch, new_states) == n_old + n_add
+    assert mod.get_map_generation() == generation + 1
+    after = mod.snapshot_optimizer_state()
+    after_counters = mod.get_work_counters()
+    assert after_counters["append_reallocs"] == counters["append_reallocs"] + 1
+    for key in ("append_fence_waits", "forward_passes", "backward_dispatches"):
+        assert after_counters[key] == counters[key], key
+    for key in ("xyz_ws", "sh_coeffs", "rotations", "scales_opacs"):
+        assert after[key][:n_old].tobytes() == before[key].tobytes(), key
+    assert after["sh_coeffs"][n_old:].tobytes() == new_batch[1].tobytes()
+    np.testing.assert_array_equal(after["splat_uids"][:n_old], old_uids)
+    new_uids = np.arange(before["next_splat_uid"], before["next_splat_uid"] + n_add, dtype=np.uint64)
+    np.testing.assert_array_equal(after["splat_uids"][n_old:], new_uids)
+    assert after["next_splat_uid"] == before["next_splat_uid"] + n_add
+    np.testing.assert_array_equal(after["splat_states"], np.concatenate((old_states, new_states)))
+    for key in ("g_xyz_ws", "g_sh_coeffs_1", "g_sh_coeffs_2", "g_rotations", "g_scales_opacs"):
+        assert after[key][:len(before[key])].tobytes() == before[key].tobytes(), key
+
+
 def test_append_body_has_no_fence_wait_or_readback():
     src = GS_TRAINER.read_text()
     start = src.index("size_t VulkanGSTrainer::append_splats_preserving_optimizer(")
