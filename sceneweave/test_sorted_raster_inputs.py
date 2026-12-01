@@ -12,17 +12,19 @@ import append_scenario as sc
 def test_sorted_inputs_reject_invalid_or_uninitialized_extent(intersections, tiles):
     sys.path.insert(0, str(sc.ROOT))
     try:
-        from vksplat import VkSplat
+        import vksplat
     finally:
         sys.path.pop(0)
-    mod = VkSplat()
-    with pytest.raises((ValueError, RuntimeError), match="extent"):
+    mod = vksplat.VkSplat()
+    with pytest.raises((ValueError, vksplat.RuntimeError), match="extent"):
         mod.snapshot_sorted_raster_inputs(intersections, tiles)
 
 
 def test_sorted_inputs_are_logical_prefixes_after_native_step(tmp_path):
     dataset = sc.build_dataset(tmp_path / "ds", n_points=65)
     mod = sc.new_trainer(dataset, tmp_path / "out")
+    from vksplat import RuntimeError as VkSplatError
+
     try:
         mod.force_backward_variant(1)
         mod.set_external_strategy_mode(True)
@@ -31,7 +33,7 @@ def test_sorted_inputs_are_logical_prefixes_after_native_step(tmp_path):
         counts = mod.get_work_counters()
         intersections = counts["tile_intersections_last"]
         tiles = counts["backward_tiles_total"]
-        with pytest.raises(RuntimeError, match="extent"):
+        with pytest.raises(VkSplatError, match="extent"):
             mod.snapshot_sorted_raster_inputs(intersections + 1, tiles)
 
         inputs = mod.snapshot_sorted_raster_inputs(intersections, tiles)
