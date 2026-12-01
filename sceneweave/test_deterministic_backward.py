@@ -69,6 +69,7 @@ def test_probe_matches_serial_oracle_on_each_of_two_native_steps(tmp_path):
     try:
         import vksplat
 
+        mod.force_backward_variant(1)
         mod.set_external_strategy_mode(True)
         mod.set_persplat_backward_probe("deterministic")
         for step in (1, 2):
