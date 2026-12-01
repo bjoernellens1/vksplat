@@ -30,6 +30,10 @@ int main() {
     invalid = sample;
     invalid.submit_before_ns = 1140;
     assert(!invalid.is_correlated(8, 10.0));
+    invalid = sample;
+    invalid.submit_before_ns = 1111;
+    invalid.fence_after_ns = 1139;
+    assert(!invalid.is_correlated(8, 10.0));
     assert(!sample.is_correlated(0, 10.0));
     assert(!sample.is_correlated(8, std::numeric_limits<double>::quiet_NaN()));
 
