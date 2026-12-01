@@ -99,9 +99,10 @@ def test_group_ids_and_state_stay_in_sync_after_growth(tmp_path):
 
 
 @pytest.mark.parametrize("n_old", [16, 32], ids=["partial-sh-block", "aligned-sh-block"])
-def test_sh_append_reallocation_preserves_live_rows(tmp_path, n_old):
+def test_sh_append_reallocation_preserves_live_rows(tmp_path, request, n_old):
     dataset = sc.build_dataset(tmp_path / "ds", n_images=2, n_points=n_old)
     mod = sc.new_trainer(dataset, tmp_path / "out")
+    request.addfinalizer(mod.cleanup)
     mod.train_step(0, 0)  # populate the retained Adam moments before growing
     old_states = np.full(n_old, 1, dtype=np.uint32)
     mod.set_splat_states(old_states)
