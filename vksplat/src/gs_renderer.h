@@ -60,6 +60,9 @@ public:
     // read_count: legacy path, blocks on a fence to learn the intersection count on the host
     void executeCalculateIndexBufferOffset(VulkanGSPipelineBuffers& buffers, bool read_count=true);
     void executeSort(const VulkanGSRendererUniforms& uniforms, VulkanGSPipelineBuffers& buffers, int num_bits);
+    // Diagnostic only, after the completed raster and before its resident buffers are reused.
+    void readSortedRasterPrefixes(VulkanGSPipelineBuffers& buffers, size_t intersections,
+                                  void* keys, int32_t* rows, size_t offsets, int32_t* tile_offsets);
 
     // ---- batched training steps without host round trips (see step_gate.slang) ----
     // Intersection-sized buffers keep a capacity; the gate checks the GPU-side count against it.

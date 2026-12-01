@@ -257,6 +257,25 @@ void VulkanGSRenderer::executeComputeTileRanges(
     );
 }
 
+void VulkanGSRenderer::readSortedRasterPrefixes(
+    VulkanGSPipelineBuffers& buffers, size_t intersections,
+    void* keys, int32_t* rows, size_t offsets, int32_t* tile_offsets
+) {
+    const auto& key_buffer = buffers.sorted_keys().deviceBuffer;
+    const auto& row_buffer = buffers.sorted_gauss_idx().deviceBuffer;
+    const auto& tile_buffer = buffers.tile_ranges.deviceBuffer;
+    {
+        DEVICE_GUARD;
+        bufferMemoryBarrier({
+            {key_buffer, COMPUTE_SHADER_WRITE}, {row_buffer, COMPUTE_SHADER_WRITE},
+            {tile_buffer, COMPUTE_SHADER_WRITE},
+        }, TRANSFER_READ);
+    }
+    downloadDeviceSlice(key_buffer, 0, keys, intersections * sizeof(sortingKey_t));
+    downloadDeviceSlice(row_buffer, 0, rows, intersections * sizeof(*rows));
+    downloadDeviceSlice(tile_buffer, 0, tile_offsets, offsets * sizeof(*tile_offsets));
+}
+
 void VulkanGSRenderer::executeRasterizeForward(
     const VulkanGSRendererUniforms& uniforms,
     VulkanGSPipelineBuffers& buffers

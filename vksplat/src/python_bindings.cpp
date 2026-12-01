@@ -18,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #ifdef __linux__
 #include <unistd.h>
 #endif
@@ -747,6 +748,52 @@ public:
     py::array_t<uint64_t> get_splat_uids() {
         const auto& uids = trainer.get_splat_uids();
         return py::array_t<uint64_t>({uids.size()}, {sizeof(uint64_t)}, uids.data());
+    }
+    py::dict snapshot_sorted_raster_inputs(size_t expected_intersections, size_t expected_tiles) {
+        if (expected_intersections == 0 || expected_tiles == 0)
+            throw std::invalid_argument("Sorted raster extent must be nonempty");
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        std::lock_guard<std::mutex> async_lock(async_opt_mutex_);
+        if (async_opt_running_ || trainer.isCommandBatchInProgress())
+            throw std::runtime_error("Sorted raster inputs require a completed synchronous raster");
+
+        const size_t intersections = buffers.num_indices;
+        if (intersections != expected_intersections)
+            throw std::runtime_error("Sorted raster extent does not match the live buffers");
+        const size_t tiles = static_cast<size_t>(uniforms.grid_width) * uniforms.grid_height;
+        const auto& uid_table = trainer.get_splat_uids();
+        if (tiles != expected_tiles ||
+            buffers.sorted_keys().deviceSize() < intersections ||
+            buffers.sorted_gauss_idx().deviceSize() < intersections ||
+            buffers.tile_ranges.deviceSize() != tiles + 1 ||
+            uid_table.size() != buffers.num_splats)
+            throw std::runtime_error("Sorted raster extent or UID association does not match the live buffers");
+
+        py::array_t<std::make_unsigned_t<sortingKey_t>> keys(static_cast<py::ssize_t>(intersections));
+        py::array_t<int32_t> rows(static_cast<py::ssize_t>(intersections));
+        py::array_t<uint64_t> uids(static_cast<py::ssize_t>(intersections));
+        py::array_t<int32_t> offsets(static_cast<py::ssize_t>(tiles + 1));
+        const auto* row_data = rows.data();
+        auto* uid_data = uids.mutable_data();
+        trainer.readSortedRasterPrefixes(buffers, intersections, keys.mutable_data(), rows.mutable_data(),
+                                       tiles + 1, offsets.mutable_data());
+        for (size_t i = 0; i < intersections; ++i) {
+            const int32_t row = row_data[i];
+            if (row < 0 || static_cast<size_t>(row) >= uid_table.size())
+                throw std::runtime_error("Sorted raster row has no current UID");
+            uid_data[i] = uid_table[row];
+        }
+
+        py::dict result;
+        result["num_intersections"] = intersections;
+        result["num_tiles"] = tiles;
+        result["num_splats"] = uid_table.size();
+        result["map_generation"] = trainer.get_map_generation();
+        result["keys"] = std::move(keys);
+        result["splat_rows"] = std::move(rows);
+        result["splat_uids"] = std::move(uids);
+        result["tile_offsets"] = std::move(offsets);
+        return result;
     }
     py::dict observe_and_apply_rayguard_gpu(
         py::array_t<float, py::array::c_style | py::array::forcecast> depth_m,
@@ -4730,6 +4777,10 @@ PYBIND11_MODULE(vksplat, m) {
         .def("get_splat_entity_ids", &VkSplat::get_splat_entity_ids, "Get per-splat entity IDs")
         .def("set_splat_entity_ids", &VkSplat::set_splat_entity_ids, "Set per-splat entity IDs", py::arg("entity_ids"))
         .def("get_splat_uids", &VkSplat::get_splat_uids, "Get persistent monotonic uint64 per-splat identities tracked across sort/prune/relocate/compact")
+        .def("snapshot_sorted_raster_inputs", &VkSplat::snapshot_sorted_raster_inputs,
+             "Diagnostic Vulkan readback of current sorted keys, rows and tile offsets. Invoke after a completed "
+             "synchronous raster, before any further render or map mutation. UIDs come from the current host association.",
+             py::arg("expected_intersections"), py::arg("expected_tiles"))
         .def("observe_and_apply_rayguard_gpu", &VkSplat::observe_and_apply_rayguard_gpu,
              "GPU-resident incremental RayGuard: uploads only HxW depth map, accumulates UID-keyed evidence on GPU, applies sparse logit opacity decay, and reads back 16-byte stats",
              py::arg("depth_m"), py::arg("fx"), py::arg("fy"), py::arg("cx"), py::arg("cy"),
