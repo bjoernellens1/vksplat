@@ -6339,6 +6339,9 @@ size_t VulkanGSTrainer::append_splats_preserving_optimizer(
 
     // parameters (new region fully overwritten below; zero SH tail when filled on GPU)
     grow(buffers.xyz_ws, 3 * new_n, false);
+    const _VulkanBuffer& sh_buffer = buffers.sh_coeffs.deviceBuffer;
+    const VkBuffer old_sh_buffer = sh_buffer.buffer;
+    const VkDeviceSize old_sh_bytes = sh_buffer.size;
     grow(buffers.sh_coeffs, kShVec4 * 4 * _CEIL_ROUND(new_n, SH_REORDER_SIZE), new_sh_coeffs == nullptr);
     grow(buffers.rotations, 4 * new_n, false);
     grow(buffers.scales_opacs, 4 * new_n, false);
@@ -6407,7 +6410,22 @@ size_t VulkanGSTrainer::append_splats_preserving_optimizer(
         vkCmdCopyBuffer(cb, src, active_indices_buf_.deviceBuffer.buffer, 1, &region);
     }
     if (!sh_regions.empty()) {
-        vkCmdCopyBuffer(cb, src, buffers.sh_coeffs.deviceBuffer.buffer, (uint32_t)sh_regions.size(), sh_regions.data());
+        const VkDeviceSize first_upload_byte = sh_regions.front().dstOffset;
+        if (old_sh_buffer != VK_NULL_HANDLE && old_sh_buffer != sh_buffer.buffer && old_sh_bytes > first_upload_byte) {
+            // Growth copied the old SH block including padding. Order the upload that overwrites that padding.
+            VkBufferMemoryBarrier barrier{};
+            barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+            barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.buffer = sh_buffer.buffer;
+            barrier.offset = first_upload_byte;
+            barrier.size = old_sh_bytes - first_upload_byte;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0, 0, nullptr, 1, &barrier, 0, nullptr);
+        }
+        vkCmdCopyBuffer(cb, src, sh_buffer.buffer, (uint32_t)sh_regions.size(), sh_regions.data());
     }
 
     submitAppendRecording();
