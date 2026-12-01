@@ -4,6 +4,7 @@
 #include "gs_renderer.h"
 #include "buffer.h"
 #include "gs_trainer.h"
+#include "rt_scene.h"
 #include "ago/core/scheduler.h"
 #include "ago/runtime/gpu_executor.h"
 #ifdef VKSPLAT_HAS_RUST_CONTROL_PLANE
@@ -243,6 +244,11 @@ public:
             "ago_region_vector_priority",
             "temporal_depth_reproject_scatter",
             "temporal_depth_reproject_finalize",
+            "rt_aabb",
+            "rt_nearest_hit",
+            "rt_gaussian_hit",
+            "rt_free_space",
+            "rt_donor_query",
         };
         std::map<std::string, std::string> spirv_paths_dict;
         for (std::string name : spirv_paths) {
@@ -4391,6 +4397,165 @@ public:
         trainer.writePLY(filename, buffers);
     }
 
+    // ---- optional Vulkan ray queries (rt_scene.h); results stay on the device unless `fetch` is requested ----
+    bool has_ray_query() const { return trainer.hasRayQuery(); }
+
+    RTScene& rt() {
+        RTScene* r = trainer.rtScene();
+        if (r == nullptr || !r->ready())
+            throw std::runtime_error("ray queries are unavailable on this device (has_ray_query() is False)");
+        return *r;
+    }
+
+    template<typename T>
+    static py::array_t<T> rt_to_numpy(RTScene& r, RTScene::Res res, std::vector<py::ssize_t> shape) {
+        py::array_t<T> out(shape);
+        if ((size_t)out.nbytes() > r.resultBytes(res))
+            throw std::runtime_error("RT result buffer is smaller than requested");
+        r.fetch(res, out.mutable_data(), out.nbytes());
+        return out;
+    }
+
+    static void rt_check_vec3(const py::array_t<float, py::array::c_style | py::array::forcecast>& a, const char* name) {
+        if (a.ndim() != 2 || a.shape(1) != 3)
+            throw std::runtime_error(std::string(name) + " must be an (N, 3) float array");
+    }
+
+    void build_rt_triangles(
+        py::array_t<float, py::array::c_style | py::array::forcecast> vertices,
+        py::array_t<uint32_t, py::array::c_style | py::array::forcecast> indices,
+        bool prefer_fast_trace
+    ) {
+        rt_check_vec3(vertices, "vertices");
+        if (indices.ndim() != 2 || indices.shape(1) != 3)
+            throw std::runtime_error("indices must be an (T, 3) integer array");
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        rt().buildTriangles(vertices.data(), vertices.shape(0), indices.data(), indices.shape(0), prefer_fast_trace);
+    }
+
+    void set_rt_gaussian_mask(py::object mask) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        if (mask.is_none()) {
+            rt().setGaussianMask(nullptr, 0);
+            return;
+        }
+        auto m = py::array_t<uint32_t, py::array::c_style | py::array::forcecast>::ensure(mask);
+        if (!m || m.ndim() != 1)
+            throw std::runtime_error("mask must be a 1-D array");
+        rt().setGaussianMask(m.data(), m.shape(0));
+    }
+
+    void build_rt_gaussians(float k_sigma, float opacity_min, bool allow_update, bool prefer_fast_trace) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        rt().buildGaussians(buffers, k_sigma, opacity_min, allow_update, prefer_fast_trace);
+    }
+
+    bool refit_rt_gaussians(bool force_rebuild) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        return rt().refitGaussians(buffers, force_rebuild);
+    }
+
+    void rt_set_rays(
+        py::array_t<float, py::array::c_style | py::array::forcecast> origins,
+        py::array_t<float, py::array::c_style | py::array::forcecast> directions
+    ) {
+        rt_check_vec3(origins, "origins");
+        rt_check_vec3(directions, "directions");
+        if (origins.shape(0) != directions.shape(0))
+            throw std::runtime_error("origins and directions must have the same length");
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        rt().setRays(origins.data(), directions.data(), origins.shape(0));
+    }
+
+    py::object rt_trace_nearest(py::object origins, py::object directions, float tmin, float tmax, bool fetch) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        if (!origins.is_none())
+            rt_set_rays(origins.cast<py::array_t<float, py::array::c_style | py::array::forcecast>>(),
+                        directions.cast<py::array_t<float, py::array::c_style | py::array::forcecast>>());
+        RTScene& r = rt();
+        r.traceNearest(tmin, tmax);
+        if (!fetch)
+            return py::none();
+        const py::ssize_t n = (py::ssize_t)r.numRays();
+        return py::make_tuple(rt_to_numpy<float>(r, RTScene::Res::TRI_T, {n}),
+                              rt_to_numpy<int32_t>(r, RTScene::Res::TRI_PRIM, {n}),
+                              rt_to_numpy<int32_t>(r, RTScene::Res::TRI_INST, {n}));
+    }
+
+    py::object rt_trace_gaussians(py::object origins, py::object directions, float tmin, float tmax, float alpha_thr, bool fetch) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        if (!origins.is_none())
+            rt_set_rays(origins.cast<py::array_t<float, py::array::c_style | py::array::forcecast>>(),
+                        directions.cast<py::array_t<float, py::array::c_style | py::array::forcecast>>());
+        RTScene& r = rt();
+        r.traceGaussians(buffers, tmin, tmax, alpha_thr);
+        if (!fetch)
+            return py::none();
+        const py::ssize_t n = (py::ssize_t)r.numRays();
+        return py::make_tuple(rt_to_numpy<float>(r, RTScene::Res::G_T, {n}),
+                              rt_to_numpy<int32_t>(r, RTScene::Res::G_IDX, {n}),
+                              rt_to_numpy<float>(r, RTScene::Res::G_NRM, {n, 3}));
+    }
+
+    py::object rt_free_space_check(py::object points, py::object cameras, float eps, float tmin, float tmax, bool fetch) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        RTScene& r = rt();
+        if (!points.is_none()) {
+            auto p = points.cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
+            rt_check_vec3(p, "points");
+            r.setPoints(p.data(), p.shape(0));
+        }
+        if (!cameras.is_none()) {
+            auto c = cameras.cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
+            rt_check_vec3(c, "cameras");
+            r.setCameras(c.data(), c.shape(0));
+        }
+        r.freeSpaceCheck(eps, tmin, tmax);
+        if (!fetch)
+            return py::none();
+        const py::ssize_t m = (py::ssize_t)r.numPoints(), c = (py::ssize_t)r.numCameras();
+        return py::make_tuple(rt_to_numpy<float>(r, RTScene::Res::FS_T, {m, c}),
+                              rt_to_numpy<int32_t>(r, RTScene::Res::FS_CLS, {m, c}));
+    }
+
+    py::object rt_donor_query(py::object points, py::object normals, uint32_t num_rays, float tmin, float max_dist,
+                              float alpha_thr, float phase, float lift, bool fetch) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        RTScene& r = rt();
+        if (!points.is_none()) {
+            auto p = points.cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
+            auto n = normals.cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
+            rt_check_vec3(p, "points");
+            rt_check_vec3(n, "normals");
+            if (p.shape(0) != n.shape(0))
+                throw std::runtime_error("points and normals must have the same length");
+            r.setPoints(p.data(), p.shape(0));
+            r.setNormals(n.data(), n.shape(0));
+        }
+        r.donorQuery(buffers, num_rays, tmin, max_dist, alpha_thr, phase, lift);
+        if (!fetch)
+            return py::none();
+        const py::ssize_t m = (py::ssize_t)r.numPoints(), k = (py::ssize_t)num_rays;
+        return py::make_tuple(rt_to_numpy<int32_t>(r, RTScene::Res::DN_IDX, {m, k}),
+                              rt_to_numpy<float>(r, RTScene::Res::DN_DIST, {m, k}));
+    }
+
+    py::dict rt_get_timings() {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        RTScene& r = rt();
+        const RTTimings& t = r.timings();
+        const RTStats s = r.stats();
+        py::dict d;
+        d["aabb_ms"] = t.aabb_ms; d["blas_ms"] = t.blas_ms; d["tlas_ms"] = t.tlas_ms;
+        d["build_total_ms"] = t.build_total_ms; d["trace_ms"] = t.trace_ms;
+        d["triangle_builds"] = s.triangle_builds; d["gaussian_builds"] = s.gaussian_builds;
+        d["gaussian_refits"] = s.gaussian_refits; d["tlas_builds"] = s.tlas_builds; d["queries"] = s.queries;
+        d["as_allocations"] = s.as_allocations; d["as_bytes"] = s.as_bytes; d["scratch_bytes"] = s.scratch_bytes;
+        d["aabb_bytes"] = s.aabb_bytes; d["triangles"] = s.triangles; d["gaussians"] = s.gaussians;
+        d["gaussian_updatable"] = s.gaussian_updatable;
+        return d;
+    }
+
     void cleanup() {
         stop_async_opt_worker();
         std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
@@ -5116,6 +5281,31 @@ PYBIND11_MODULE(vksplat, m) {
              "Clear explicit optimization active-set and restore full-map updates")
         .def("get_active_set", &VkSplat::get_active_set,
              "Return current optimization active-set uint32 indices (empty if inactive)")
+        .def("has_ray_query", &VkSplat::has_ray_query, "True if VK_KHR_ray_query / acceleration structures are enabled")
+        .def("build_rt_triangles", &VkSplat::build_rt_triangles, "Build the triangle BLAS (+TLAS) from numpy vertices/indices",
+             py::arg("vertices"), py::arg("indices"), py::arg("prefer_fast_trace") = true)
+        .def("set_rt_gaussian_mask", &VkSplat::set_rt_gaussian_mask, "Per-splat eligibility (0 excludes a splat from the Gaussian BLAS) or None",
+             py::arg("mask"))
+        .def("build_rt_gaussians", &VkSplat::build_rt_gaussians, "Build the Gaussian AABB BLAS from the live splat buffers",
+             py::arg("k_sigma") = 3.0f, py::arg("opacity_min") = 0.01f, py::arg("allow_update") = true,
+             py::arg("prefer_fast_trace") = false, py::call_guard<py::gil_scoped_release>())
+        .def("refit_rt_gaussians", &VkSplat::refit_rt_gaussians, "Recompute AABBs and refit (or rebuild) the Gaussian BLAS; True if refit in place",
+             py::arg("force_rebuild") = false, py::call_guard<py::gil_scoped_release>())
+        .def("rt_set_rays", &VkSplat::rt_set_rays, "Upload resident query rays", py::arg("origins"), py::arg("directions"))
+        .def("rt_trace_nearest", &VkSplat::rt_trace_nearest, "Nearest triangle hit (t, prim, inst); fetch=False keeps results on the device",
+             py::arg("origins") = py::none(), py::arg("directions") = py::none(), py::arg("tmin") = 1e-4f,
+             py::arg("tmax") = 1e6f, py::arg("fetch") = true)
+        .def("rt_trace_gaussians", &VkSplat::rt_trace_gaussians, "Nearest oriented-Gaussian hit (t, splat idx, normal proxy)",
+             py::arg("origins") = py::none(), py::arg("directions") = py::none(), py::arg("tmin") = 1e-4f,
+             py::arg("tmax") = 1e6f, py::arg("alpha_thr") = 0.1f, py::arg("fetch") = true)
+        .def("rt_free_space_check", &VkSplat::rt_free_space_check, "Camera->point segments vs the triangle proxy: (t, class) of shape (M, C)",
+             py::arg("points") = py::none(), py::arg("cameras") = py::none(), py::arg("eps") = 0.02f,
+             py::arg("tmin") = 1e-4f, py::arg("tmax") = 1e4f, py::arg("fetch") = true)
+        .def("rt_donor_query", &VkSplat::rt_donor_query, "K tangent-plane rays per sample vs the Gaussian BLAS: (splat idx, dist) of shape (M, K)",
+             py::arg("points") = py::none(), py::arg("normals") = py::none(), py::arg("num_rays") = 8u,
+             py::arg("tmin") = 1e-4f, py::arg("max_dist") = 1.0f, py::arg("alpha_thr") = 0.1f,
+             py::arg("phase") = 0.0f, py::arg("lift") = 0.0f, py::arg("fetch") = true)
+        .def("rt_get_timings", &VkSplat::rt_get_timings, "GPU timestamps (ms) of the last RT ops plus build counters")
         .def("cleanup", &VkSplat::cleanup, "Cleanup Vulkan resources")
         .DEF_BUFFER_ARRAY(xyz_ws, float, 3, (size_t)-1, "mean")
         .DEF_BUFFER_ARRAY(sh_coeffs, float, 16, 3, "sh")

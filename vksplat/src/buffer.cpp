@@ -124,14 +124,21 @@ void VulkanGSPipeline::allocStagingBuffer(size_t size) {
 
 
 void VulkanGSPipeline::createBuffer(size_t size, _VulkanBuffer& buffer) {
+    createBufferEx(size, buffer, 0, false);
+}
+
+
+void VulkanGSPipeline::createBufferEx(size_t size, _VulkanBuffer& buffer, VkBufferUsageFlags extra_usage, bool device_address) {
     buffer.allocSize = size;
     buffer.size = size;
     
     // Try to create device-local buffer first (optimal for GPU operations)
-    const auto deviceUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | 
+    const VkBufferUsageFlags deviceUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | 
                             VK_BUFFER_USAGE_TRANSFER_DST_BIT | 
                             VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                            VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+                            VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                            extra_usage |
+                            (device_address ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0);
     const auto deviceProperties = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     
     // Create main device-local buffer
@@ -154,8 +161,13 @@ void VulkanGSPipeline::createBuffer(size_t size, _VulkanBuffer& buffer) {
         _THROW_ERROR("Device-local memory is not available");
     }
     
+    VkMemoryAllocateFlagsInfo flags_info = {};
+    flags_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+    flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+
     VkMemoryAllocateInfo alloc_info = {};
     alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    alloc_info.pNext = device_address ? &flags_info : nullptr;
     alloc_info.allocationSize = mem_requirements.size;
     alloc_info.memoryTypeIndex = memoryTypeIndex;
     

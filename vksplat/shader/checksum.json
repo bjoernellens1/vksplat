@@ -17,5 +17,7 @@
     "ago_select_active_set.slang": "1d6531aa68b45d0c5a19db1779f93dd8",
     "temporal_depth_reproject.slang": "66948dc28d2bbd420bd8a66032c87bdf",
     "ago_histogram_cutoff.slang": "3d93243778fca0aa5ccddf7a7541d745",
-    "ago_region_vector_priority.slang": "91357fe23540161cb788136b3e645085"
+    "ago_region_vector_priority.slang": "91357fe23540161cb788136b3e645085",
+    "rt_aabb.slang": "324fd0a63689b2fdfeb8f91f90cc1610",
+    "rt_queries.slang": "df560c871d9c69604d5748a4d83cf6c6"
 }

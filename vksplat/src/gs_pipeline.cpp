@@ -1,7 +1,9 @@
 #include "gs_pipeline.h"
 #include "perf_timer.h"
+#include "rt_scene.h"
 
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 
@@ -136,6 +138,7 @@ void VulkanGSPipeline::cleanup() {
 
     if (device != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(device);
+        rt_scene_.reset();  // releases its acceleration structures, buffers and pipelines while the device is alive
         destroyGateBuffers();
         append_pending = false;
         for (auto& slot : upload_slots) {
@@ -369,6 +372,38 @@ void VulkanGSPipeline::selectPhysicalDevice(int device_id) {
             }
         }
 
+        // optional ray-query support: all three extensions plus the AS / ray-query / BDA features
+        bool hasRayQuery = false;
+        if (!std::getenv("VKSPLAT_DISABLE_RT")) {
+            bool ext_as = false, ext_rq = false, ext_dho = false;
+            uint32_t n_ext = 0;
+            if (vkEnumerateDeviceExtensionProperties(device, nullptr, &n_ext, nullptr) == VK_SUCCESS && n_ext > 0) {
+                std::vector<VkExtensionProperties> exts(n_ext);
+                if (vkEnumerateDeviceExtensionProperties(device, nullptr, &n_ext, exts.data()) == VK_SUCCESS) {
+                    for (const auto& ext : exts) {
+                        ext_as |= std::strcmp(ext.extensionName, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) == 0;
+                        ext_rq |= std::strcmp(ext.extensionName, VK_KHR_RAY_QUERY_EXTENSION_NAME) == 0;
+                        ext_dho |= std::strcmp(ext.extensionName, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) == 0;
+                    }
+                }
+            }
+            if (ext_as && ext_rq && ext_dho && deviceProperties.apiVersion >= VK_API_VERSION_1_2) {
+                VkPhysicalDeviceBufferDeviceAddressFeatures bda{};
+                bda.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+                VkPhysicalDeviceRayQueryFeaturesKHR rq{};
+                rq.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+                rq.pNext = &bda;
+                VkPhysicalDeviceAccelerationStructureFeaturesKHR as{};
+                as.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+                as.pNext = &rq;
+                VkPhysicalDeviceFeatures2 f2{};
+                f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+                f2.pNext = &as;
+                vkGetPhysicalDeviceFeatures2(device, &f2);
+                hasRayQuery = as.accelerationStructure && rq.rayQuery && bda.bufferDeviceAddress;
+            }
+        }
+
         DeviceVendor vendor = DeviceVendor::Unknown;
         if (deviceProperties.vendorID == 0x10DE)
             vendor = DeviceVendor::NVIDIA;
@@ -395,6 +430,7 @@ void VulkanGSPipeline::selectPhysicalDevice(int device_id) {
                 deviceProperties.deviceName
             }
         };
+        deviceInfo.deviceInfo.hasRayQuery = hasRayQuery;
         bool is_excluded_device = (device_id >= 0 && device_id != (int)i);
         if (viable && !is_excluded_device)
             viableDevices.push_back(deviceInfo);
@@ -509,6 +545,23 @@ void VulkanGSPipeline::createDevice() {
     if (deviceInfo.hasFloat32AtomicAdd)
         subgroupSizeControlFeatures.pNext = &atomic_float_features;
 
+    // optional ray-query chain (only when the physical device supports it; otherwise nothing is added)
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR as_features = {};
+    as_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+    as_features.accelerationStructure = VK_TRUE;
+    VkPhysicalDeviceRayQueryFeaturesKHR rq_features = {};
+    rq_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+    rq_features.rayQuery = VK_TRUE;
+    VkPhysicalDeviceBufferDeviceAddressFeatures bda_features = {};
+    bda_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+    bda_features.bufferDeviceAddress = VK_TRUE;
+    if (deviceInfo.hasRayQuery) {
+        void** tail = deviceInfo.hasFloat32AtomicAdd ? &atomic_float_features.pNext : &subgroupSizeControlFeatures.pNext;
+        *tail = &as_features;
+        as_features.pNext = &rq_features;
+        rq_features.pNext = &bda_features;
+    }
+
     VkDeviceCreateInfo create_info = {};
     create_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     create_info.pQueueCreateInfos = &queue_create_info;
@@ -521,6 +574,11 @@ void VulkanGSPipeline::createDevice() {
     };
     if (deviceInfo.hasMemoryBudget)
         device_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    if (deviceInfo.hasRayQuery) {
+        device_extensions.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+        device_extensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+        device_extensions.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+    }
     create_info.enabledExtensionCount = (uint32_t)device_extensions.size();
     create_info.ppEnabledExtensionNames = device_extensions.data();
     create_info.pNext = &subgroupSizeControlFeatures;
@@ -530,6 +588,22 @@ void VulkanGSPipeline::createDevice() {
     }
     
     vkGetDeviceQueue(device, queue_family_index, 0, &command_queue);
+    if (deviceInfo.hasRayQuery)
+        loadRTFunctions();
+}
+
+void VulkanGSPipeline::loadRTFunctions() {
+    #define _LOAD(field, name) rt_fn.field = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name))
+    _LOAD(create, vkCreateAccelerationStructureKHR);
+    _LOAD(destroy, vkDestroyAccelerationStructureKHR);
+    _LOAD(build_sizes, vkGetAccelerationStructureBuildSizesKHR);
+    _LOAD(cmd_build, vkCmdBuildAccelerationStructuresKHR);
+    _LOAD(address, vkGetAccelerationStructureDeviceAddressKHR);
+    #undef _LOAD
+    if (!rt_fn.create || !rt_fn.destroy || !rt_fn.build_sizes || !rt_fn.cmd_build || !rt_fn.address) {
+        printf("WARNING: ray-query entry points missing, RT disabled\n");
+        deviceInfo.hasRayQuery = false;
+    }
 }
 
 VulkanGSPipeline::GpuMemoryStats VulkanGSPipeline::getGpuMemoryStats(size_t pipeline_buffers_bytes) const {
@@ -1051,6 +1125,14 @@ void VulkanGSPipeline::createComputeDescriptorSetLayout(_ComputePipeline &pipeli
         binding.pImmutableSamplers = nullptr;
         bindings.push_back(binding);
     }
+    if (pipeline.as_binding >= 0) {
+        VkDescriptorSetLayoutBinding binding = {};
+        binding.binding = (uint32_t)pipeline.as_binding;
+        binding.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+        binding.descriptorCount = 1;
+        binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        bindings.push_back(binding);
+    }
     
     VkDescriptorSetLayoutCreateInfo layout_info = {};
     layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
@@ -1062,14 +1144,16 @@ void VulkanGSPipeline::createComputeDescriptorSetLayout(_ComputePipeline &pipeli
 }
 
 void VulkanGSPipeline::createComputeDescriptorPool(_ComputePipeline &pipeline) {
-    VkDescriptorPoolSize pool_size = {};
-    pool_size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    pool_size.descriptorCount = (uint32_t)(pipeline.buffer_layouts.size());
+    VkDescriptorPoolSize pool_sizes[2] = {};
+    pool_sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    pool_sizes[0].descriptorCount = (uint32_t)(pipeline.buffer_layouts.size());
+    pool_sizes[1].type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+    pool_sizes[1].descriptorCount = 1;
     
     VkDescriptorPoolCreateInfo pool_info = {};
     pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    pool_info.poolSizeCount = 1;
-    pool_info.pPoolSizes = &pool_size;
+    pool_info.poolSizeCount = pipeline.as_binding >= 0 ? 2 : 1;
+    pool_info.pPoolSizes = pool_sizes;
     pool_info.maxSets = 1;
     
     if (vkCreateDescriptorPool(device, &pool_info, nullptr, &pipeline.descriptor_pool) != VK_SUCCESS)
@@ -1112,6 +1196,23 @@ void VulkanGSPipeline::updateComputeDescriptorSet(_ComputePipeline &pipeline, co
         idx++;
     }
     
+    if (pipeline.as_binding >= 0) {
+        if (pipeline.as_handle == VK_NULL_HANDLE)
+            throw std::runtime_error("compute pipeline has an acceleration-structure binding but no TLAS is bound");
+        VkWriteDescriptorSetAccelerationStructureKHR as_info = {};
+        as_info.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
+        as_info.accelerationStructureCount = 1;
+        as_info.pAccelerationStructures = &pipeline.as_handle;
+        VkWriteDescriptorSet w = {};
+        w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w.pNext = &as_info;
+        w.dstSet = pipeline.descriptor_set;
+        w.dstBinding = (uint32_t)pipeline.as_binding;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+        w.descriptorCount = 1;
+        descriptor_writes.push_back(w);
+        pipeline.as_dirty = false;
+    }
     vkUpdateDescriptorSets(device, static_cast<uint32_t>(descriptor_writes.size()), descriptor_writes.data(), 0, nullptr);
 }
 
@@ -1181,7 +1282,7 @@ void VulkanGSPipeline::executeCompute(
     if (uniformSize > MAX_UNIFORM_SIZE)
         _THROW_ERROR("Maximum uniform size exceeded");
 
-    if (pipeline.buffers != buffers) {
+    if (pipeline.buffers != buffers || pipeline.as_dirty) {
         HOST_GUARD;
         updateComputeDescriptorSet(pipeline, buffers);
         pipeline.buffers = buffers;
@@ -1307,5 +1408,22 @@ void VulkanGSPipeline::destroyComputePipeline(_ComputePipeline &pipeline) {
     if (pipeline.shader != VK_NULL_HANDLE) {
         vkDestroyShaderModule(device, pipeline.shader, nullptr);
         pipeline.shader = VK_NULL_HANDLE;
+    }
+}
+
+
+bool VulkanGSPipeline::hasRayQuery() const {
+    return rt_scene_ && rt_scene_->ready();
+}
+
+void VulkanGSPipeline::initializeRT(const std::map<std::string, std::string>& spirv_paths) {
+    if (!deviceInfo.hasRayQuery)
+        return;
+    try {
+        rt_scene_ = std::make_unique<RTScene>(*this);
+        rt_scene_->createPipelines(spirv_paths);
+    } catch (const std::exception& e) {
+        printf("WARNING: ray-query support disabled: %s\n", e.what());
+        rt_scene_.reset();
     }
 }

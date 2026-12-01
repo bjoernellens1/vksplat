@@ -11,6 +11,7 @@
 #include <array>
 #include <optional>
 #include <variant>
+#include <memory>
 
 
 #include <cassert>
@@ -23,7 +24,10 @@ union Uniform32_t {
 };
 
 
+class RTScene;  // optional Vulkan ray-query scene (rt_scene.h)
+
 class VulkanGSPipeline {
+    friend class RTScene;
 public:
     using DeviceBuffer = _VulkanBuffer;
 
@@ -32,9 +36,16 @@ public:
 
     void initialize(int device_id);
     void cleanup();
+    // Optional ray-query support: null / false when the device has no RT features or the RT shaders are missing.
+    bool hasRayQuery() const;
+    RTScene* rtScene() const { return rt_scene_.get(); }
+    void initializeRT(const std::map<std::string, std::string>& spirv_paths);
     void cleanupBuffers(VulkanGSPipelineBuffers& buffers);
 
     void createBuffer(size_t size, _VulkanBuffer& buffer);
+    // Like createBuffer, with extra usage bits. device_address also sets SHADER_DEVICE_ADDRESS and allocates the
+    // memory with VK_MEMORY_ALLOCATE_DEVICE_ADDRESS (only valid when the device was created with RT support).
+    void createBufferEx(size_t size, _VulkanBuffer& buffer, VkBufferUsageFlags extra_usage, bool device_address);
     void destroyBuffer(_VulkanBuffer &buffer);
     void resizeDeviceBuffer(_VulkanBuffer& deviceBuffer, size_t new_byte_size, bool no_shrink=true);
     template<typename T> _VulkanBuffer& resizeDeviceBuffer(Buffer<T>& buffer, size_t new_size, bool no_shrink=true);
@@ -267,7 +278,19 @@ protected:
         DeviceVendor vendor;
         uint32_t vendorId;
         std::string name;
+        // VK_KHR_acceleration_structure + ray_query + buffer_device_address are available (and enabled on the
+        // device). False when unsupported or when VKSPLAT_DISABLE_RT=1; the device is then created exactly as before.
+        bool hasRayQuery = false;
     } deviceInfo;
+
+    struct RTFunctions {
+        PFN_vkCreateAccelerationStructureKHR create = nullptr;
+        PFN_vkDestroyAccelerationStructureKHR destroy = nullptr;
+        PFN_vkGetAccelerationStructureBuildSizesKHR build_sizes = nullptr;
+        PFN_vkCmdBuildAccelerationStructuresKHR cmd_build = nullptr;
+        PFN_vkGetAccelerationStructureDeviceAddressKHR address = nullptr;
+    } rt_fn;
+    std::unique_ptr<RTScene> rt_scene_;
     
     // Compute pipeline
     struct _ComputePipeline {
@@ -278,13 +301,19 @@ protected:
         VkPipelineLayout pipeline_layout;
         VkPipeline pipeline;
         std::vector<int> buffer_layouts;
+        // Optional ACCELERATION_STRUCTURE_KHR descriptor at this binding (-1: none, the default for all
+        // existing pipelines). The handle is written whenever the descriptor set is (re)written.
+        int as_binding = -1;
+        VkAccelerationStructureKHR as_handle = VK_NULL_HANDLE;
+        bool as_dirty = false;
 
         _ComputePipeline(
-            std::vector<int> buffer_layouts
+            std::vector<int> buffer_layouts,
+            int as_binding = -1
         ): shader(VK_NULL_HANDLE), descriptor_pool(VK_NULL_HANDLE),
             descriptor_set_layout(VK_NULL_HANDLE), descriptor_set(VK_NULL_HANDLE),
             pipeline_layout(VK_NULL_HANDLE), pipeline(VK_NULL_HANDLE),
-            buffer_layouts(buffer_layouts) {}
+            buffer_layouts(buffer_layouts), as_binding(as_binding) {}
 
         _ComputePipeline(int num_buffers)
         : shader(VK_NULL_HANDLE), descriptor_pool(VK_NULL_HANDLE),
@@ -330,6 +359,7 @@ protected:
     void createQueryPools();
     void createShaderModule(const std::vector<uint32_t>& spirv_code, VkShaderModule *pShaderModule);
 
+    void loadRTFunctions();
     void createComputeDescriptorSetLayout(_ComputePipeline &pipeline);
     void createComputeDescriptorPool(_ComputePipeline &pipeline);
     void updateComputeDescriptorSet(_ComputePipeline &pipeline, const std::vector<_VulkanBuffer> &buffers);

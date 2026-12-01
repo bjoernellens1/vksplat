@@ -60,6 +60,7 @@ set(SOURCES
     src/gs_renderer.cpp
     src/gs_trainer.cpp
     src/perf_timer.cpp
+    src/rt_scene.cpp
     src/ago/spatial/dirty_tracking.cpp
     src/ago/core/admission_control.cpp
     src/ago/core/scheduler.cpp
@@ -77,6 +78,7 @@ set(HEADERS
     src/gs_renderer.h
     src/gs_trainer.h
     src/perf_timer.h
+    src/rt_scene.h
     src/ago/core/action_protocol.h
     src/ago/core/mailbox.h
     src/ago/core/admission_control.h

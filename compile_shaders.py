@@ -370,6 +370,17 @@ class ShaderCompiler:
             ShaderJob("temporal_depth_reproject_finalize", {"ENTRY": 1}),
         ], ["config.slang"]))
 
+        # Optional VK_KHR_ray_query kernels: Gaussian AABB build and triangle / Gaussian / free-space / donor queries
+        jobs.append(("rt_aabb.slang", [
+            ShaderJob("rt_aabb", {}),
+        ], ["rt_common.slang"]))
+        jobs.append(("rt_queries.slang", [
+            ShaderJob("rt_nearest_hit", {"ENTRY": 0}),
+            ShaderJob("rt_gaussian_hit", {"ENTRY": 1}),
+            ShaderJob("rt_free_space", {"ENTRY": 2}),
+            ShaderJob("rt_donor_query", {"ENTRY": 3}),
+        ], ["rt_common.slang"]))
+
         return jobs
 
     def compile_all(self, force: bool = False) -> bool:

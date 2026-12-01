@@ -260,6 +260,8 @@ void VulkanGSTrainer::initialize(const std::map<std::string, std::string> &spirv
     createComputePipeline(pipeline_temporal_depth_scatter, spirv_paths.at("temporal_depth_reproject_scatter"));
     createComputePipeline(pipeline_temporal_depth_finalize, spirv_paths.at("temporal_depth_reproject_finalize"));
 
+    initializeRT(spirv_paths);  // optional ray-query scene; no-op on devices without RT
+
     // Initialize NonBlockingGpuExecutor with clean teardown drain and real GPU work recorder.
     resizeDeviceBuffer(ago_exec_marker_buf_, 64u);
     resizeDeviceBuffer(per_gaussian_param_masks_buf_, 1u);

@@ -23,6 +23,7 @@ ext_modules = [
             "src/gs_renderer.cpp",
             "src/gs_trainer.cpp",
             "src/perf_timer.cpp",
+            "src/rt_scene.cpp",
             "src/ago/spatial/dirty_tracking.cpp",
             "src/ago/core/admission_control.cpp",
             "src/ago/core/scheduler.cpp",
