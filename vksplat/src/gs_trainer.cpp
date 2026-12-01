@@ -6248,8 +6248,11 @@ size_t VulkanGSTrainer::append_splats_preserving_optimizer(
     if (new_splat_states != nullptr) {
         std::memcpy(add_sst.data(), new_splat_states, n_add * sizeof(uint32_t));
     } else if (!splat_states.empty()) {
-        for (size_t i = 0; i < n_add; ++i)
-            add_sst[i] = (add_gids[i] >= 0) ? 0u : 5u;
+        // Grouped appends keep LEGACY_GROUP and inherit their group's optimizer policy.
+        for (size_t i = 0; i < n_add; ++i) {
+            if (add_gids[i] < 0)
+                add_sst[i] = 5u;
+        }
     }
 
     uint8_t* stage = beginAppendRecording(staging_bytes);
