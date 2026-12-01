@@ -335,6 +335,12 @@ class ShaderCompiler:
                 "USE_SUBGROUP_OPERATIONS": 0, "SPLAT_BATCH_SIZE": 8,
                 "GROUP_REDUCE_BEFORE_ATOMIC": 0, "DETERMINISTIC_PER_SPLAT": 1,
             }),
+            ShaderJob("rasterize_backward_per_splat_window_partials", {
+                "EXPORT_MODE": backward, "BACKWARD_MODE": 1,
+                "USE_SUBGROUP_OPERATIONS": 0, "SPLAT_BATCH_SIZE": 8,
+                "GROUP_REDUCE_BEFORE_ATOMIC": 0, "DETERMINISTIC_PER_SPLAT": 1,
+                "DETERMINISTIC_TILE_WINDOW": 1,
+            }),
         ], ["config.slang", "utils.slang",
             "alphablend_shader_bwd_per_pixel.slang",
             "alphablend_shader_bwd_per_splat.slang",
@@ -344,6 +350,8 @@ class ShaderCompiler:
         jobs.append(("deterministic_backward.slang", [
             ShaderJob("deterministic_backward_keys", {"ENTRY": 0}),
             ShaderJob("deterministic_backward_gather", {"ENTRY": 1}, fp_mode="precise"),
+            ShaderJob("deterministic_backward_window_keys", {"ENTRY": 0, "DETERMINISTIC_TILE_WINDOW": 1}),
+            ShaderJob("deterministic_backward_window_gather", {"ENTRY": 1, "DETERMINISTIC_TILE_WINDOW": 1}, fp_mode="precise"),
         ], []))
 
         # Tile Shaders

@@ -66,6 +66,14 @@ public:
         uint64_t intersections = 0;
         uint64_t tiles = 0;
         uint64_t rows = 0;
+        uint64_t window_count = 0;
+        uint64_t window_capacity = 0;
+        uint64_t scratch_budget = 0;
+        uint64_t max_device_push_constants = 0;
+        std::vector<DeterministicBackward::TileWindow> windows;
+        uint64_t emitter_dispatches = 0;
+        uint64_t pack_dispatches = 0;
+        uint64_t gather_dispatches = 0;
         uint64_t pack_workgroups = 0;
         uint64_t radix_workgroups = 0;
         uint64_t radix_passes = 0;
@@ -81,7 +89,8 @@ public:
     };
     void executePerSplatBackwardProbe(const VulkanGSRendererUniforms& uniforms,
                                     VulkanGSPipelineBuffers& buffers, const _VulkanBuffer* depth,
-                                    bool deterministic, bool external_strategy);
+                                    bool deterministic, bool external_strategy,
+                                    size_t max_windows = 0, size_t scratch_budget = 0);
     const PerSplatProbeReceipt& perSplatProbeReceipt() const { return persplat_probe_receipt_; }
     // true when the backward pass of the scheduler pick `impl` is dispatched per pixel (2D) rather than per tile
     static bool backwardImplIsPerPixel(int impl) { return impl == 0; }
@@ -89,7 +98,7 @@ public:
     // read_count: legacy path, blocks on a fence to learn the intersection count on the host
     void executeCalculateIndexBufferOffset(VulkanGSPipelineBuffers& buffers, bool read_count=true);
     void executeSort(const VulkanGSRendererUniforms& uniforms, VulkanGSPipelineBuffers& buffers,
-                     int num_bits, bool backward_sidecar = false);
+                     int num_bits, bool backward_sidecar = false, const _VulkanBuffer* window_count = nullptr);
     // Diagnostic only, after the completed raster and before its resident buffers are reused.
     void readSortedRasterPrefixes(VulkanGSPipelineBuffers& buffers, size_t intersections,
                                   void* keys, int32_t* rows, size_t offsets, int32_t* tile_offsets);
@@ -151,19 +160,25 @@ private:
     enum class BackwardTileOrder { Concurrent, Ascending, Descending, ConcurrentPerSplat, PerSplatPartials };
     void executeRasterizeBackwardImpl(const VulkanGSRendererUniforms& uniforms,
                                       VulkanGSPipelineBuffers& buffers, const _VulkanBuffer* train_depth_weight_buf,
-                                      BackwardTileOrder order, std::optional<uint32_t> single_tile = std::nullopt);
+                                      BackwardTileOrder order, std::optional<uint32_t> single_tile = std::nullopt,
+                                      const DeterministicBackward::TileWindow* window = nullptr);
     _VulkanBuffer ordered_backward_tile_;
     PerSplatProbeReceipt persplat_probe_receipt_;
     VulkanGSPipelineBuffers backward_radix_scratch_;
     Buffer<float> backward_partials_;
-    std::array<_VulkanBuffer*, 7> backwardProbeScratch();
+    _VulkanBuffer backward_window_count_;
+    std::array<_VulkanBuffer*, 8> backwardProbeScratch();
     void executePerSplatGather(const VulkanGSRendererUniforms& uniforms, VulkanGSPipelineBuffers& buffers,
-                              const DeterministicBackward::Plan& plan);
-    bool preparePerSplatProbeShaders();
-    std::array<std::string, 3> backward_probe_shader_paths_;
+                              const DeterministicBackward::Plan& plan,
+                              const DeterministicBackward::TileWindow* window = nullptr);
+    bool preparePerSplatProbeShaders(bool windowed = false);
+    std::array<std::string, 6> backward_probe_shader_paths_;
     _ComputePipeline pipeline_backward_partials_ = _ComputePipeline(22);
     _ComputePipeline pipeline_backward_keys_ = _ComputePipeline(3);
     _ComputePipeline pipeline_backward_gather_ = _ComputePipeline(6);
+    _ComputePipeline pipeline_backward_window_partials_ = _ComputePipeline(22);
+    _ComputePipeline pipeline_backward_window_keys_ = _ComputePipeline(3);
+    _ComputePipeline pipeline_backward_window_gather_ = _ComputePipeline(6);
 
     enum class RasterBackwardImpl {
         PerPixel = 0,

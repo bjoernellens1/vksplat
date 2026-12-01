@@ -31,6 +31,23 @@ def test_probe_rejects_unscoped_work_without_initializing_vulkan():
     assert mod.get_persplat_backward_probe_receipt() == {"status": "no_completed_probe_step"}
 
 
+def test_windowed_probe_rejects_oversized_limits_without_initializing_vulkan():
+    sys.path.insert(0, str(sc.ROOT))
+    try:
+        import vksplat
+    finally:
+        sys.path.pop(0)
+    mod = vksplat.VkSplat()
+    for limits in ({"max_windows": 0}, {"max_windows": 10}, {"scratch_budget_bytes": 0},
+                   {"scratch_budget_bytes": 872_449}):
+        with pytest.raises(ValueError, match="scratch budget exceed"):
+            mod.set_persplat_backward_probe("windowed", **limits)
+    mod.set_persplat_backward_probe("windowed", max_windows=3, scratch_budget_bytes=872_448)
+    assert mod.get_persplat_backward_probe_receipt() == {"status": "no_completed_probe_step"}
+    with pytest.raises(vksplat.RuntimeError, match="cannot start"):
+        mod.start_async_opt_worker()
+
+
 def test_tile_scope_requires_a_completed_deterministic_probe():
     sys.path.insert(0, str(sc.ROOT))
     try:

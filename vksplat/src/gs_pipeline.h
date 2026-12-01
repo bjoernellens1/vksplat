@@ -33,9 +33,11 @@ public:
     void cleanup();
     void cleanupBuffers(VulkanGSPipelineBuffers& buffers);
 
-    void createBuffer(size_t size, _VulkanBuffer& buffer);
+    void createBuffer(size_t size, _VulkanBuffer& buffer, size_t allocation_limit = SIZE_MAX);
+    size_t measureDeviceBufferAllocation(size_t size);
     void destroyBuffer(_VulkanBuffer &buffer);
-    void resizeDeviceBuffer(_VulkanBuffer& deviceBuffer, size_t new_byte_size, bool no_shrink=true);
+    void resizeDeviceBuffer(_VulkanBuffer& deviceBuffer, size_t new_byte_size,
+                            bool no_shrink=true, size_t allocation_limit=SIZE_MAX);
     template<typename T> _VulkanBuffer& resizeDeviceBuffer(Buffer<T>& buffer, size_t new_size, bool no_shrink=true);
     // Grow-only resize with geometric capacity: the logical size becomes new_size, the allocation is
     // reallocated (contents not preserved) only when it is too small, to max(needed, 1.5 * old).
@@ -163,6 +165,7 @@ public:
     std::map<std::string, std::variant<uint32_t, std::vector<uint32_t>, bool, std::string>> get_device_info() const;
 
 protected:
+    static constexpr size_t kMaxPushConstantBytes = 192;
 
     struct DeviceRequirement {
         std::array<uint32_t, 3> minMaxGroups;

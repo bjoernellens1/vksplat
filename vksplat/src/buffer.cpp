@@ -123,32 +123,45 @@ void VulkanGSPipeline::allocStagingBuffer(size_t size) {
 }
 
 
-void VulkanGSPipeline::createBuffer(size_t size, _VulkanBuffer& buffer) {
-    buffer.allocSize = size;
-    buffer.size = size;
-    
-    // Try to create device-local buffer first (optimal for GPU operations)
-    const auto deviceUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | 
-                            VK_BUFFER_USAGE_TRANSFER_DST_BIT | 
-                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                            VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
-    const auto deviceProperties = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-    
-    // Create main device-local buffer
+static VkBufferCreateInfo deviceBufferInfo(size_t size) {
     VkBufferCreateInfo buffer_info = {};
     buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     buffer_info.size = size;
-    buffer_info.usage = deviceUsage;
+    buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                        VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
     buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    
+    return buffer_info;
+}
+
+size_t VulkanGSPipeline::measureDeviceBufferAllocation(size_t size) {
+    const auto info = deviceBufferInfo(size);
+    VkBuffer probe = VK_NULL_HANDLE;
+    if (vkCreateBuffer(device, &info, nullptr, &probe) != VK_SUCCESS)
+        _THROW_ERROR("Failed to query device scratch buffer size");
+    VkMemoryRequirements requirements{};
+    vkGetBufferMemoryRequirements(device, probe, &requirements);
+    vkDestroyBuffer(device, probe, nullptr);
+    return requirements.size;
+}
+
+void VulkanGSPipeline::createBuffer(size_t size, _VulkanBuffer& buffer, size_t allocation_limit) {
+    buffer.allocSize = size;
+    buffer.size = size;
+    const auto buffer_info = deviceBufferInfo(size);
     if (vkCreateBuffer(device, &buffer_info, nullptr, &buffer.buffer) != VK_SUCCESS) {
         _THROW_ERROR("Failed to create buffer");
     }
     
     VkMemoryRequirements mem_requirements;
     vkGetBufferMemoryRequirements(device, buffer.buffer, &mem_requirements);
-    
-    uint32_t memoryTypeIndex = findMemoryType(physical_device, mem_requirements.memoryTypeBits, deviceProperties);
+    if (mem_requirements.size > allocation_limit) {
+        vkDestroyBuffer(device, buffer.buffer, nullptr);
+        buffer = {};
+        _THROW_ERROR("Device buffer exceeds the admitted allocation limit");
+    }
+
+    uint32_t memoryTypeIndex = findMemoryType(physical_device, mem_requirements.memoryTypeBits,
+                                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     
     if (memoryTypeIndex == UINT32_MAX) {
         _THROW_ERROR("Device-local memory is not available");
@@ -456,12 +469,13 @@ void VulkanGSPipeline::destroyBuffer(_VulkanBuffer &buffer) {
 }
 
 
-void VulkanGSPipeline::resizeDeviceBuffer(_VulkanBuffer& deviceBuffer, size_t new_byte_size, bool no_shrink) {
+void VulkanGSPipeline::resizeDeviceBuffer(_VulkanBuffer& deviceBuffer, size_t new_byte_size,
+                                         bool no_shrink, size_t allocation_limit) {
     if (deviceBuffer.allocSize < new_byte_size || (!no_shrink && deviceBuffer.allocSize > new_byte_size)) {
         HOST_GUARD;
         destroyBuffer(deviceBuffer);
         try {
-            createBuffer(new_byte_size, deviceBuffer);
+            createBuffer(new_byte_size, deviceBuffer, allocation_limit);
         } catch (const std::runtime_error& err) {
             _THROW_ERROR(std::string(err.what()) + ". createBuffer failed inside resizeDeviceBuffer");
         }

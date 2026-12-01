@@ -11,7 +11,6 @@
 #undef min
 #endif
 
-static const size_t MAX_UNIFORM_SIZE = 192;
 
 static const uint32_t MAX_TIMESTAMP_QUERY_COUNT = 48;
 
@@ -1121,7 +1120,7 @@ void VulkanGSPipeline::createComputePipeline(_ComputePipeline &pipeline, const s
     VkPushConstantRange push_constant_range = {};
     push_constant_range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     push_constant_range.offset = 0;
-    push_constant_range.size = (uint32_t)MAX_UNIFORM_SIZE;
+    push_constant_range.size = static_cast<uint32_t>(kMaxPushConstantBytes);
     
     VkPipelineLayoutCreateInfo pipeline_layout_info = {};
     pipeline_layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -1170,7 +1169,7 @@ void VulkanGSPipeline::executeCompute(
     int gate_slot,
     const _VulkanBuffer* indirect
 ) {
-    if (uniformSize > MAX_UNIFORM_SIZE)
+    if (uniformSize > kMaxPushConstantBytes)
         _THROW_ERROR("Maximum uniform size exceeded");
 
     if (pipeline.buffers != buffers) {
@@ -1239,7 +1238,7 @@ void VulkanGSPipeline::executeComputeIndirect(
     _ComputePipeline& pipeline,
     const std::vector<DeviceBuffer>& buffers
 ) {
-    if (push_size > MAX_UNIFORM_SIZE) {
+    if (push_size > kMaxPushConstantBytes) {
         _THROW_ERROR("Maximum uniform size exceeded");
     }
     if (indirect_buf.buffer == VK_NULL_HANDLE) {

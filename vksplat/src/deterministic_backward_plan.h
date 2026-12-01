@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -11,6 +12,10 @@ constexpr size_t kMaxIntersections = 16384;
 constexpr size_t kMaxTiles = 16384;
 constexpr size_t kMaxRows = 262144;
 constexpr size_t kComponents = 9;
+constexpr size_t kMaxWindows = 9;
+constexpr size_t kMaxWindowScratchBytes = 872448;
+constexpr size_t kRadix = 256;
+constexpr size_t kRadixPartition = 4096;
 
 struct Plan {
     const char* fallback;
@@ -42,6 +47,115 @@ inline Plan plan(size_t intersections, size_t rows, size_t tiles, uint32_t radix
     if (radix_key_bits != 32 || key_bits > radix_key_bits)
         return {"key_width"};
     return {nullptr, ordinal_bits, std::max(1u, key_bits)};
+}
+
+struct TileWindow {
+    uint32_t first_tile;
+    uint32_t num_tiles;
+    uint32_t first_intersection;
+    uint32_t num_intersections;
+};
+
+struct WindowPlan {
+    const char* fallback;
+    std::vector<TileWindow> windows;
+};
+
+inline WindowPlan partitionTiles(const std::vector<int32_t>& offsets, size_t intersections,
+                                 size_t capacity, size_t max_windows) {
+    if (capacity == 0 || capacity > kMaxIntersections || max_windows == 0 || max_windows > kMaxWindows)
+        return {"invalid_window_limit", {}};
+    if (intersections == 0)
+        return {"empty_raster", {}};
+    if (offsets.size() < 2 || offsets.size() > kMaxTiles + 1 ||
+        offsets.front() != 0 || offsets.back() < 0 || static_cast<size_t>(offsets.back()) != intersections)
+        return {"invalid_tile_ranges", {}};
+
+    WindowPlan result{nullptr, {}};
+    uint32_t tile_begin = 0;
+    const auto append = [&](uint32_t tile_end) {
+        result.windows.push_back({tile_begin, tile_end - tile_begin, static_cast<uint32_t>(offsets[tile_begin]),
+                                  static_cast<uint32_t>(offsets[tile_end] - offsets[tile_begin])});
+        tile_begin = tile_end;
+    };
+    for (uint32_t tile = 0; tile + 1 < offsets.size(); ++tile) {
+        const int32_t begin = offsets[tile];
+        const int32_t end = offsets[tile + 1];
+        if (end < begin || static_cast<size_t>(end) > intersections)
+            return {"invalid_tile_ranges", {}};
+        if (static_cast<size_t>(end - begin) > capacity)
+            return {"tile_exceeds_window_limit", {}};
+        if (static_cast<size_t>(end - offsets[tile_begin]) > capacity) {
+            if (result.windows.size() + 1 == max_windows)
+                return {"window_count_limit", {}};
+            append(tile);
+        }
+    }
+    append(static_cast<uint32_t>(offsets.size() - 1));
+    return result;
+}
+
+inline std::array<size_t, 8> scratchSizes(size_t intersections, size_t rows, bool private_count) {
+    constexpr size_t word_bytes = sizeof(uint32_t);
+    const size_t lanes = intersections * word_bytes;
+    const size_t bits = plan(intersections, rows, 1, 32).key_bits;
+    const size_t radix_passes = (bits + 7) / 8;
+    const size_t partitions = (intersections + kRadixPartition - 1) / kRadixPartition;
+    return {kComponents * lanes, lanes, lanes, lanes, lanes,
+            radix_passes * word_bytes * kRadix * word_bytes,
+            partitions * kRadix * word_bytes, private_count ? word_bytes : 0};
+}
+
+template<typename Measure>
+size_t scratchTotal(const std::array<size_t, 8>& sizes, Measure measure) {
+    size_t bytes = 0;
+    for (const size_t size : sizes) {
+        if (size == 0)
+            continue;
+        const size_t measured = measure(size);
+        if (measured > SIZE_MAX - bytes)
+            return SIZE_MAX;
+        bytes += measured;
+    }
+    return bytes;
+}
+
+template<typename Measure>
+size_t windowCapacity(size_t rows, size_t budget, Measure measure) {
+    size_t low = 0;
+    size_t high = kMaxIntersections;
+    while (low < high) {
+        const size_t guess = (low + high + 1) / 2;
+        const auto sizes = scratchSizes(guess, rows, true);
+        if (scratchTotal(sizes, [](size_t bytes) { return bytes; }) <= budget &&
+            scratchTotal(sizes, measure) <= budget)
+            low = guess;
+        else
+            high = guess - 1;
+    }
+    return low;
+}
+
+struct ScratchReservation {
+    std::array<size_t, 8> allocation_limits{};
+    size_t requested = 0;
+    size_t device = 0;
+    bool admitted = false;
+};
+
+template<typename Measure>
+ScratchReservation reserveScratch(const std::array<size_t, 8>& required,
+                                  const std::array<size_t, 8>& retained_requested,
+                                  const std::array<size_t, 8>& retained_device,
+                                  size_t budget, Measure measure) {
+    ScratchReservation result;
+    for (size_t i = 0; i < required.size(); ++i) {
+        result.requested += std::max(required[i], retained_requested[i]);
+        result.allocation_limits[i] = required[i] > retained_requested[i] ? measure(required[i]) : retained_device[i];
+    }
+    result.device = scratchTotal(result.allocation_limits, [](size_t bytes) { return bytes; });
+    result.admitted = result.requested <= budget && result.device <= budget;
+    return result;
 }
 
 inline const char* validateLayout(const std::vector<int32_t>& rows,

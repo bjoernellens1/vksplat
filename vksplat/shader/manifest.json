@@ -145,7 +145,7 @@
             "sources": {
                 "slang/alphablend_shader.slang": "76aa16e6d914cee56f0e4fc98d409eae1cb4edce6e87f1e85bbd5c87f7902b90",
                 "slang/alphablend_shader_bwd_per_pixel.slang": "27a18abbb26eca1e9c2ceb3a1eab913dad172057667adf83c2cd9aa396c8e894",
-                "slang/alphablend_shader_bwd_per_splat.slang": "6cd9b6f68b72cc3df5b3a0883ebec48f13b82b0615faeb2818b6085adf6c12f0",
+                "slang/alphablend_shader_bwd_per_splat.slang": "7d8507ae6f31b78e184c0957bbfe2e4253a872a88ce56ddc5fbdfb057904655a",
                 "slang/alphablend_shader_bwd_tensor.slang": "d1c5c23c61b25a2ef16909bdbf9a34e9d4419a3287a491da749c29e01909d471",
                 "slang/config.slang": "05a0eb37c73b05b789ac73a7688b3ee0d9e83cf94cbd9159049d297f96d18543",
                 "slang/utils.slang": "b1c2bcc8b05ef49b5e324a1f2e1b8e5550e37d1d4a0a41517a9383efdedd2f88"
@@ -157,17 +157,20 @@
                 "shader/generated/rasterize_backward_3.spv": "30478b594ae65610098e3777cdc292525c7218e329181dde68f432f12f2686ff",
                 "shader/generated/rasterize_backward_4.spv": "981b3d3908d5adab4732b18201a5c1235abe2a0e13e0166b7ab6421acf00b69a",
                 "shader/generated/rasterize_backward_per_splat_partials.spv": "c3876d756e13172dd1426d0077c9933556d393b8cabdcd73f4d6787893f42a78",
+                "shader/generated/rasterize_backward_per_splat_window_partials.spv": "4f3df1a1eee9e25a177f64fb8f6395f52e70f258be381615c6fa83756591908c",
                 "shader/generated/rasterize_forward.spv": "57d7a767c3d01eaf14811122b1610d1cd722d55bc3f114428e9e37937aad8335",
                 "shader/generated/rasterize_forward_depth.spv": "a611fbff3e20d1bf69da7c4b482a9bf5678a490abe212b4e9dba458ad4c60acd"
             }
         },
         "deterministic_backward.slang": {
             "sources": {
-                "slang/deterministic_backward.slang": "e99145df55a4c5984f6b25c234f8dadb6f7384e0e14a02e7781ef006e846c3a1"
+                "slang/deterministic_backward.slang": "5f8081607b1de15609926b61499a6b867d412fefdd000ef54f269cef26854447"
             },
             "outputs": {
                 "shader/generated/deterministic_backward_gather.spv": "69e6dce07c15dc344590e9cd9ccafec4194e2231658fce67da695af72cb1b172",
-                "shader/generated/deterministic_backward_keys.spv": "f139aad26e75f086dd6bb27a429f2c2420fa678d1a09fe5fbdd3d307702f48af"
+                "shader/generated/deterministic_backward_keys.spv": "f139aad26e75f086dd6bb27a429f2c2420fa678d1a09fe5fbdd3d307702f48af",
+                "shader/generated/deterministic_backward_window_gather.spv": "7962c1353a98091a52f43092859ebb73446a4543f1ac736a64ebcb9ccd56e94a",
+                "shader/generated/deterministic_backward_window_keys.spv": "fa0df22fccf80b9f564c1560f8b3e8976429502db8bbe811975b64917068ab02"
             }
         },
         "tile_shader.slang": {

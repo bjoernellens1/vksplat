@@ -50,8 +50,10 @@ public:
     bool isect_capacity_forced = false;  // test hook: skip the proactive capacity growth once
     size_t last_isects = 0;  // intersection count of the last gated step (sizes the next batch)
     const _VulkanBuffer* current_train_depth_buf = nullptr;  // active frame's depth+weight GPU buffer when D1 depth loss is enabled
-    enum class PerSplatProbeMode { Off, Legacy, Deterministic };
+    enum class PerSplatProbeMode { Off, Legacy, Deterministic, Windowed };
     PerSplatProbeMode persplat_probe_mode_ = PerSplatProbeMode::Off;
+    size_t persplat_probe_max_windows_ = 0;
+    size_t persplat_probe_scratch_budget_ = 0;
     bool persplat_probe_completed_ = false;
     int persplat_probe_step_ = 0;
     uint64_t persplat_probe_generation_ = 0;
@@ -203,6 +205,9 @@ public:
             "rasterize_backward_per_splat_partials",
             "deterministic_backward_keys",
             "deterministic_backward_gather",
+            "rasterize_backward_per_splat_window_partials",
+            "deterministic_backward_window_keys",
+            "deterministic_backward_window_gather",
             "cumsum_single_pass",
             "cumsum_block_scan",
             "cumsum_scan_block_sums",
@@ -832,19 +837,27 @@ public:
             throw std::runtime_error("Ordered backward replay requires the dense measured RGB-only diagnostic");
         trainer.replayRasterizeBackwardInTileOrder(uniforms, buffers, reverse);
     }
-    void set_persplat_backward_probe(const std::string& mode) {
+    void set_persplat_backward_probe(const std::string& mode, size_t max_windows,
+                                    size_t scratch_budget_bytes) {
         std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         std::lock_guard<std::mutex> async_lock(async_opt_mutex_);
         if (async_opt_running_ || trainer.isCommandBatchInProgress())
             throw std::runtime_error("PerSplat probe requires an inactive asynchronous optimizer and command batch");
-        if (mode == "legacy")
+        if (mode == "windowed") {
+            if (max_windows == 0 || max_windows > DeterministicBackward::kMaxWindows ||
+                scratch_budget_bytes == 0 || scratch_budget_bytes > DeterministicBackward::kMaxWindowScratchBytes)
+                throw std::invalid_argument("PerSplat window count and scratch budget exceed supported limits");
+            persplat_probe_mode_ = PerSplatProbeMode::Windowed;
+        } else if (mode == "legacy")
             persplat_probe_mode_ = PerSplatProbeMode::Legacy;
         else if (mode == "deterministic")
             persplat_probe_mode_ = PerSplatProbeMode::Deterministic;
         else if (mode == "off")
             persplat_probe_mode_ = PerSplatProbeMode::Off;
         else
-            throw std::invalid_argument("PerSplat probe mode must be off, legacy or deterministic");
+            throw std::invalid_argument("PerSplat probe mode must be off, legacy or deterministic, or windowed");
+        persplat_probe_max_windows_ = mode == "windowed" ? max_windows : 0;
+        persplat_probe_scratch_budget_ = mode == "windowed" ? scratch_budget_bytes : 0;
         persplat_probe_completed_ = false;
     }
     py::dict get_persplat_backward_probe_receipt() {
@@ -863,12 +876,26 @@ public:
         out["intersections"] = receipt.intersections;
         out["tiles"] = receipt.tiles;
         out["rows"] = receipt.rows;
+        out["window_count"] = receipt.window_count;
+        out["window_capacity"] = receipt.window_capacity;
+        out["scratch_budget_bytes"] = receipt.scratch_budget;
+        out["max_device_push_constants_bytes"] = receipt.max_device_push_constants;
+        out["emitter_dispatches"] = receipt.emitter_dispatches;
+        py::list windows;
+        for (const auto& window : receipt.windows) {
+            py::dict scope;
+            scope["first_tile"] = window.first_tile;
+            scope["num_tiles"] = window.num_tiles;
+            scope["first_intersection"] = window.first_intersection;
+            scope["num_intersections"] = window.num_intersections;
+            windows.append(scope);
+        }
+        out["windows"] = windows;
         out["pack_workgroups"] = receipt.pack_workgroups;
         out["radix_workgroups"] = receipt.radix_workgroups;
         out["radix_passes"] = receipt.radix_passes;
         out["gather_workgroups"] = receipt.gather_workgroups;
-        out["candidate_aux_dispatches"] = receipt.radix_passes * 3 +
-            (receipt.pack_workgroups != 0) + (receipt.gather_workgroups != 0);
+        out["candidate_aux_dispatches"] = receipt.radix_passes * 3 + receipt.pack_dispatches + receipt.gather_dispatches;
         out["validation_readback_bytes"] = receipt.readback_bytes;
         out["validation_readback_staging_growth_bytes"] = receipt.readback_staging_growth_bytes;
         out["partial_clear_bytes"] = receipt.partial_clear_bytes;
@@ -2896,7 +2923,8 @@ public:
         try {
             if (probe) {
                 trainer.executePerSplatBackwardProbe(uniforms, buffers, current_train_depth_buf,
-                    persplat_probe_mode_ == PerSplatProbeMode::Deterministic, config.external_strategy_mode);
+                    persplat_probe_mode_ != PerSplatProbeMode::Legacy, config.external_strategy_mode,
+                    persplat_probe_max_windows_, persplat_probe_scratch_budget_);
             } else {
                 trainer.executeRasterizeBackward(uniforms, buffers, current_train_depth_buf);
             }
@@ -4936,8 +4964,9 @@ PYBIND11_MODULE(vksplat, m) {
              py::arg("expected_intersections"), py::arg("expected_tiles"),
              py::arg("expected_map_generation"), py::arg("reverse"))
         .def("set_persplat_backward_probe", &VkSplat::set_persplat_backward_probe,
-             "L0 only: off, matched synchronous legacy PerSplat, or bounded deterministic PerSplat.",
-             py::arg("mode"))
+             "L0 only: off, legacy, deterministic, or windowed PerSplat. Budgets apply to windowed mode.",
+             py::arg("mode"), py::arg("max_windows") = DeterministicBackward::kMaxWindows,
+             py::arg("scratch_budget_bytes") = DeterministicBackward::kMaxWindowScratchBytes)
         .def("get_persplat_backward_probe_receipt", &VkSplat::get_persplat_backward_probe_receipt,
              "Receipt from the last completed probe step, including explicit fallback and auxiliary work.")
         .def("snapshot_persplat_probe_partials", &VkSplat::snapshot_persplat_probe_partials,

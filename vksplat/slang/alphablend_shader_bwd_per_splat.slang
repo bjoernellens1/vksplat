@@ -44,6 +44,13 @@ layout(binding=19) StructuredBuffer<uint> train_depth_weight;
 layout(binding=20) RWByteAddressBuffer out_v_depths;
 layout(binding=21) RWStructuredBuffer<uint32_t> out_ago_gpu_counters; // S104: written only when (uniforms.render_exclude_flags & 4u) != 0
 
+#if DETERMINISTIC_TILE_WINDOW
+struct TileWindowUniforms {
+    Uniforms raster;
+    uint first_tile;
+    uint first_intersection;
+};
+#endif
 
 [shader("compute")]
 [numthreads(MAX_SPLAT_BATCH_SIZE, 1, 1)]
@@ -51,14 +58,25 @@ void main(
     uint3 dispatchThreadID : SV_DispatchThreadID,
     uint3 groupThreadID : SV_GroupThreadID,
     uint3 groupID : SV_GroupID,
+#if DETERMINISTIC_TILE_WINDOW
+    uniform TileWindowUniforms window
+#else
     uniform Uniforms uniforms
+#endif
 ) {
+#if DETERMINISTIC_TILE_WINDOW
+    const Uniforms uniforms = window.raster;
+#endif
     const uint32_t H = uniforms.image_height;
     const uint32_t W = uniforms.image_width;
     const uint grid_width = uniforms.grid_width;
 
     uint thread_rank = groupThreadID.x;
+#if DETERMINISTIC_TILE_WINDOW
+    uint tile_idx = window.first_tile + groupID.x;
+#else
     uint tile_idx = uniforms.use_tile_list != 0 ? active_tiles[groupID.x] : groupID.y * grid_width + groupID.x;
+#endif
     uint2 tbound0 = uint2(tile_idx%grid_width, tile_idx/grid_width) * uint2(TILE_WIDTH, TILE_HEIGHT);
 
     uint32_t tile_idx_start = tile_ranges[tile_idx];
@@ -287,8 +305,13 @@ void main(
       #if DETERMINISTIC_PER_SPLAT
         // Distinct active threads cover disjoint sorted intersection ordinals.
         // Binding 8 holds cleared nine-lane records in this RGB-only probe.
+        #if DETERMINISTIC_TILE_WINDOW
+          #define _PARTIAL_ORDINAL (uint(splat_gid) - window.first_intersection)
+        #else
+          #define _PARTIAL_ORDINAL uint(splat_gid)
+        #endif
         #define _GRADIENT_ADD(buffer, address, lane, value) \
-            _ATOMIC_ADD(out_v_xy_vs, 9u * uint(splat_gid) + lane, value)
+            _ATOMIC_ADD(out_v_xy_vs, 9u * _PARTIAL_ORDINAL + lane, value)
       #else
         #define _GRADIENT_ADD(buffer, address, lane, value) _ATOMIC_ADD(buffer, address, value)
       #endif
@@ -318,6 +341,7 @@ void main(
             }
         }
         #undef _GRADIENT_ADD
+        #undef _PARTIAL_ORDINAL
 
     }  // for (int i = 0; i < rounds; i++)
 

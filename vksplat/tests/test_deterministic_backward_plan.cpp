@@ -30,4 +30,56 @@ int main() {
     assert(std::strcmp(validateLayout(rows, {0, 5, 4}, 3), "invalid_tile_ranges") == 0);
     assert(std::strcmp(validateLayout(rows, {0, 3}, 3), "invalid_tile_ranges") == 0);
     assert(std::strcmp(validateLayout(rows, {1, 4}, 3), "invalid_tile_ranges") == 0);
+
+    const auto one = partitionTiles({0, 0, 2, 4, 4}, 4, 4, 1);
+    assert(!one.fallback && one.windows.size() == 1);
+    assert(one.windows[0].first_tile == 0 && one.windows[0].num_tiles == 4);
+    assert(one.windows[0].first_intersection == 0 && one.windows[0].num_intersections == 4);
+    const auto split = partitionTiles({0, 0, 2, 2, 3, 5, 5}, 5, 3, 2);
+    assert(!split.fallback && split.windows.size() == 2);
+    assert(split.windows[0].first_tile == 0 && split.windows[0].num_tiles == 4);
+    assert(split.windows[1].first_tile == 4 && split.windows[1].num_tiles == 2);
+    assert(split.windows[1].first_intersection == 3 && split.windows[1].num_intersections == 2);
+    assert(strcmp(partitionTiles({0, 4}, 4, 3, 2).fallback, "tile_exceeds_window_limit") == 0);
+    assert(strcmp(partitionTiles({0, 2, 4}, 4, 3, 1).fallback, "window_count_limit") == 0);
+    assert(strcmp(partitionTiles({0, 2, 1, 4}, 4, 3, 3).fallback, "invalid_tile_ranges") == 0);
+    assert(strcmp(partitionTiles({0, -1, 4}, 4, 3, 3).fallback, "invalid_tile_ranges") == 0);
+    assert(strcmp(partitionTiles({0, 2}, 4, 3, 3).fallback, "invalid_tile_ranges") == 0);
+    assert(strcmp(partitionTiles({0, 0}, 0, 3, 3).fallback, "empty_raster") == 0);
+    assert(strcmp(partitionTiles({0, 4}, 4, kMaxIntersections + 1, 2).fallback, "invalid_window_limit") == 0);
+    assert(strcmp(partitionTiles({0, 4}, 4, 3, kMaxWindows + 1).fallback, "invalid_window_limit") == 0);
+
+    const auto align = [](size_t bytes) { return (bytes + 31) / 32 * 32; };
+    const auto scratch = scratchSizes(16384, 1516, true);
+    assert(scratch[0] == 36u * 16384 && scratch.back() == 4);
+    assert(scratchTotal(scratch, align) > kMaxWindowScratchBytes);
+    const size_t fit = windowCapacity(1516, kMaxWindowScratchBytes, align);
+    assert(fit < 16384 && fit >= 16000);
+    assert(scratchTotal(scratchSizes(fit, 1516, true), align) <= kMaxWindowScratchBytes);
+    assert(windowCapacity(1516, 32, align) == 0);
+    assert(windowCapacity(1516, kMaxWindowScratchBytes, [](size_t) { return SIZE_MAX; }) == 0);
+    const std::array<size_t, 8> need{60, 33, 24, 0, 0, 0, 0, 4};
+    const std::array<size_t, 8> retained{64, 16, 24, 0, 0, 0, 0, 0};
+    const std::array<size_t, 8> actual{64, 32, 32, 0, 0, 0, 0, 0};
+    const auto accepted = reserveScratch(need, retained, actual, 192, align);
+    assert(accepted.admitted && accepted.requested == 125 && accepted.device == 192);
+    assert((accepted.allocation_limits == std::array<size_t, 8>{64,64,32,0,0,0,0,32}));
+    assert(!reserveScratch(need, retained, actual, 191, align).admitted);
+
+    // Passing the previous FP32 partial sum into the next window preserves
+    // ordinal order. Adding independent window sums changes this witness.
+    const std::vector<float> cancellation{1.0f, 0.0f, 16777216.0f, -16777216.0f};
+    const auto carryFold = [&](const WindowPlan& span) {
+        float accum = 0.0f;
+        for (const auto& w : span.windows) {
+            for (size_t i = w.first_intersection; i < w.first_intersection + w.num_intersections; ++i)
+                accum += cancellation[i];
+        }
+        return accum;
+    };
+    const auto two = partitionTiles({0, 2, 4}, 4, 2, 2);
+    assert(carryFold(one) == 0.0f && carryFold(two) == carryFold(one));
+    const float grouped = (cancellation[0] + cancellation[1]) + (cancellation[2] + cancellation[3]);
+    assert(grouped != carryFold(one));
+
 }
