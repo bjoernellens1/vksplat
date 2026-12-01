@@ -50,7 +50,7 @@ public:
     bool isect_capacity_forced = false;  // test hook: skip the proactive capacity growth once
     size_t last_isects = 0;  // intersection count of the last gated step (sizes the next batch)
     const _VulkanBuffer* current_train_depth_buf = nullptr;  // active frame's depth+weight GPU buffer when D1 depth loss is enabled
-    enum class PerSplatProbeMode { Off, Legacy, Deterministic, Windowed };
+    enum class PerSplatProbeMode { Off, Legacy, Deterministic, Windowed, ExtendedWindowed };
     PerSplatProbeMode persplat_probe_mode_ = PerSplatProbeMode::Off;
     size_t persplat_probe_max_windows_ = 0;
     size_t persplat_probe_scratch_budget_ = 0;
@@ -60,6 +60,8 @@ public:
     uint64_t persplat_probe_forward_passes_ = 0;
     uint64_t persplat_probe_fence_waits_ = 0;
     uint64_t persplat_probe_submissions_ = 0;
+    uint64_t persplat_probe_timestamp_queries_ = 0;
+    uint32_t persplat_probe_peak_timestamp_queries_ = 0;
     size_t persplat_probe_slot_ = 0;
 
     // Component 5: Dedicated C++ Vulkan background optimizer thread + bounded slot ring buffer.
@@ -843,11 +845,13 @@ public:
         std::lock_guard<std::mutex> async_lock(async_opt_mutex_);
         if (async_opt_running_ || trainer.isCommandBatchInProgress())
             throw std::runtime_error("PerSplat probe requires an inactive asynchronous optimizer and command batch");
-        if (mode == "windowed") {
-            if (max_windows == 0 || max_windows > DeterministicBackward::kMaxWindows ||
+        const bool extended = mode == "windowed_extended";
+        const bool windowed = mode == "windowed" || extended;
+        if (windowed) {
+            if (max_windows == 0 || max_windows > DeterministicBackward::windowLimit(extended) ||
                 scratch_budget_bytes == 0 || scratch_budget_bytes > DeterministicBackward::kMaxWindowScratchBytes)
                 throw std::invalid_argument("PerSplat window count and scratch budget exceed supported limits");
-            persplat_probe_mode_ = PerSplatProbeMode::Windowed;
+            persplat_probe_mode_ = extended ? PerSplatProbeMode::ExtendedWindowed : PerSplatProbeMode::Windowed;
         } else if (mode == "legacy")
             persplat_probe_mode_ = PerSplatProbeMode::Legacy;
         else if (mode == "deterministic")
@@ -855,9 +859,9 @@ public:
         else if (mode == "off")
             persplat_probe_mode_ = PerSplatProbeMode::Off;
         else
-            throw std::invalid_argument("PerSplat probe mode must be off, legacy or deterministic, or windowed");
-        persplat_probe_max_windows_ = mode == "windowed" ? max_windows : 0;
-        persplat_probe_scratch_budget_ = mode == "windowed" ? scratch_budget_bytes : 0;
+            throw std::invalid_argument("PerSplat probe mode must be off, legacy or deterministic, windowed, or windowed_extended");
+        persplat_probe_max_windows_ = windowed ? max_windows : 0;
+        persplat_probe_scratch_budget_ = windowed ? scratch_budget_bytes : 0;
         persplat_probe_completed_ = false;
     }
     py::dict get_persplat_backward_probe_receipt() {
@@ -906,6 +910,15 @@ public:
         out["layout_host_bytes"] = receipt.layout_host_bytes;
         out["step_fence_waits"] = persplat_probe_fence_waits_;
         out["step_queue_submissions"] = persplat_probe_submissions_;
+        if (receipt.extended_windows) {
+            out["window_mode"] = "windowed_extended";
+            out["layout_readback_slices"] = receipt.layout_readback_slices;
+            out["window_chunks"] = receipt.window_chunks;
+            out["window_chunk_fences"] = receipt.window_chunk_fences;
+            out["step_timestamp_queries"] = persplat_probe_timestamp_queries_;
+            out["step_peak_timestamp_queries_per_submission"] = persplat_probe_peak_timestamp_queries_;
+            out["timestamp_query_pool_capacity"] = VulkanGSPipeline::kTimestampQueryCount;
+        }
         return out;
     }
     void require_persplat_probe_raster(int expected_step, size_t expected_slot, size_t expected_intersections,
@@ -2924,7 +2937,8 @@ public:
             if (probe) {
                 trainer.executePerSplatBackwardProbe(uniforms, buffers, current_train_depth_buf,
                     persplat_probe_mode_ != PerSplatProbeMode::Legacy, config.external_strategy_mode,
-                    persplat_probe_max_windows_, persplat_probe_scratch_budget_);
+                    persplat_probe_max_windows_, persplat_probe_scratch_budget_,
+                    persplat_probe_mode_ == PerSplatProbeMode::ExtendedWindowed);
             } else {
                 trainer.executeRasterizeBackward(uniforms, buffers, current_train_depth_buf);
             }
@@ -3107,7 +3121,8 @@ public:
     // command batch: the intersection count is read back mid-forward (one extra fence per step).
     float train_step_sync(size_t train_idx, int step, bool measure_loss = false) {
         const bool probe = persplat_probe_mode_ != PerSplatProbeMode::Off;
-        VulkanGSPipeline::SubmissionProbe submissions(trainer, probe);
+        VulkanGSPipeline::SubmissionProbe submissions(
+            trainer, probe, persplat_probe_mode_ == PerSplatProbeMode::ExtendedWindowed);
         const auto fences_before = probe ? PerfTimer::work_counters.fence_waits_total : 0;
         if (probe)
             persplat_probe_completed_ = false;
@@ -3180,6 +3195,8 @@ public:
             persplat_probe_forward_passes_ = PerfTimer::work_counters.forward_passes;
             persplat_probe_fence_waits_ = PerfTimer::work_counters.fence_waits_total - fences_before;
             persplat_probe_submissions_ = submissions.count;
+            persplat_probe_timestamp_queries_ = submissions.timestamp_queries;
+            persplat_probe_peak_timestamp_queries_ = submissions.peak_timestamp_queries;
             persplat_probe_completed_ = true;
         }
         return loss;

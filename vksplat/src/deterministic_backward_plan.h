@@ -13,6 +13,12 @@ constexpr size_t kMaxTiles = 16384;
 constexpr size_t kMaxRows = 262144;
 constexpr size_t kComponents = 9;
 constexpr size_t kMaxWindows = 9;
+constexpr size_t kMaxExtendedWindows = 48;
+constexpr size_t kExtendedWindowsPerBatch = 8;
+constexpr size_t kMaxExtendedIntersections = 491520;
+constexpr size_t kMaxExtendedRows = 6016;
+constexpr size_t kExtendedTiles = 2700;
+constexpr size_t kMinExtendedWindowCapacity = 16255;
 constexpr size_t kMaxWindowScratchBytes = 872448;
 constexpr size_t kRadix = 256;
 constexpr size_t kRadixPartition = 4096;
@@ -61,9 +67,29 @@ struct WindowPlan {
     std::vector<TileWindow> windows;
 };
 
+inline constexpr size_t windowLimit(bool extended) {
+    return extended ? kMaxExtendedWindows : kMaxWindows;
+}
+
+inline constexpr size_t windowChunkSize(size_t remaining, bool extended) {
+    return extended ? std::min(remaining, kExtendedWindowsPerBatch) : remaining;
+}
+
+inline const char* extendedLayoutFallback(size_t width, size_t height, size_t rows, size_t tiles,
+                                          size_t intersections) {
+    if (width != 960 || height != 720 || tiles != kExtendedTiles)
+        return "unsupported_extended_grid";
+    if (rows > kMaxExtendedRows || intersections > kMaxExtendedIntersections)
+        return "extended_extent_limit";
+    return nullptr;
+}
+
+constexpr size_t kMaxExtendedLayoutBytes = sizeof(int32_t) * (kExtendedTiles + 1 + kMaxIntersections) +
+    sizeof(uint32_t) * kMaxExtendedRows + sizeof(TileWindow) * kMaxExtendedWindows;
+
 inline WindowPlan partitionTiles(const std::vector<int32_t>& offsets, size_t intersections,
-                                 size_t capacity, size_t max_windows) {
-    if (capacity == 0 || capacity > kMaxIntersections || max_windows == 0 || max_windows > kMaxWindows)
+                                 size_t capacity, size_t max_windows, bool extended = false) {
+    if (capacity == 0 || capacity > kMaxIntersections || max_windows == 0 || max_windows > windowLimit(extended))
         return {"invalid_window_limit", {}};
     if (intersections == 0)
         return {"empty_raster", {}};
@@ -72,6 +98,8 @@ inline WindowPlan partitionTiles(const std::vector<int32_t>& offsets, size_t int
         return {"invalid_tile_ranges", {}};
 
     WindowPlan result{nullptr, {}};
+    if (extended)
+        result.windows.reserve(max_windows);
     uint32_t tile_begin = 0;
     const auto append = [&](uint32_t tile_end) {
         result.windows.push_back({tile_begin, tile_end - tile_begin, static_cast<uint32_t>(offsets[tile_begin]),
@@ -183,6 +211,32 @@ ScratchReservation reserveScratch(const std::array<size_t, 8>& required,
         }
     }
     return fresh;
+}
+
+// The input is a fenced slice of the sorted row indices. Keep the original
+// whole-tile order on device and use the global tile index as a visit stamp.
+inline const char* validateWindowRows(const std::vector<int32_t>& rows,
+                                     const std::vector<int32_t>& tile_offsets, const TileWindow& window,
+                                     std::vector<uint32_t>& row_tags) {
+    const size_t last_tile = static_cast<size_t>(window.first_tile) + window.num_tiles;
+    if (last_tile >= tile_offsets.size() || rows.size() < window.num_intersections)
+        return "invalid_tile_ranges";
+    for (size_t tile = window.first_tile; tile < last_tile; ++tile) {
+        const int64_t begin = static_cast<int64_t>(tile_offsets[tile]) - window.first_intersection;
+        const int64_t end = static_cast<int64_t>(tile_offsets[tile + 1]) - window.first_intersection;
+        if (begin < 0 || end < begin || end > window.num_intersections)
+            return "invalid_tile_ranges";
+        const uint32_t tag = static_cast<uint32_t>(tile + 1);
+        for (int64_t i = begin; i < end; ++i) {
+            const int32_t row = rows[i];
+            if (row < 0 || static_cast<size_t>(row) >= row_tags.size())
+                return "invalid_row";
+            if (row_tags[row] == tag)
+                return "duplicate_tile_row";
+            row_tags[row] = tag;
+        }
+    }
+    return nullptr;
 }
 
 inline const char* validateLayout(const std::vector<int32_t>& rows,

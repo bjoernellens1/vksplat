@@ -49,6 +49,66 @@ int main() {
     assert(strcmp(partitionTiles({0, 4}, 4, kMaxIntersections + 1, 2).fallback, "invalid_window_limit") == 0);
     assert(strcmp(partitionTiles({0, 4}, 4, 3, kMaxWindows + 1).fallback, "invalid_window_limit") == 0);
 
+    assert(!extendedLayoutFallback(960, 720, 6016, 2700, 491520));
+    assert(strcmp(extendedLayoutFallback(720, 960, 6016, 2700, 491520), "unsupported_extended_grid") == 0);
+    assert(strcmp(extendedLayoutFallback(960, 720, 6017, 2700, 491520), "extended_extent_limit") == 0);
+    assert(strcmp(extendedLayoutFallback(960, 720, 6016, 2700, 491521), "extended_extent_limit") == 0);
+
+    // Every nonfinal bin reaches exactly the worst-case 10,240 intersections.
+    std::vector<int32_t> high_offsets{0};
+    for (int i = 0; i < 48; ++i) {
+        high_offsets.push_back(high_offsets.back() + 6016);
+        high_offsets.push_back(high_offsets.back() + 4224);
+    }
+    high_offsets.resize(2701, high_offsets.back());
+    assert(strcmp(partitionTiles(high_offsets, 491520, 16255, 9).fallback, "window_count_limit") == 0);
+    const auto high = partitionTiles(high_offsets, 491520, 16255, 48, true);
+    assert(!high.fallback && high.windows.size() == 48);
+    assert(kMaxExtendedLayoutBytes == 101172);
+    std::vector<uint32_t> high_tags(6016);
+    std::vector<int32_t> high_rows(10240);
+    for (size_t j = 0; j < high_rows.size(); ++j)
+        high_rows[j] = j % high_tags.size();
+    uint32_t tile_end = 0, intersection_end = 0;
+    for (const auto& w : high.windows) {
+        assert(w.first_tile == tile_end && w.first_intersection == intersection_end);
+        assert(!validateWindowRows(high_rows, high_offsets, w, high_tags));
+        tile_end += w.num_tiles;
+        intersection_end += w.num_intersections;
+    }
+    assert(tile_end == 2700 && intersection_end == 491520);
+    assert(strcmp(partitionTiles(high_offsets, 491520, 16255, 47, true).fallback, "window_count_limit") == 0);
+    assert(strcmp(partitionTiles(high_offsets, 491520, 16255, 49, true).fallback, "invalid_window_limit") == 0);
+    assert(strcmp(partitionTiles(high_offsets, 491520, 16255, 10).fallback, "invalid_window_limit") == 0);
+
+    const std::vector<int32_t> two_offsets{0, 0, 2, 2, 3, 5, 5};
+    std::vector<uint32_t> row_tags(3);
+    assert(!validateWindowRows({0, 1, 0}, two_offsets, split.windows[0], row_tags));
+    assert(!validateWindowRows({1, 0, 2}, two_offsets, split.windows[1], row_tags));
+    std::fill(row_tags.begin(), row_tags.end(), 0);
+    assert(!validateWindowRows({0, 1, 0}, two_offsets, split.windows[0], row_tags));
+    assert(strcmp(validateWindowRows({2, 2}, two_offsets, split.windows[1], row_tags), "duplicate_tile_row") == 0);
+    std::fill(row_tags.begin(), row_tags.end(), 0);
+    assert(strcmp(validateWindowRows({2, -1}, two_offsets, split.windows[1], row_tags), "invalid_row") == 0);
+    assert(strcmp(validateWindowRows({2}, two_offsets, split.windows[1], row_tags), "invalid_tile_ranges") == 0);
+
+    const auto chunks = [](size_t count) {
+        std::vector<size_t> result;
+        while (count != 0) {
+            const size_t size = windowChunkSize(count, true);
+            assert(size != 0 && size <= 8 && 4 * size < 48);
+            result.push_back(size);
+            count -= size;
+        }
+        return result;
+    };
+    assert(chunks(8) == std::vector<size_t>{8});
+    assert((chunks(9) == std::vector<size_t>{8, 1}));
+    assert((chunks(16) == std::vector<size_t>{8, 8}));
+    assert((chunks(17) == std::vector<size_t>{8, 8, 1}));
+    assert(chunks(48) == std::vector<size_t>(6, 8));
+    assert(windowChunkSize(9, false) == 9);
+
     const auto align = [](size_t bytes) { return (bytes + 31) / 32 * 32; };
     const auto scratch = scratchSizes(16384, 1516, true);
     assert(scratch[0] == 36u * 16384 && scratch.back() == 4);

@@ -703,11 +703,48 @@ bool VulkanGSRenderer::preparePerSplatProbeShaders(bool windowed) {
     return true;
 }
 
+DeterministicBackward::WindowPlan VulkanGSRenderer::validateExtendedWindowLayout(VulkanGSPipelineBuffers& buffers,
+                                                                                size_t max_windows) {
+    using namespace DeterministicBackward;
+    auto& receipt = persplat_probe_receipt_;
+    const auto& sorted_rows = buffers.sorted_gauss_idx().deviceBuffer;
+    const auto& tile_ranges = buffers.tile_ranges.deviceBuffer;
+    bufferMemoryBarrier({{sorted_rows, COMPUTE_SHADER_WRITE}, {tile_ranges, COMPUTE_SHADER_WRITE}}, TRANSFER_READ);
+
+    const auto staging_before = stager.allocSize;
+    const auto read = [&](const _VulkanBuffer& buffer, size_t byte_offset, std::vector<int32_t>& out, size_t bytes) {
+        downloadDeviceSlice(buffer, byte_offset, out.data(), bytes);
+        receipt.readback_bytes += bytes;
+        ++receipt.layout_readback_slices;
+        receipt.readback_staging_growth_bytes = stager.allocSize - staging_before;
+    };
+    std::vector<int32_t> tile_offsets(receipt.tiles + 1);
+    receipt.layout_host_bytes = tile_offsets.capacity() * sizeof(int32_t);
+    read(tile_ranges, 0, tile_offsets, tile_offsets.size() * sizeof(int32_t));
+    auto partition = partitionTiles(tile_offsets, receipt.intersections, receipt.window_capacity, max_windows, true);
+    if (partition.fallback)
+        return partition;
+
+    std::vector<int32_t> rows(receipt.window_capacity);
+    std::vector<uint32_t> row_tags(receipt.rows);
+    receipt.layout_host_bytes += rows.capacity() * sizeof(int32_t) + row_tags.capacity() * sizeof(uint32_t) +
+        partition.windows.capacity() * sizeof(TileWindow);
+    if (receipt.layout_host_bytes > kMaxExtendedLayoutBytes)
+        return {"extended_host_layout_budget", {}};
+    // Reject malformed later tiles before launching any deterministic backward work.
+    for (const auto& window : partition.windows) {
+        read(sorted_rows, window.first_intersection * sizeof(int32_t), rows, window.num_intersections * sizeof(int32_t));
+        if (const char* reason = validateWindowRows(rows, tile_offsets, window, row_tags))
+            return {reason, {}};
+    }
+    return partition;
+}
+
 void VulkanGSRenderer::executePerSplatBackwardProbe(const VulkanGSRendererUniforms& uniforms,
                                                   VulkanGSPipelineBuffers& buffers,
                                                   const _VulkanBuffer* depth,
                                                   bool deterministic, bool external_strategy,
-                                                  size_t max_windows, size_t scratch_budget) {
+                                                  size_t max_windows, size_t scratch_budget, bool extended_windows) {
     DEVICE_GUARD;
     using namespace DeterministicBackward;
     auto& receipt = persplat_probe_receipt_;
@@ -716,6 +753,7 @@ void VulkanGSRenderer::executePerSplatBackwardProbe(const VulkanGSRendererUnifor
     receipt.tiles = static_cast<size_t>(uniforms.grid_width) * uniforms.grid_height;
     receipt.rows = buffers.num_splats;
     receipt.scratch_budget = scratch_budget;
+    receipt.extended_windows = extended_windows;
     const bool permit_windows = max_windows != 0;
     const auto plan = DeterministicBackward::plan(
         permit_windows ? std::min<size_t>(receipt.intersections, kMaxIntersections) : receipt.intersections,
@@ -749,18 +787,28 @@ void VulkanGSRenderer::executePerSplatBackwardProbe(const VulkanGSRendererUnifor
         receipt.fallback = "empty_raster";
     } else if (deterministic) {
         receipt.fallback = plan.fallback;
-        if (permit_windows && (max_windows > kMaxWindows || scratch_budget == 0 || scratch_budget > kMaxWindowScratchBytes))
+        if ((permit_windows && (max_windows > windowLimit(extended_windows) || scratch_budget == 0 ||
+                                scratch_budget > kMaxWindowScratchBytes)) || (extended_windows && !permit_windows))
             receipt.fallback = "invalid_window_limit";
+        if (!receipt.fallback && extended_windows)
+            receipt.fallback = extendedLayoutFallback(uniforms.image_width, uniforms.image_height, receipt.rows,
+                                                      receipt.tiles, receipt.intersections);
         if (!receipt.fallback && permit_windows) {
             receipt.window_capacity = windowCapacity(receipt.rows, scratch_budget, queryBytes);
-            if (receipt.window_capacity == 0)
+            if (receipt.window_capacity == 0 || (extended_windows && receipt.window_capacity < kMinExtendedWindowCapacity))
                 receipt.fallback = "scratch_budget";
             else if (receipt.intersections > max_windows * receipt.window_capacity)
                 receipt.fallback = "window_count_limit";
         }
         if (!receipt.fallback && !permit_windows && !preparePerSplatProbeShaders())
             receipt.fallback = "missing_deterministic_shaders";
-        if (!receipt.fallback) {
+        if (!receipt.fallback && extended_windows) {
+            partition = validateExtendedWindowLayout(buffers, max_windows);
+            receipt.fallback = partition.fallback;
+            if (receipt.fallback && (std::strcmp(receipt.fallback, "invalid_tile_ranges") == 0 ||
+                                     std::strcmp(receipt.fallback, "invalid_row") == 0))
+                throw std::runtime_error(receipt.fallback);
+        } else if (!receipt.fallback) {
             std::vector<int32_t> rows(receipt.intersections);
             std::vector<int32_t> tile_offsets(receipt.tiles + 1);
             bufferMemoryBarrier({
@@ -840,18 +888,38 @@ void VulkanGSRenderer::executePerSplatBackwardProbe(const VulkanGSRendererUnifor
 
     receipt.window_count = windowed ? partition.windows.size() : 1;
     if (windowed) {
-        for (const auto& window : partition.windows) {
-            if (window.first_tile != 0) {
-                // The next window reuses every sidecar slot and reads the prior
-                // window's output gradients as the exact initial FP32 sums.
-                memoryBarrier(TRANSFER_COMPUTE_SHADER_READ_WRITE, TRANSFER_COMPUTE_SHADER_READ_WRITE);
+        // Both backward and sort record an entry and exit timestamp per window.
+        static_assert(4 * kExtendedWindowsPerBatch < kTimestampQueryCount);
+        const bool multiple_chunks = extended_windows && partition.windows.size() > kExtendedWindowsPerBatch;
+        const auto fence_chunk = [&] {
+            HOST_GUARD;
+            ++receipt.window_chunk_fences;
+        };
+        if (multiple_chunks)
+            fence_chunk();
+        for (size_t first = 0; first < partition.windows.size();) {
+            const size_t count = windowChunkSize(partition.windows.size() - first, extended_windows);
+            for (size_t i = first; i < first + count; ++i) {
+                const auto& window = partition.windows[i];
+                if (window.first_tile != 0) {
+                    // The next window reuses scratch and reads the exact prior FP32 sums.
+                    // This dependency also spans submitted chunks on the same queue.
+                    memoryBarrier(TRANSFER_COMPUTE_SHADER_READ_WRITE, TRANSFER_COMPUTE_SHADER_READ_WRITE);
+                }
+                executeRasterizeBackwardImpl(uniforms, buffers, nullptr, BackwardTileOrder::PerSplatPartials,
+                                             std::nullopt, &window);
+                executePerSplatGather(uniforms, buffers,
+                    DeterministicBackward::plan(window.num_intersections, receipt.rows, window.num_tiles, 32), &window);
             }
-            executeRasterizeBackwardImpl(uniforms, buffers, nullptr, BackwardTileOrder::PerSplatPartials,
-                                         std::nullopt, &window);
-            executePerSplatGather(uniforms, buffers,
-                DeterministicBackward::plan(window.num_intersections, receipt.rows, window.num_tiles, 32), &window);
+            if (multiple_chunks)
+                fence_chunk();
+            if (extended_windows)
+                receipt.window_chunks.push_back(static_cast<uint32_t>(count));
+            first += count;
         }
     } else {
+        if (extended_windows)
+            receipt.window_chunks.push_back(1);
         executeRasterizeBackwardImpl(uniforms, buffers, nullptr, BackwardTileOrder::PerSplatPartials);
         executePerSplatGather(uniforms, buffers, plan);
     }

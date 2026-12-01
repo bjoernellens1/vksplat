@@ -73,18 +73,21 @@ public:
     void beginCommandBatch();
     class SubmissionProbe {
     public:
-        SubmissionProbe(VulkanGSPipeline& pipeline, bool enabled)
-            : pipeline_(enabled ? &pipeline : nullptr) {
+        SubmissionProbe(VulkanGSPipeline& pipeline, bool enabled, bool record_queries = false)
+            : record_queries(record_queries), pipeline_(enabled ? &pipeline : nullptr) {
             if (pipeline_)
-                pipeline_->submission_probe_count_ = &count;
+                pipeline_->submission_probe_ = this;
         }
         ~SubmissionProbe() {
             if (pipeline_)
-                pipeline_->submission_probe_count_ = nullptr;
+                pipeline_->submission_probe_ = nullptr;
         }
         SubmissionProbe(const SubmissionProbe&) = delete;
         SubmissionProbe& operator=(const SubmissionProbe&) = delete;
         uint64_t count = 0;
+        uint64_t timestamp_queries = 0;
+        uint32_t peak_timestamp_queries = 0;
+        const bool record_queries;
     private:
         VulkanGSPipeline* pipeline_;
     };
@@ -95,6 +98,7 @@ public:
     }
     bool writeTimestamp(int delta);
     bool writeTimestampNoExcept(int delta);
+    static constexpr uint32_t kTimestampQueryCount = 48;
     bool isTimestampQueriesEnabled() const { return timestamp_queries_enabled; }
     // Lightweight dedicated 64-query AGO hardware timestamp pool (independent of PerfTimer).
     static constexpr uint32_t kAgoTimestampQueryCount = 64;
@@ -360,14 +364,14 @@ protected:
     void destroyHostReadbackBuffer(VkBuffer& buffer, VkDeviceMemory& memory);
     void fullBarrier();
     void countProbeSubmission() {
-        if (submission_probe_count_)
-            ++*submission_probe_count_;
+        if (submission_probe_)
+            ++submission_probe_->count;
     }
 
     void _displayImage(Buffer<float>& pixels, int width, bool reverse_alpha);
 
 private:
-    uint64_t* submission_probe_count_ = nullptr;
+    SubmissionProbe* submission_probe_ = nullptr;
     void destroyComputePipeline(_ComputePipeline &pipeline);
 };
 

@@ -12,7 +12,6 @@
 #endif
 
 
-static const uint32_t MAX_TIMESTAMP_QUERY_COUNT = 48;
 
 #if defined(__SSE2__) || defined(_MSC_VER)
 #define SSE2_AVAILABLE 1
@@ -655,7 +654,7 @@ void VulkanGSPipeline::createQueryPools() {
     VkQueryPoolCreateInfo queryPoolCreateInfo = {};
     queryPoolCreateInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
     queryPoolCreateInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
-    queryPoolCreateInfo.queryCount = MAX_TIMESTAMP_QUERY_COUNT;
+    queryPoolCreateInfo.queryCount = kTimestampQueryCount;
     if (vkCreateQueryPool(device, &queryPoolCreateInfo, nullptr, &timestamp_query_pool) != VK_SUCCESS)
         _THROW_ERROR("Failed to create timestamp query pool");
 
@@ -710,7 +709,7 @@ void VulkanGSPipeline::beginCommandBatch() {
     if (vkBeginCommandBuffer(command_buffer, &begin_info) != VK_SUCCESS)
         _THROW_ERROR("Failed to begin command buffer for batch");
 
-    vkCmdResetQueryPool(command_buffer, timestamp_query_pool, 0, MAX_TIMESTAMP_QUERY_COUNT);
+    vkCmdResetQueryPool(command_buffer, timestamp_query_pool, 0, kTimestampQueryCount);
     PerfTimer::popMarkers(this);
 }
 
@@ -737,7 +736,12 @@ void VulkanGSPipeline::endCommandBatch(bool use_fence) {
         _THROW_ERROR("Failed to submit batch");
     }
     countProbeSubmission();
-    
+    if (submission_probe_ && submission_probe_->record_queries) {
+        submission_probe_->timestamp_queries += timestampNumWritten;
+        submission_probe_->peak_timestamp_queries =
+            std::max(submission_probe_->peak_timestamp_queries, timestampNumWritten);
+    }
+
     commandBatchInProgress = false;
 
     if (use_fence) {
@@ -798,7 +802,7 @@ void VulkanGSPipeline::endCommandBatch(bool use_fence) {
 bool VulkanGSPipeline::writeTimestamp(int delta) {
     if (!commandBatchInProgress)
         _THROW_ERROR("writeTimestamp requires command batch in progress");
-    if (timestampNumWritten >= MAX_TIMESTAMP_QUERY_COUNT)
+    if (timestampNumWritten >= kTimestampQueryCount)
         _THROW_ERROR("Too many timestamps written");
     if (delta != 1 && delta != -1)
         _THROW_ERROR("delta in writeTimestamp must be 1 or -1");
@@ -818,7 +822,7 @@ bool VulkanGSPipeline::writeTimestamp(int delta) {
 bool VulkanGSPipeline::writeTimestampNoExcept(int delta) {
     if (!commandBatchInProgress)
         return false;
-    if (timestampNumWritten >= MAX_TIMESTAMP_QUERY_COUNT)
+    if (timestampNumWritten >= kTimestampQueryCount)
         return false;
     if (delta != 1 && delta != -1)
         return false;

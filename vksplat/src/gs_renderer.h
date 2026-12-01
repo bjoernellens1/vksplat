@@ -86,11 +86,16 @@ public:
         uint64_t scratch_device_bytes = 0;
         uint64_t scratch_buffer_allocations = 0;
         uint64_t layout_host_bytes = 0;
+        bool extended_windows = false;
+        uint64_t layout_readback_slices = 0;
+        uint64_t window_chunk_fences = 0;
+        std::vector<uint32_t> window_chunks;
     };
     void executePerSplatBackwardProbe(const VulkanGSRendererUniforms& uniforms,
                                     VulkanGSPipelineBuffers& buffers, const _VulkanBuffer* depth,
                                     bool deterministic, bool external_strategy,
-                                    size_t max_windows = 0, size_t scratch_budget = 0);
+                                    size_t max_windows = 0, size_t scratch_budget = 0,
+                                    bool extended_windows = false);
     const PerSplatProbeReceipt& perSplatProbeReceipt() const { return persplat_probe_receipt_; }
     // true when the backward pass of the scheduler pick `impl` is dispatched per pixel (2D) rather than per tile
     static bool backwardImplIsPerPixel(int impl) { return impl == 0; }
@@ -168,6 +173,7 @@ private:
     Buffer<float> backward_partials_;
     _VulkanBuffer backward_window_count_;
     std::array<_VulkanBuffer*, 8> backwardProbeScratch();
+    DeterministicBackward::WindowPlan validateExtendedWindowLayout(VulkanGSPipelineBuffers& buffers, size_t max_windows);
     void executePerSplatGather(const VulkanGSRendererUniforms& uniforms, VulkanGSPipelineBuffers& buffers,
                               const DeterministicBackward::Plan& plan,
                               const DeterministicBackward::TileWindow* window = nullptr);
