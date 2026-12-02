@@ -25,6 +25,22 @@ void checkMode1ProtectedGroupPlanning() {
     assert(!planMode1ProtectedGroups(rows, 2, uids, current));
 }
 
+void checkMode1ProtectedOptimizerMap() {
+    VulkanGSPipelineBuffers map{};
+    map.num_splats = 4;
+    map.group_state.assign({0, 1, 2, 0});
+    const std::vector<int32_t> groups{-1, 1, 2, 3};
+    assert(supportsMode1ProtectedOptimizerMap(map, groups, 1, 3));
+    assert(!supportsMode1ProtectedOptimizerMap(map, groups, 1, 1));
+    assert(!supportsMode1ProtectedOptimizerMap(map, {-1, 1, 3, 3}, 1, 3));
+    assert(!supportsMode1ProtectedOptimizerMap(map, {3, 1, 2, 3}, 1, 3));
+    assert(!supportsMode1ProtectedOptimizerMap(map, {-1, 1, 2, 4}, 1, 3));
+    map.group_state[2] = 4;
+    assert(!supportsMode1ProtectedOptimizerMap(map, groups, 1, 3));
+    map.group_state[2] = 0;
+    assert(supportsMode1ProtectedOptimizerMap(map, {-1, 1, 3, 3}, 1, 1));
+}
+
 void checkCheckpointRestoreWork() {
     PerfTimer::WorkCounters before{};
     before.fence_waits_total = 25;
@@ -55,6 +71,7 @@ void checkCheckpointRestoreWork() {
 
 int main() {
     checkMode1ProtectedGroupPlanning();
+    checkMode1ProtectedOptimizerMap();
     checkCheckpointRestoreWork();
     VkSplatSession session;
     uint64_t train = 17, validation = 19;
@@ -92,15 +109,29 @@ int main() {
            VKSPLAT_SESSION_STALE_OPTIMIZER_CURSOR);
     assert(receipt.map_generation_after == 99 && session.training.trainer.get_map_generation() == 1);
 
-    session.mode1_protected_groups = true;
+    session.mode1_freeze_flags = 3;
     VkSplatMeasuredCheckpointInfoV1 checkpoint{};
     checkpoint.map_generation = 99;
     assert(vksplat_session_checkpoint_info_v1(&session, 1, 1, &checkpoint) == VKSPLAT_SESSION_BAD_STATE);
     assert(checkpoint.map_generation == 99);
-    const VkSplatTrainSlotOptimizeV1 streaming{1, 0, 0, VKSPLAT_MEASURED_OPTIMIZER_STREAMING_WINDOWED};
     VkSplatMeasuredOptimizeReceiptV1 optimization{};
     optimization.queue_submissions = 99;
-    assert(vksplat_session_optimize_train_slot_v1(&session, &streaming, &optimization) == VKSPLAT_SESSION_BAD_STATE);
+    for (uint32_t mode : {VKSPLAT_MEASURED_OPTIMIZER_CONCURRENT, VKSPLAT_MEASURED_OPTIMIZER_EXTENDED_WINDOWED,
+                          VKSPLAT_MEASURED_OPTIMIZER_STREAMING_WINDOWED}) {
+        const VkSplatTrainSlotOptimizeV1 denied{1, 0, 0, mode};
+        assert(vksplat_session_optimize_train_slot_v1(&session, &denied, &optimization) == VKSPLAT_SESSION_BAD_STATE);
+    }
+    const VkSplatMeasuredOptimizeV1 legacy{1, 0, 1, VKSPLAT_MEASURED_OPTIMIZER_WINDOWED};
+    assert(vksplat_session_optimize_measured_v1(&session, &legacy, &optimization) == VKSPLAT_SESSION_BAD_STATE);
+    VkSplatTrainSlotOptimizeV1 windowed{2, 0, 0, VKSPLAT_MEASURED_OPTIMIZER_WINDOWED};
+    assert(vksplat_session_optimize_train_slot_v1(&session, &windowed, &optimization) ==
+           VKSPLAT_SESSION_STALE_GENERATION);
+    windowed.expected_generation = 1;
+    windowed.expected_optimizer_step = 1;
+    assert(vksplat_session_optimize_train_slot_v1(&session, &windowed, &optimization) ==
+           VKSPLAT_SESSION_STALE_OPTIMIZER_CURSOR);
+    windowed.expected_optimizer_step = 0;
+    assert(vksplat_session_optimize_train_slot_v1(&session, &windowed, &optimization) == VKSPLAT_SESSION_BAD_STATE);
     assert(optimization.queue_submissions == 99);
 
     session.map_state = VkSplatSession::MapState::Failed;

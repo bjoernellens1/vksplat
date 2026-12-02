@@ -401,8 +401,10 @@ typedef struct VkSplatTrainSlotOptimizeV1 {
  * slot can be repeated or used without an append at that slot. The expected
  * optimizer step is the exact committed global cursor, initially zero and
  * shared with optimize_measured_v1. Success returns the next committed step.
- * Generation, UID order, permissions and append state stay fixed.
- * Input and output spans must be distinct. All errors leave the output
+ * Generation, UID order, permissions and append state stay fixed. Authored
+ * legacy groups use Windowed mode. Permission readbacks are outside the
+ * optimizer work receipt. Input and output spans must be distinct.
+ * All errors leave the output
  * unchanged. Argument, generation, cursor, and known pre-work refusals leave
  * the session usable. OPTIMIZER_QUARANTINED means settlement is unproved
  * or the session was already quarantined; release that session. */

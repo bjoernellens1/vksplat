@@ -119,7 +119,7 @@ struct VkSplatSession {
     uint64_t last_measured_append_slot = UINT64_MAX;
     NativeOptimizerCursor optimizer;
     bool requires_full_queue_drain = false;
-    bool mode1_protected_groups = false;
+    uint32_t mode1_freeze_flags = 0;
 #ifdef VKSPLAT_C7B_TRANSPORT_FIXTURE
     enum class C7bFixtureState { Unbound, Authorized, Consumed };
     C7bFixtureState c7b_fixture_state = C7bFixtureState::Unbound;
@@ -674,9 +674,11 @@ std::optional<Mode1ProtectedGroupPlan> planMode1ProtectedGroups(const VkSplatMod
 std::array<uint32_t, 4> checkedMode1DeviceGroups(VulkanGSTrainer& trainer, const VulkanGSPipelineBuffers& map,
     uint64_t generation, const std::vector<int32_t>& expected_groups, std::vector<uint32_t>& legacy) {
     using Source = VulkanGSPipeline::DeviceReadbackSource;
-    if (trainer.read_device_group_tail_checked(map, 0, generation) != expected_groups)
-        throw std::runtime_error("Legacy group membership differs from the native owner");
     std::array<uint32_t, 4> states{};
+    if (map.group_state.deviceSize() != states.size() || map.group_ids.deviceSize() != expected_groups.size() ||
+        map.splat_state.deviceSize() != legacy.size() ||
+        trainer.read_device_group_tail_checked(map, 0, generation) != expected_groups)
+        throw std::runtime_error("Legacy group membership differs from the native owner");
     trainer.downloadDeviceSlice(map.group_state.deviceBuffer, 0, states.data(), sizeof(states),
                                 Source::TransferAndComputeWrite);
     trainer.downloadDeviceSlice(map.splat_state.deviceBuffer, 0, legacy.data(), legacy.size() * sizeof(uint32_t),
@@ -684,6 +686,31 @@ std::array<uint32_t, 4> checkedMode1DeviceGroups(VulkanGSTrainer& trainer, const
     if (!std::all_of(legacy.begin(), legacy.end(), [](uint32_t value) { return value == UINT32_MAX; }))
         throw std::runtime_error("Legacy group role requires every row to inherit its group state");
     return states;
+}
+
+std::array<uint32_t, 4> mode1GroupStates(uint32_t flags) {
+    return {0, flags & 1u, flags & 2u, 0};
+}
+
+bool supportsMode1ProtectedOptimizerMap(const VulkanGSPipelineBuffers& map, const std::vector<int32_t>& groups,
+                                       size_t muted_seed_splats, uint32_t flags) {
+    const auto expected = mode1GroupStates(flags);
+    if (!flags || (flags & ~3u) || map.group_state.size() != expected.size() ||
+        !std::equal(map.group_state.begin(), map.group_state.end(), expected.begin()) ||
+        !muted_seed_splats || muted_seed_splats >= groups.size() || groups.size() != map.num_splats)
+        return false;
+    const auto measured = groups.begin() + muted_seed_splats;
+    if (!std::all_of(groups.begin(), measured, [](int32_t group) { return group == -1; }))
+        return false;
+    uint32_t present = 0;
+    for (auto at = measured; at != groups.end(); ++at) {
+        if (*at == kMeasuredResidualGroup)
+            continue;
+        if ((*at != 1 && *at != 2) || !expected[*at])
+            return false;
+        present |= expected[*at];
+    }
+    return present == flags;
 }
 
 VkSplatSessionStatus settleOptimizer(VkSplatSession& session, const VkSplatMeasuredOptimizeV1& input,
@@ -736,12 +763,31 @@ VkSplatSessionStatus settleOptimizer(VkSplatSession& session, const VkSplatMeasu
         const auto initial_groups = general ? trainer.get_splat_group_ids() : std::vector<int32_t>{};
         if (initial_uids.empty() || initial_uids.size() != training.buffers.num_splats)
             return VKSPLAT_SESSION_INTERNAL_ERROR;
+        const auto initial_next_uid = trainer.get_next_splat_uid();
+        const auto flags = session.mode1_freeze_flags;
+        std::vector<uint32_t> legacy(flags ? initial_uids.size() : 0);
+        const auto verify_groups = [&] {
+            VulkanGSPipeline::SubmissionProbe verification(trainer, true);
+            const auto before_verification = PerfTimer::work_counters;
+            const auto expected = mode1GroupStates(flags);
+            const auto& mirror = training.buffers.group_state;
+            if (!std::equal(mirror.begin(), mirror.end(), expected.begin(), expected.end()) ||
+                checkedMode1DeviceGroups(trainer, training.buffers, generation, initial_groups, legacy) != expected)
+                throw std::runtime_error("Legacy group permissions differ from the authorized roles");
+            vksplat::native::requireSettled(verification, before_verification.fence_waits_total, 3);
+            const auto& after_verification = PerfTimer::work_counters;
+            if (after_verification.forward_passes != before_verification.forward_passes ||
+                after_verification.backward_dispatches != before_verification.backward_dispatches)
+                throw std::runtime_error("Unexpected optimizer work during legacy permission readback");
+        };
 
         // The native operation owns its synchronous batch. Once recording
         // starts, only a fully settled, checked result can make the map usable.
         session.map_state = VkSplatSession::MapState::Failed;
         // An append fence cannot prove earlier compute work has retired.
         session.requires_full_queue_drain = true;
+        if (flags)
+            verify_groups();
         training.persplat_probe_mode_ = mode;
         training.persplat_probe_max_windows_ = windowed
             ? DeterministicBackward::windowLimit(training.persplatProbeWindowLayout()) : 0;
@@ -772,6 +818,12 @@ VkSplatSessionStatus settleOptimizer(VkSplatSession& session, const VkSplatMeasu
                           training.persplat_probe_generation_ != generation ||
                           training.persplat_probe_slot_ != input.train_slot))))
             return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
+        if (flags) {
+            if (probe.freeze_flags != flags || trainer.get_next_splat_uid() != initial_next_uid ||
+                session.optimizer.committed_step + 1 != input.optimizer_step)
+                return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
+            verify_groups();
+        }
 
         *out = {input.train_slot, generation, initial_uids.size(), submission_count,
                 after.forward_passes - before.forward_passes, backward_dispatches, backward_tiles,
@@ -801,7 +853,7 @@ VkSplatSessionStatus vksplat_session_set_mode1_protected_groups_v1(
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
     if (session->map_state == VkSplatSession::MapState::Failed)
         return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
-    if (session->map_state != VkSplatSession::MapState::Seeded || session->mode1_protected_groups)
+    if (session->map_state != VkSplatSession::MapState::Seeded || session->mode1_freeze_flags)
         return VKSPLAT_SESSION_BAD_STATE;
     auto& trainer = session->training.trainer;
     auto& map = session->training.buffers;
@@ -855,7 +907,7 @@ VkSplatSessionStatus vksplat_session_set_mode1_protected_groups_v1(
             return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
         *out = {generation, after_generation, count, submissions.count, cursor, actual_states[1] | actual_states[2],
                 {actual_states[0], actual_states[1], actual_states[2], actual_states[3]}};
-        session->mode1_protected_groups = true;
+        session->mode1_freeze_flags = actual_states[1] | actual_states[2];
         session->requires_full_queue_drain = false;
         session->map_state = VkSplatSession::MapState::Seeded;
         return VKSPLAT_SESSION_OK;
@@ -874,7 +926,7 @@ VkSplatSessionStatus vksplat_session_optimize_measured_v1(
         input->backward_mode > VKSPLAT_MEASURED_OPTIMIZER_STREAMING_WINDOWED)
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
     if (session->map_state != VkSplatSession::MapState::Seeded || !session->muted_seed_splats ||
-        session->mode1_protected_groups)
+        session->mode1_freeze_flags)
         return VKSPLAT_SESSION_BAD_STATE;
     auto& trainer = session->training.trainer;
     if (trainer.get_map_generation() != input->expected_generation)
@@ -899,8 +951,9 @@ VkSplatSessionStatus vksplat_session_optimize_train_slot_v1(
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
     if (session->map_state == VkSplatSession::MapState::Failed)
         return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
+    const auto protected_flags = session->mode1_freeze_flags;
     if (session->map_state != VkSplatSession::MapState::Seeded || !session->muted_seed_splats ||
-        session->mode1_protected_groups)
+        (protected_flags && input->backward_mode != VKSPLAT_MEASURED_OPTIMIZER_WINDOWED))
         return VKSPLAT_SESSION_BAD_STATE;
 
     auto& training = session->training;
@@ -920,11 +973,18 @@ VkSplatSessionStatus vksplat_session_optimize_train_slot_v1(
         trainer.get_ago_telemetry_enabled() || trainer.get_use_active_index_dispatch() ||
         trainer.has_per_gaussian_param_masks() || !trainer.get_splat_states().empty() ||
         trainer.frame_has_depth_loss(input->train_slot) ||
-        std::any_of(map.group_state.begin(), map.group_state.end(), [](uint32_t state) { return state != 0; }) ||
-        !isMeasuredOptimizerMap(trainer.get_splat_group_ids(), session->muted_seed_splats, map.num_splats) ||
         frame.camera.w <= 0 || frame.camera.h <= 0 || frame.buffer.deviceBuffer.buffer == VK_NULL_HANDLE ||
         frame.buffer.deviceBuffer.size != 4 * static_cast<size_t>(frame.camera.w) * frame.camera.h)
         return VKSPLAT_SESSION_BAD_STATE;
+    const auto& groups = trainer.get_splat_group_ids();
+    if (protected_flags) {
+        if (!vksplat::native::MeasuredMapTransfer::settledProfile(trainer) ||
+            !supportsMode1ProtectedOptimizerMap(map, groups, session->muted_seed_splats, protected_flags))
+            return VKSPLAT_SESSION_BAD_STATE;
+    } else if (std::any_of(map.group_state.begin(), map.group_state.end(), [](uint32_t state) { return state != 0; }) ||
+               !isMeasuredOptimizerMap(groups, session->muted_seed_splats, map.num_splats)) {
+        return VKSPLAT_SESSION_BAD_STATE;
+    }
 
     const VkSplatMeasuredOptimizeV1 operation{input->expected_generation, input->train_slot,
                                                input->expected_optimizer_step + 1, input->backward_mode};
@@ -1285,7 +1345,7 @@ VkSplatSessionStatus vksplat_session_checkpoint_info_v1(
         return VKSPLAT_SESSION_CHECKPOINT_QUARANTINED;
     auto& trainer = session->training.trainer;
     if (session->map_state != VkSplatSession::MapState::Seeded || !session->muted_seed_splats ||
-        session->mode1_protected_groups || !MeasuredMapTransfer::settledProfile(trainer) ||
+        session->mode1_freeze_flags || !MeasuredMapTransfer::settledProfile(trainer) ||
         !session->optimizer.committed_step)
         return VKSPLAT_SESSION_BAD_STATE;
     const auto status = session->optimizer.check_snapshot(expected_generation, trainer.get_map_generation(),
