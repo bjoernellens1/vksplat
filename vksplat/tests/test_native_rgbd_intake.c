@@ -104,6 +104,23 @@ int main(void) {
     opacity[0] = INFINITY;
     CHECK(vksplat_session_append_measured_v1(session, &append, &appended_uid, 1, &append_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(appended_uid == 91 && append_out.map_generation_after == 99 && append_out.live_splats == 99);
+
+    int32_t group = -99;
+    float scales_opacity[4] = {23};
+    VkSplatMeasuredMapOutputV1 map_out = {
+        .splat_count = 1,
+        .uids = &appended_uid,
+        .xyz_normalized = xyz,
+        .sh = sh,
+        .rotations_wxyz = quaternion,
+        .scales_opacity = scales_opacity,
+        .device_group_ids = &group,
+    };
+    CHECK(vksplat_session_read_measured_map_v1(session, 2, &map_out) == VKSPLAT_SESSION_BAD_STATE);
+    CHECK(vksplat_session_read_measured_map_v1(session, 0, &map_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    map_out.sh = NULL;
+    CHECK(vksplat_session_read_measured_map_v1(session, 2, &map_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(appended_uid == 91 && group == -99 && scales_opacity[0] == 23);
     vksplat_session_destroy(session);
     return 0;
 }

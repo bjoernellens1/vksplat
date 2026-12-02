@@ -23,8 +23,13 @@ constexpr uint32_t kMaxFrameDimension = 4096;
 constexpr uint64_t kMaxMeasuredAppendRows = 1u << 20;
 constexpr int32_t kMeasuredResidualGroup = 3;
 
+template<typename T>
+bool aligned(const T* values) {
+    return values != nullptr && reinterpret_cast<uintptr_t>(values) % alignof(T) == 0;
+}
+
 bool finite_values(const float* values, uint64_t length, uint64_t expected) {
-    return values != nullptr && reinterpret_cast<uintptr_t>(values) % alignof(float) == 0 &&
+    return aligned(values) &&
         length == expected && std::all_of(values, values + expected, [](float x) { return std::isfinite(x); });
 }
 
@@ -510,6 +515,59 @@ VkSplatSessionStatus vksplat_session_append_measured_v1(
         std::copy_n(resident_uids.begin() + old_count, rows, uids);
         *out = {input->train_slot, generation, after, live_count, submissions.count};
         session->last_measured_append_slot = input->train_slot;
+        session->map_state = VkSplatSession::MapState::Seeded;
+        return VKSPLAT_SESSION_OK;
+    } catch (const std::bad_alloc &) {
+        return VKSPLAT_SESSION_OUT_OF_MEMORY;
+    } catch (const std::runtime_error &) {
+        return VKSPLAT_SESSION_VULKAN_ERROR;
+    } catch (...) {
+        return VKSPLAT_SESSION_INTERNAL_ERROR;
+    }
+}
+
+VkSplatSessionStatus vksplat_session_read_measured_map_v1(
+    VkSplatSession *session, uint64_t generation, const VkSplatMeasuredMapOutputV1 *output
+) {
+    if (!session || !output || generation == 0 || output->splat_count == 0 ||
+        output->splat_count > kMaxMeasuredAppendRows || !aligned(output->uids) || !aligned(output->xyz_normalized) ||
+        !aligned(output->sh) || !aligned(output->rotations_wxyz) || !aligned(output->scales_opacity) ||
+        !aligned(output->device_group_ids))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    if (session->map_state != VkSplatSession::MapState::Seeded)
+        return VKSPLAT_SESSION_BAD_STATE;
+    auto& trainer = session->trainer;
+    if (generation != trainer.get_map_generation())
+        return VKSPLAT_SESSION_STALE_GENERATION;
+    const auto& map = *session->map;
+    const size_t count = output->splat_count;
+    const auto& uids = trainer.get_splat_uids();
+    if (count != map.num_splats || count != uids.size())
+        return VKSPLAT_SESSION_BAD_STATE;
+
+    try {
+        std::vector<float> xyz(3 * count), rotations(4 * count), scales_opacity(4 * count);
+        const size_t padded = _CEIL_ROUND(count, SH_REORDER_SIZE);
+        Buffer<float> sh;
+        sh.resize(48 * padded);
+        std::vector<int32_t> group_ids(count);
+        const auto read = [&](auto& snapshot, const auto& buffer) {
+            trainer.downloadDeviceSlice(buffer.deviceBuffer, 0, snapshot.data(),
+                snapshot.size() * sizeof(snapshot[0]), true);
+        };
+        session->map_state = VkSplatSession::MapState::Failed;
+        read(xyz, map.xyz_ws);
+        read(sh, map.sh_coeffs);
+        read(rotations, map.rotations);
+        read(scales_opacity, map.scales_opacs);
+        read(group_ids, map.group_ids);
+        map.undoReorderSH(sh, count);
+        std::copy(uids.begin(), uids.end(), output->uids);
+        std::copy(xyz.begin(), xyz.end(), output->xyz_normalized);
+        std::copy(sh.begin(), sh.end(), output->sh);
+        std::copy(rotations.begin(), rotations.end(), output->rotations_wxyz);
+        std::copy(scales_opacity.begin(), scales_opacity.end(), output->scales_opacity);
+        std::copy(group_ids.begin(), group_ids.end(), output->device_group_ids);
         session->map_state = VkSplatSession::MapState::Seeded;
         return VKSPLAT_SESSION_OK;
     } catch (const std::bad_alloc &) {

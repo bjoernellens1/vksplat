@@ -219,6 +219,28 @@ VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_append_measured_v1(
     uint64_t *uids, uint64_t uid_count, VkSplatMeasuredAppendReceiptV1 *out
 );
 
+typedef struct VkSplatMeasuredMapOutputV1 {
+    uint64_t splat_count;
+    uint64_t *uids;
+    float *xyz_normalized;
+    float *sh;
+    float *rotations_wxyz;
+    float *scales_opacity;
+    int32_t *device_group_ids;
+} VkSplatMeasuredMapOutputV1;
+
+/* Diagnostic snapshot of the settled transfer-written measured map, including
+ * bootstrap rows. splat_count must equal the current live count and cannot
+ * exceed 1,048,576. Destinations must be distinct spans of splat_count rows
+ * and must not overlap the descriptor. Row widths are 1 UID, 3 XYZ,
+ * 48 logical SH, 4 WXYZ, 4 scale/opacity
+ * and 1 group ID. Groups and parameters come from actual device buffers.
+ * Output arrays stay unchanged on failure, and a failed device read
+ * quarantines the session. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_read_measured_map_v1(
+    VkSplatSession *session, uint64_t expected_generation, const VkSplatMeasuredMapOutputV1 *output
+);
+
 #ifdef __cplusplus
 }
 #endif
