@@ -72,16 +72,16 @@ VulkanGSPipeline::DeviceRequirement VulkanGSRenderer::getDeviceRequirement() {
 }
 
 
-void VulkanGSRenderer::initialize(const std::map<std::string, std::string> &spirv_paths, int device_id) {
+void VulkanGSRenderer::initialize(const ShaderInputs &spirv_paths, int device_id, bool strict) {
 
-    VulkanGSPipeline::initialize(device_id);
+    VulkanGSPipeline::initialize(device_id, strict);
     const std::array<const char*, 6> probe_shaders = {
         "rasterize_backward_per_splat_partials", "deterministic_backward_keys", "deterministic_backward_gather",
         "rasterize_backward_per_splat_window_partials", "deterministic_backward_window_keys",
         "deterministic_backward_window_gather"};
     for (size_t i = 0; i < probe_shaders.size(); ++i) {
         const auto shader = spirv_paths.find(probe_shaders[i]);
-        backward_probe_shader_paths_[i] = shader == spirv_paths.end() ? "" : shader->second;
+        backward_probe_shaders_[i] = shader == spirv_paths.end() ? ShaderInput{} : shader->second;
     }
     
     createComputePipeline(pipeline_projection_forward, spirv_paths.at("projection_forward"));
@@ -694,12 +694,15 @@ bool VulkanGSRenderer::preparePerSplatProbeShaders(bool windowed) {
         : std::array<_ComputePipeline*, 3>{&pipeline_backward_partials_, &pipeline_backward_keys_, &pipeline_backward_gather_};
     if (pipes.back()->pipeline != VK_NULL_HANDLE)
         return true;
-    const auto paths = backward_probe_shader_paths_.begin() + (windowed ? pipes.size() : 0);
-    if (std::any_of(paths, paths + pipes.size(),
-                    [](const auto& path) { return !std::filesystem::is_regular_file(path); }))
+    const auto inputs = backward_probe_shaders_.begin() + (windowed ? pipes.size() : 0);
+    if (std::any_of(inputs, inputs + pipes.size(),
+                    [](const auto& shader) {
+                        const auto* path = std::get_if<std::string>(&shader);
+                        return path && !std::filesystem::is_regular_file(*path);
+                    }))
         return false;
     for (size_t i = 0; i < pipes.size(); ++i)
-        createComputePipeline(*pipes[i], paths[i]);
+        createComputePipeline(*pipes[i], inputs[i]);
     return true;
 }
 

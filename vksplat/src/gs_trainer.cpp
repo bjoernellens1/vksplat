@@ -209,9 +209,9 @@ void VulkanGSTrainer::cleanup() {
 }
 
 
-void VulkanGSTrainer::initialize(const std::map<std::string, std::string> &spirv_paths, int device_id) {
+void VulkanGSTrainer::initialize(const ShaderInputs &spirv_paths, int device_id, bool strict) {
 
-    VulkanGSRenderer::initialize(spirv_paths, device_id);
+    VulkanGSRenderer::initialize(spirv_paths, device_id, strict);
     
     createComputePipeline(pipeline_ssim_stats, spirv_paths.at("ssim_stats"));
     createComputePipeline(pipeline_ssim_grad, spirv_paths.at("ssim_grad"));
@@ -263,11 +263,20 @@ void VulkanGSTrainer::initialize(const std::map<std::string, std::string> &spirv
     resizeDeviceBuffer(ago_exec_marker_buf_, 64u);
     resizeDeviceBuffer(per_gaussian_param_masks_buf_, 1u);
     per_gaussian_param_mask_count_ = 0u;
+    if (strict) {
+        // Match the existing initialization order. Its nested host guard submits
+        // the first empty batch before allocating the work counters.
+        beginCommandBatch();
+        endCommandBatch();
+        reserveDeviceBuffer(work_elim_counters_buf_, 4u);
+    }
     {
         DEVICE_GUARD;
         clearDeviceBuffer(work_elim_counters_buf_, 4u);
     }
-    ago_gpu_executor_.init(device, command_queue, queue_family_index, 4u);
+    const bool executor_ready = ago_gpu_executor_.init(device, command_queue, queue_family_index, 4u);
+    if (strict)
+        checkInitialization(executor_ready, "Failed to initialize the native AGO executor");
     ago_gpu_executor_.set_teardown_drain_callback([this]() { waitIdle(); });
     ago_gpu_executor_.set_record_callback(
         [this](VkCommandBuffer cb, const vksplat::ago::AGOAction& action, uint32_t& recorded_ops)

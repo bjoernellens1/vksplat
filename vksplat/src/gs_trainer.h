@@ -192,7 +192,7 @@ public:
         bool has_depth = false;
     };
 
-    void initialize(const std::map<std::string, std::string> &spirv_paths, int device_id);
+    void initialize(const ShaderInputs &spirv_paths, int device_id, bool strict = false);
     void cleanup();
 
     void load_colmap_dataset(const TrainerConfig &config, VulkanGSPipelineBuffers& buffers);

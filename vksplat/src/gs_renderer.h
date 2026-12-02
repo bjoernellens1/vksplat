@@ -43,7 +43,7 @@ public:
     VulkanGSRenderer();
     ~VulkanGSRenderer();
 
-    void initialize(const std::map<std::string, std::string> &spirv_paths, int device_id);
+    void initialize(const ShaderInputs &spirv_paths, int device_id, bool strict = false);
     void cleanup();
 
     void executeProjectionForward(const VulkanGSRendererUniforms& uniforms, VulkanGSPipelineBuffers& buffers, size_t alloc_reserve=0);
@@ -178,7 +178,7 @@ private:
                               const DeterministicBackward::Plan& plan,
                               const DeterministicBackward::TileWindow* window = nullptr);
     bool preparePerSplatProbeShaders(bool windowed = false);
-    std::array<std::string, 6> backward_probe_shader_paths_;
+    std::array<ShaderInput, 6> backward_probe_shaders_;
     _ComputePipeline pipeline_backward_partials_ = _ComputePipeline(22);
     _ComputePipeline pipeline_backward_keys_ = _ComputePipeline(3);
     _ComputePipeline pipeline_backward_gather_ = _ComputePipeline(6);

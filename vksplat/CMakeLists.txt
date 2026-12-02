@@ -62,6 +62,7 @@ set(HEADERS
     src/gs_renderer.h
     src/gs_trainer.h
     src/perf_timer.h
+    src/shader_inputs.h
     src/ago/core/action_protocol.h
     src/ago/core/mailbox.h
     src/ago/core/admission_control.h
@@ -161,5 +162,19 @@ if(VKSPLAT_BUILD_NATIVE_ABI)
         add_executable(test_native_session tests/test_native_session.c)
         target_link_libraries(test_native_session PRIVATE vksplat_native_session)
         add_test(NAME native_session_cpu COMMAND test_native_session)
+        add_executable(test_native_device_init tests/test_native_device_init.c)
+        target_link_libraries(test_native_device_init PRIVATE vksplat_native_session)
+        add_test(NAME native_device_init_no_icd COMMAND test_native_device_init)
+        set_tests_properties(native_device_init_no_icd PROPERTIES
+            ENVIRONMENT "VK_DRIVER_FILES=/dev/null;VK_ICD_FILENAMES=/dev/null")
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            add_executable(test_native_device_rollback tests/test_native_device_init.c tests/mock_device_init_failure.c)
+            target_link_libraries(test_native_device_rollback PRIVATE vksplat_native_session Vulkan::Vulkan)
+            target_compile_definitions(test_native_device_rollback PRIVATE VKSPLAT_TEST_MOCK_VULKAN)
+            set_target_properties(test_native_device_rollback PROPERTIES ENABLE_EXPORTS TRUE)
+            add_test(NAME native_device_init_partial_rollback COMMAND test_native_device_rollback)
+            set_tests_properties(native_device_init_partial_rollback PROPERTIES
+                ENVIRONMENT "VK_DRIVER_FILES=/dev/null;VK_ICD_FILENAMES=/dev/null")
+        endif()
     endif()
 endif()

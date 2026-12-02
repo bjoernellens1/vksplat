@@ -148,23 +148,26 @@ void VulkanGSPipeline::createBuffer(size_t size, _VulkanBuffer& buffer, size_t a
     buffer.allocSize = size;
     buffer.size = size;
     const auto buffer_info = deviceBufferInfo(size);
-    if (vkCreateBuffer(device, &buffer_info, nullptr, &buffer.buffer) != VK_SUCCESS) {
-        _THROW_ERROR("Failed to create buffer");
-    }
-    
+    checkInitialization(vkCreateBuffer(device, &buffer_info, nullptr, &buffer.buffer) == VK_SUCCESS,
+                        "Failed to create buffer");
+
     VkMemoryRequirements mem_requirements;
     vkGetBufferMemoryRequirements(device, buffer.buffer, &mem_requirements);
     if (mem_requirements.size > allocation_limit) {
         vkDestroyBuffer(device, buffer.buffer, nullptr);
         buffer = {};
-        _THROW_ERROR("Device buffer exceeds the admitted allocation limit");
+        checkInitialization(false, "Device buffer exceeds the admitted allocation limit");
     }
 
     uint32_t memoryTypeIndex = findMemoryType(physical_device, mem_requirements.memoryTypeBits,
                                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     
     if (memoryTypeIndex == UINT32_MAX) {
-        _THROW_ERROR("Device-local memory is not available");
+        if (strict_initialization_) {
+            vkDestroyBuffer(device, buffer.buffer, nullptr);
+            buffer = {};
+        }
+        checkInitialization(false, "Device-local memory is not available");
     }
     
     VkMemoryAllocateInfo alloc_info = {};
@@ -173,10 +176,19 @@ void VulkanGSPipeline::createBuffer(size_t size, _VulkanBuffer& buffer, size_t a
     alloc_info.memoryTypeIndex = memoryTypeIndex;
     
     if (vkAllocateMemory(device, &alloc_info, nullptr, &buffer.memory) != VK_SUCCESS) {
+        if (strict_initialization_) {
+            vkDestroyBuffer(device, buffer.buffer, nullptr);
+            buffer = {};
+        }
         throw std::runtime_error("Failed to allocate buffer memory. You are likely running out of VRAM.");
     }
-    
-    vkBindBufferMemory(device, buffer.buffer, buffer.memory, 0);
+
+    if (vkBindBufferMemory(device, buffer.buffer, buffer.memory, 0) != VK_SUCCESS && strict_initialization_) {
+        vkDestroyBuffer(device, buffer.buffer, nullptr);
+        vkFreeMemory(device, buffer.memory, nullptr);
+        buffer = {};
+        throw std::runtime_error("Failed to bind device buffer memory");
+    }
     
     current_vram += size;
     if (current_vram > peak_vram)
@@ -229,9 +241,18 @@ void VulkanGSPipeline::createHostReadbackBuffer(
         buffer = VK_NULL_HANDLE;
         throw std::runtime_error("Failed to allocate host readback memory");
     }
-    vkBindBufferMemory(device, buffer, memory, 0);
+    const VkResult bind_result = vkBindBufferMemory(device, buffer, memory, 0);
     mapped_ptr = nullptr;
-    vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped_ptr);
+    VkResult map_result = VK_SUCCESS;
+    if (bind_result == VK_SUCCESS || !strict_initialization_)
+        map_result = vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped_ptr);
+    if (strict_initialization_ && (bind_result != VK_SUCCESS || map_result != VK_SUCCESS)) {
+        vkDestroyBuffer(device, buffer, nullptr);
+        vkFreeMemory(device, memory, nullptr);
+        buffer = VK_NULL_HANDLE;
+        memory = VK_NULL_HANDLE;
+        throw std::runtime_error("Failed to bind or map host readback memory");
+    }
 }
 
 
@@ -477,6 +498,8 @@ void VulkanGSPipeline::resizeDeviceBuffer(_VulkanBuffer& deviceBuffer, size_t ne
         try {
             createBuffer(new_byte_size, deviceBuffer, allocation_limit);
         } catch (const std::runtime_error& err) {
+            if (strict_initialization_)
+                throw;
             _THROW_ERROR(std::string(err.what()) + ". createBuffer failed inside resizeDeviceBuffer");
         }
     }
@@ -503,6 +526,8 @@ _VulkanBuffer& VulkanGSPipeline::reserveDeviceBuffer(Buffer<T>& buffer, size_t n
         try {
             createBuffer(capacity, deviceBuffer);
         } catch (const std::runtime_error& err) {
+            if (strict_initialization_)
+                throw;
             _THROW_ERROR(std::string(err.what()) + ". createBuffer failed inside reserveDeviceBuffer");
         }
         PerfTimer::work_counters.step_buffer_reallocs++;

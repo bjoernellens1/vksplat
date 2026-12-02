@@ -15,6 +15,7 @@
 #include <cassert>
 
 #include "buffer.h"
+#include "shader_inputs.h"
 
 union Uniform32_t {
     uint32_t u;
@@ -29,7 +30,7 @@ public:
     VulkanGSPipeline();
     ~VulkanGSPipeline();
 
-    void initialize(int device_id);
+    void initialize(int device_id, bool strict = false);
     void cleanup();
     void cleanupBuffers(VulkanGSPipelineBuffers& buffers);
 
@@ -167,6 +168,7 @@ public:
     };
 
     std::map<std::string, std::variant<uint32_t, std::vector<uint32_t>, bool, std::string>> get_device_info() const;
+    uint32_t readPhysicalDeviceIdentity(VkPhysicalDeviceProperties2 &properties) const;
 
 protected:
     static constexpr size_t kMaxPushConstantBytes = 192;
@@ -180,6 +182,8 @@ protected:
     virtual DeviceRequirement getDeviceRequirement() = 0;
 
     bool enableValidationLayer = false;
+    bool strict_initialization_ = false;
+    void checkInitialization(bool success, const char* message);
 
     bool commandBatchInProgress = false;
     uint32_t timestampNumWritten = 0;
@@ -329,7 +333,7 @@ protected:
     void createComputeDescriptorSetLayout(_ComputePipeline &pipeline);
     void createComputeDescriptorPool(_ComputePipeline &pipeline);
     void updateComputeDescriptorSet(_ComputePipeline &pipeline, const std::vector<_VulkanBuffer> &buffers);
-    void createComputePipeline(_ComputePipeline &pipeline, const std::string& spirv_path, uint32_t min_shared_memory=0, bool compatible_subgroup_size=true);
+    void createComputePipeline(_ComputePipeline &pipeline, const ShaderInput& shader_input, uint32_t min_shared_memory=0, bool compatible_subgroup_size=true);
     // gate_slot >= 0 and gate active: dispatch indirectly from the step gate's arguments for that slot
     void executeCompute(
         std::vector<std::pair<size_t, size_t>> dims,
