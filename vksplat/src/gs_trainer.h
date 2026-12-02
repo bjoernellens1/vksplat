@@ -694,6 +694,7 @@ public:
         uint32_t adam_v_after_bits = 0;
         uint64_t queue_submissions = 0;
         uint64_t backward_dispatches = 0;
+        uint64_t verification_submissions = 0;
     };
     // The caller owns causal authorization and serializes the queue. An omitted
     // preimage only reads the settled opacity. This check is not a neighbor policy.

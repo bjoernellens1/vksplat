@@ -5854,8 +5854,10 @@ VulkanGSTrainer::CheckedC7bReceipt VulkanGSTrainer::checked_c7b_opacity_by_uid(
         return raw;
     };
     const auto read = [&](const auto& buffer, size_t index, auto& data) {
+        SubmissionProbe submissions(*this, true);
         downloadDeviceSlice(buffer.deviceBuffer, index * sizeof(uint32_t), &data, sizeof(data),
                             DeviceReadbackSource::TransferAndComputeWrite);
+        receipt.verification_submissions += submissions.count;
     };
     // Python initializes the trainer in legacy mode. Require checked dispatch,
     // allocation and host readback for this operation without changing training.

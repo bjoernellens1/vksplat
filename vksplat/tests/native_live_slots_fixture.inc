@@ -41,6 +41,65 @@ void checkMode1ProtectedOptimizerMap() {
     assert(supportsMode1ProtectedOptimizerMap(map, {-1, 1, 3, 3}, 1, 1));
 }
 
+void checkSpeculativeBoundaries(VkSplatSession& session) {
+    const auto generation = session.training.trainer.get_map_generation();
+    const float xyz[3] = {0, 0, 0}, sh[48] = {0}, wxyz[4] = {1, 0, 0, 0};
+    const float scales[3] = {0.1f, 0.1f, 0.1f}, opacity[1] = {0.35f};
+    VkSplatSpeculativeAppendV1 append{generation + 1, 1, 1, 0, xyz, 3, sh, 48, wxyz, 4, scales, 3, opacity, 1};
+    VkSplatSpeculativeAppendReceiptV1 appended{};
+    appended.generation_after = 99;
+    uint64_t uid = 77;
+    assert(vksplat_session_append_speculative_zero_step_v1(&session, &append, &uid, 1, &appended) ==
+           VKSPLAT_SESSION_STALE_GENERATION);
+    append.expected_generation = generation;
+    append.expected_optimizer_step = 0;
+    assert(vksplat_session_append_speculative_zero_step_v1(&session, &append, &uid, 1, &appended) ==
+           VKSPLAT_SESSION_STALE_OPTIMIZER_CURSOR);
+    assert(appended.generation_after == 99 && uid == 77);
+
+    VkSplatC7bTargetV1 target{generation + 1, 17, 1, 1000};
+    VkSplatC7bOpacityReceiptV1 preimage{};
+    preimage.uid = 99;
+    assert(vksplat_session_read_c7b_opacity_v1(&session, &target, &preimage) == VKSPLAT_SESSION_STALE_GENERATION);
+    target.expected_generation = generation;
+    target.expected_optimizer_step = 0;
+    VkSplatC7bEditReceiptV1 edit_receipt{};
+    edit_receipt.committed_uid = 99;
+    VkSplatC7bEditV1 edit{target, 1051931443, 0};
+    assert(vksplat_session_apply_c7b_v1(&session, &edit, &edit_receipt) == VKSPLAT_SESSION_STALE_OPTIMIZER_CURSOR);
+    edit.target.expected_optimizer_step = 1;
+    assert(vksplat_session_apply_c7b_v1(&session, &edit, &edit_receipt) == VKSPLAT_SESSION_BAD_STATE);
+
+    session.speculative_groups = {{17, 21}, {23, 24}};
+    assert(ownsSpeculativeUid(session, target));
+    target.uid = 16;
+    assert(!ownsSpeculativeUid(session, target));
+    target.uid = 22;
+    assert(!ownsSpeculativeUid(session, target));
+    target.uid = 23;
+    assert(!ownsSpeculativeUid(session, target));
+    target.expected_group = 1001;
+    assert(ownsSpeculativeUid(session, target));
+    assert(reachesC7bFloor(1051931443) && reachesC7bFloor(1060320051));
+    assert(!reachesC7bFloor(953267991) && !reachesC7bFloor(1065353216));
+    assert(!reachesC7bFloor(0x7fc00000));
+
+    const VkSplatMeasuredOptimizeV1 measured{generation, 1, 2, VKSPLAT_MEASURED_OPTIMIZER_WINDOWED};
+    VkSplatMeasuredOptimizeReceiptV1 denied{};
+    denied.optimizer_step = 99;
+    assert(vksplat_session_optimize_measured_v1(&session, &measured, &denied) == VKSPLAT_SESSION_BAD_STATE);
+    const VkSplatTrainSlotOptimizeV1 slot{generation, 1, 1, VKSPLAT_MEASURED_OPTIMIZER_WINDOWED};
+    assert(vksplat_session_optimize_train_slot_v1(&session, &slot, &denied) == VKSPLAT_SESSION_BAD_STATE);
+    assert(denied.optimizer_step == 99);
+    session.speculative_groups.clear();
+
+    session.map_state = VkSplatSession::MapState::Failed;
+    assert(vksplat_session_apply_c7b_v1(&session, &edit, &edit_receipt) == VKSPLAT_SESSION_OPTIMIZER_QUARANTINED);
+    assert(edit_receipt.committed_uid == 99 && preimage.uid == 99);
+    session.map_state = VkSplatSession::MapState::Seeded;
+    assert(session.training.trainer.get_map_generation() == generation && session.optimizer.committed_step == 1);
+}
+
 void checkCheckpointRestoreWork() {
     PerfTimer::WorkCounters before{};
     before.fence_waits_total = 25;
@@ -98,6 +157,7 @@ int main() {
 
     session.muted_seed_splats = 16;
     session.optimizer.committed_step = 1;
+    checkSpeculativeBoundaries(session);
     const auto generation = trainer.get_map_generation();
     VkSplatTrainSlotDepthOptimizeV1 objective{{generation + 1, 0, 1, 0}, 0.5f, 0.15f};
     VkSplatTrainSlotDepthOptimizeReceiptV1 pending;

@@ -356,6 +356,80 @@ VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_append_measured_v1(
     uint64_t *uids, uint64_t uid_count, VkSplatMeasuredAppendReceiptV1 *out
 );
 
+typedef struct VkSplatSpeculativeAppendV1 {
+    uint64_t expected_generation, splat_count;
+    uint32_t expected_optimizer_step, reserved;
+    const float *xyz_normalized;
+    uint64_t xyz_values;
+    const float *sh;
+    uint64_t sh_values;
+    const float *rotations_wxyz;
+    uint64_t rotation_values;
+    const float *scales_normalized;
+    uint64_t scale_values;
+    const float *opacity;
+    uint64_t opacity_values;
+} VkSplatSpeculativeAppendV1;
+
+typedef struct VkSplatSpeculativeAppendReceiptV1 {
+    uint64_t generation_before, generation_after, live_splats, first_uid, last_uid;
+    uint64_t queue_submissions, forward_passes, backward_dispatches;
+    uint32_t optimizer_step;
+    int32_t group_id;
+} VkSplatSpeculativeAppendReceiptV1;
+
+/* Append stock normalized rows, settle a new session-owned IMAGINED group,
+ * and return its contiguous stable UIDs. Success advances generation twice
+ * without optimization. Refusals leave outputs unchanged. Requests, row
+ * arrays and destinations must be distinct caller-owned spans. Status 10
+ * indicates uncertain native work and quarantines the handle. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_append_speculative_zero_step_v1(
+    VkSplatSession *session, const VkSplatSpeculativeAppendV1 *input,
+    uint64_t *uids, uint64_t uid_count, VkSplatSpeculativeAppendReceiptV1 *out
+);
+
+typedef struct VkSplatC7bTargetV1 {
+    uint64_t expected_generation, uid;
+    uint32_t expected_optimizer_step;
+    int32_t expected_group;
+} VkSplatC7bTargetV1;
+
+typedef struct VkSplatC7bOpacityReceiptV1 {
+    uint64_t generation, uid, queue_submissions;
+    uint32_t optimizer_step;
+    int32_t group_id;
+    uint32_t opacity_bits, reserved;
+} VkSplatC7bOpacityReceiptV1;
+
+typedef struct VkSplatC7bEditV1 {
+    VkSplatC7bTargetV1 target;
+    uint32_t expected_opacity_bits, reserved;
+} VkSplatC7bEditV1;
+
+typedef struct VkSplatC7bEditReceiptV1 {
+    uint64_t generation, committed_uid, queue_submissions, edit_submissions;
+    uint64_t forward_passes, backward_dispatches;
+    uint32_t optimizer_step;
+    int32_t group_id;
+    uint32_t opacity_before_bits, opacity_after_bits, adam_m_after_bits, adam_v_after_bits;
+} VkSplatC7bEditReceiptV1;
+
+/* Read the actual settled opacity of an eligible UID appended on this handle.
+ * Requires the current generation, optimizer cursor and exclusive group. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_read_c7b_opacity_v1(
+    VkSplatSession *session, const VkSplatC7bTargetV1 *input, VkSplatC7bOpacityReceiptV1 *out
+);
+
+/* Apply one stock C7b suppression at the exact opacity preimage. Callers must
+ * establish causal VERA authority for this UID independently of its group.
+ * The resident group and row role are checked again. Success reaches the exact
+ * floor and zeros opacity Adam moments without advancing generation or cursor.
+ * queue_submissions includes verification; edit_submissions counts the write
+ * interval. Refusals leave the receipt unchanged. Status 10 is quarantine. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_apply_c7b_v1(
+    VkSplatSession *session, const VkSplatC7bEditV1 *input, VkSplatC7bEditReceiptV1 *out
+);
+
 typedef struct VkSplatMeasuredMapOutputV1 {
     uint64_t splat_count;
     uint64_t *uids;

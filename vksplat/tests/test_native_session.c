@@ -97,6 +97,39 @@ static int check_checkpoint_refusal(VkSplatSession *session) {
     return 0;
 }
 
+static int check_speculative_refusals(VkSplatSession *session) {
+    _Static_assert(sizeof(VkSplatSpeculativeAppendV1) == 104, "Unexpected speculative append layout");
+    _Static_assert(sizeof(VkSplatSpeculativeAppendReceiptV1) == 72, "Unexpected speculative receipt layout");
+    _Static_assert(sizeof(VkSplatC7bTargetV1) == 24, "Unexpected C7b target layout");
+    _Static_assert(sizeof(VkSplatC7bOpacityReceiptV1) == 40, "Unexpected C7b opacity layout");
+    _Static_assert(sizeof(VkSplatC7bEditV1) == 32, "Unexpected C7b edit layout");
+    _Static_assert(sizeof(VkSplatC7bEditReceiptV1) == 72, "Unexpected C7b edit receipt layout");
+    const float xyz[3] = {0, 0, 0}, sh[48] = {0}, wxyz[4] = {1, 0, 0, 0};
+    const float scales[3] = {0.1f, 0.1f, 0.1f}, opacity[1] = {0.35f};
+    const VkSplatSpeculativeAppendV1 append = {1, 1, 0, 0, xyz, 3, sh, 48, wxyz, 4, scales, 3, opacity, 1};
+    VkSplatSpeculativeAppendReceiptV1 appended = {.generation_after = 99};
+    uint64_t uid = 77;
+    CHECK(vksplat_session_append_speculative_zero_step_v1(session, &append, &uid, 1, &appended) ==
+          VKSPLAT_SESSION_BAD_STATE);
+    CHECK(vksplat_session_append_speculative_zero_step_v1(session, &append, &uid, 0, &appended) ==
+          VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_append_speculative_zero_step_v1(session, &append, &appended.first_uid, 1, &appended) ==
+          VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(uid == 77 && appended.generation_after == 99);
+    const VkSplatC7bTargetV1 target = {1, 17, 0, 1000};
+    VkSplatC7bOpacityReceiptV1 preimage = {.opacity_bits = 99};
+    CHECK(vksplat_session_read_c7b_opacity_v1(session, &target, &preimage) == VKSPLAT_SESSION_BAD_STATE);
+    CHECK(vksplat_session_read_c7b_opacity_v1(session, &target, (void*)&target) ==
+          VKSPLAT_SESSION_INVALID_ARGUMENT);
+    VkSplatC7bEditV1 edit = {target, 1051931443, 0};
+    VkSplatC7bEditReceiptV1 changed = {.generation = 99};
+    CHECK(vksplat_session_apply_c7b_v1(session, &edit, &changed) == VKSPLAT_SESSION_BAD_STATE);
+    edit.expected_opacity_bits = 953267991;
+    CHECK(vksplat_session_apply_c7b_v1(session, &edit, &changed) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(preimage.opacity_bits == 99 && changed.generation == 99);
+    return 0;
+}
+
 int main(void) {
     VkSplatSession *first = NULL;
     VkSplatSession *second = NULL;
@@ -218,6 +251,7 @@ int main(void) {
     overlap.xyz = (float *)(void *)&overlap;
     CHECK(vksplat_session_read_adam_at_cursor_v1(first, 1, 1, &overlap) == VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(xyz[0] == 1 && sh_first[0] == 2 && sh_second[0] == 3 && rotation[0] == 4 && scales_opacity[0] == 5);
+    CHECK(check_speculative_refusals(first) == 0);
     vksplat_session_destroy(first);
     generation = 99;
     CHECK(vksplat_session_get_map_generation(second, &generation) == VKSPLAT_SESSION_OK);
