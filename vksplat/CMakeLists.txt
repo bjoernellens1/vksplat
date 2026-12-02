@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 3.16)
 project(VkSplat)
 
+option(VKSPLAT_BUILD_PYTHON "Build the existing Python extension" ON)
+option(VKSPLAT_BUILD_NATIVE_ABI "Build the standalone native session ABI" OFF)
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -18,23 +21,6 @@ endif()
 
 # Find required packages
 find_package(Vulkan REQUIRED)
-find_package(Python COMPONENTS Interpreter Development REQUIRED)
-
-# Find pybind11
-find_package(pybind11 QUIET)
-if(NOT pybind11_FOUND)
-    # If pybind11 is not found, download it
-    message(STATUS "Downloading pybind11")
-    include(FetchContent)
-    FetchContent_Declare(
-        pybind11
-        GIT_REPOSITORY https://github.com/pybind/pybind11
-        GIT_TAG        v2.11.1
-        GIT_SHALLOW    TRUE
-    )
-    FetchContent_MakeAvailable(pybind11)
-endif()
-
 # Find GLM
 find_package(glm QUIET)
 if(NOT glm_FOUND)
@@ -64,7 +50,6 @@ set(SOURCES
     src/ago/core/admission_control.cpp
     src/ago/core/scheduler.cpp
     src/ago/runtime/gpu_executor.cpp
-    src/python_bindings.cpp
 )
 
 set(HEADERS
@@ -86,52 +71,95 @@ set(HEADERS
     src/ago/runtime/gpu_executor.h
 )
 
-# Create the Python module
-pybind11_add_module(vksplat ${SOURCES} ${HEADERS})
-
-# Link libraries
-target_link_libraries(vksplat PRIVATE 
-    Vulkan::Vulkan
-    glm::glm
-    # asan
-)
-
-# Optional direct link of Rust AGO control plane staticlib (zero Python ctypes overhead)
-set(AGO_RUST_STATICLIB "${CMAKE_CURRENT_SOURCE_DIR}/ago_control_plane/target/release/libago_control_plane.a")
-if(EXISTS "${AGO_RUST_STATICLIB}")
-    message(STATUS "Linking Rust AGO control plane staticlib: ${AGO_RUST_STATICLIB}")
-    target_compile_definitions(vksplat PRIVATE VKSPLAT_HAS_RUST_CONTROL_PLANE=1)
-    if(UNIX AND NOT APPLE)
-        target_link_libraries(vksplat PRIVATE "${AGO_RUST_STATICLIB}" pthread dl m)
-    else()
-        target_link_libraries(vksplat PRIVATE "${AGO_RUST_STATICLIB}")
-    endif()
-else()
-    message(STATUS "Rust AGO control plane staticlib not found at ${AGO_RUST_STATICLIB}; building C++-only scheduler backend")
-endif()
-
-# Compiler-specific options
-target_compile_definitions(vksplat PRIVATE VERSION_INFO=${EXAMPLE_VERSION_INFO})
-
-if(DEFINED OPTIMIZATION_LEVEL)
-    target_compile_definitions(vksplat PRIVATE
-        "OPTIMIZATION_LEVEL=${OPTIMIZATION_LEVEL}")
-endif()
-
-# Set properties
-set_target_properties(vksplat PROPERTIES
-    CXX_VISIBILITY_PRESET "hidden"
-    INTERPROCEDURAL_OPTIMIZATION TRUE
-)
-
-# Platform-specific settings
+# Keep platform definitions identical for both consumers of the native sources.
 if(WIN32)
-    target_compile_definitions(vksplat PRIVATE VK_USE_PLATFORM_WIN32_KHR)
+    set(VKSPLAT_PLATFORM VK_USE_PLATFORM_WIN32_KHR)
 elseif(UNIX AND NOT APPLE)
-    target_compile_definitions(vksplat PRIVATE VK_USE_PLATFORM_XLIB_KHR)
+    set(VKSPLAT_PLATFORM VK_USE_PLATFORM_XLIB_KHR)
 elseif(APPLE)
-    target_compile_definitions(vksplat PRIVATE VK_USE_PLATFORM_MACOS_MVK)
+    set(VKSPLAT_PLATFORM VK_USE_PLATFORM_MACOS_MVK)
 endif()
 
-# Install target
-install(TARGETS vksplat DESTINATION .)
+if(VKSPLAT_BUILD_PYTHON)
+    find_package(Python COMPONENTS Interpreter Development REQUIRED)
+
+    # Find pybind11
+    find_package(pybind11 QUIET)
+    if(NOT pybind11_FOUND)
+        # If pybind11 is not found, download it
+        message(STATUS "Downloading pybind11")
+        include(FetchContent)
+        FetchContent_Declare(
+            pybind11
+            GIT_REPOSITORY https://github.com/pybind/pybind11
+            GIT_TAG        v2.11.1
+            GIT_SHALLOW    TRUE
+        )
+        FetchContent_MakeAvailable(pybind11)
+    endif()
+
+    # Create the Python module
+    pybind11_add_module(vksplat ${SOURCES} ${HEADERS} src/python_bindings.cpp)
+
+    # Link libraries
+    target_link_libraries(vksplat PRIVATE
+        Vulkan::Vulkan
+        glm::glm
+        # asan
+    )
+
+    # Optional direct link of Rust AGO control plane staticlib (zero Python ctypes overhead)
+    set(AGO_RUST_STATICLIB "${CMAKE_CURRENT_SOURCE_DIR}/ago_control_plane/target/release/libago_control_plane.a")
+    if(EXISTS "${AGO_RUST_STATICLIB}")
+        message(STATUS "Linking Rust AGO control plane staticlib: ${AGO_RUST_STATICLIB}")
+        target_compile_definitions(vksplat PRIVATE VKSPLAT_HAS_RUST_CONTROL_PLANE=1)
+        if(UNIX AND NOT APPLE)
+            target_link_libraries(vksplat PRIVATE "${AGO_RUST_STATICLIB}" pthread dl m)
+        else()
+            target_link_libraries(vksplat PRIVATE "${AGO_RUST_STATICLIB}")
+        endif()
+    else()
+        message(STATUS "Rust AGO control plane staticlib not found at ${AGO_RUST_STATICLIB}; building C++-only scheduler backend")
+    endif()
+
+    # Compiler-specific options
+    target_compile_definitions(vksplat PRIVATE VERSION_INFO=${EXAMPLE_VERSION_INFO})
+
+    if(DEFINED OPTIMIZATION_LEVEL)
+        target_compile_definitions(vksplat PRIVATE
+            "OPTIMIZATION_LEVEL=${OPTIMIZATION_LEVEL}")
+    endif()
+
+    # Set properties
+    set_target_properties(vksplat PROPERTIES
+        CXX_VISIBILITY_PRESET "hidden"
+        INTERPROCEDURAL_OPTIMIZATION TRUE
+    )
+    target_compile_definitions(vksplat PRIVATE ${VKSPLAT_PLATFORM})
+    install(TARGETS vksplat DESTINATION .)
+endif()
+
+if(VKSPLAT_BUILD_NATIVE_ABI)
+    find_package(Threads REQUIRED)
+    add_library(vksplat_native_session SHARED ${SOURCES} ${HEADERS} src/native_session.cpp)
+    target_link_libraries(vksplat_native_session PRIVATE Vulkan::Vulkan glm::glm Threads::Threads)
+    target_compile_definitions(vksplat_native_session PRIVATE VKSPLAT_SESSION_BUILD ${VKSPLAT_PLATFORM})
+    target_include_directories(vksplat_native_session PUBLIC
+        "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+        "$<INSTALL_INTERFACE:include>"
+    )
+    set_target_properties(vksplat_native_session PROPERTIES
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN TRUE
+        SOVERSION 1
+    )
+    install(TARGETS vksplat_native_session LIBRARY DESTINATION lib RUNTIME DESTINATION bin ARCHIVE DESTINATION lib)
+    install(FILES include/vksplat_session.h DESTINATION include)
+
+    include(CTest)
+    if(BUILD_TESTING)
+        add_executable(test_native_session tests/test_native_session.c)
+        target_link_libraries(test_native_session PRIVATE vksplat_native_session)
+        add_test(NAME native_session_cpu COMMAND test_native_session)
+    endif()
+endif()
