@@ -4131,7 +4131,12 @@ void VulkanGSTrainer::executeMCMCStrategyPass(
                             splat_cell_ids[i] = old_cids[src];
                         }
                         if (!per_gaussian_param_masks_host_.empty()) {
-                            per_gaussian_param_masks_host_[i] = old_masks[src];
+                            uint32_t new_mask = old_masks[src];
+                            const uint32_t src_st = (!old_sts.empty() && (size_t)src < old_sts.size()) ? old_sts[src] : 0xFFFFFFFFu;
+                            if (new_mask == 0u && src_st != 0u && src_st != 4u) {
+                                new_mask = (src_st == 3u) ? 56u : 63u;
+                            }
+                            per_gaussian_param_masks_host_[i] = new_mask;
                         }
                     }
                 }
@@ -4375,7 +4380,12 @@ void VulkanGSTrainer::executeMCMCStrategyPass(
                                     cell_credits_host[cid] = std::max<int32_t>(0, cell_credits_host[cid] - 1);
                             }
                             if (!per_gaussian_param_masks_host_.empty()) {
-                                per_gaussian_param_masks_host_[num_splats + k] = per_gaussian_param_masks_host_[src];
+                                uint32_t new_mask = per_gaussian_param_masks_host_[src];
+                                const uint32_t src_st = (!splat_states.empty() && (size_t)src < splat_states.size()) ? splat_states[src] : 0xFFFFFFFFu;
+                                if (new_mask == 0u && src_st != 0u && src_st != 4u) {
+                                    new_mask = (src_st == 3u) ? 56u : 63u;
+                                }
+                                per_gaussian_param_masks_host_[num_splats + k] = new_mask;
                             }
                         }
                     }
