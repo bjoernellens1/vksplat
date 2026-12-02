@@ -184,6 +184,44 @@ VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_read_rgbd_v1(
     uint8_t *rgba, uint64_t rgba_bytes, float *depth_weight, uint64_t depth_weight_values
 );
 
+typedef struct VkSplatMeasuredRenderV1 {
+    uint64_t expected_generation;
+    uint64_t train_slot;
+    uint32_t width;
+    uint32_t height;
+} VkSplatMeasuredRenderV1;
+
+typedef struct VkSplatMeasuredRenderOutputV1 {
+    uint64_t pixel_count;
+    float *rgb;
+    float *depth_expected;
+    float *depth_first_surface;
+    float *alpha;
+} VkSplatMeasuredRenderOutputV1;
+
+typedef struct VkSplatMeasuredRenderReceiptV1 {
+    uint64_t train_slot;
+    uint64_t map_generation;
+    uint64_t queue_submissions;
+    uint64_t forward_passes;
+    uint64_t backward_dispatches;
+    uint64_t tile_intersections;
+    uint32_t width;
+    uint32_t height;
+    float world_to_camera_normalized_row_major[16];
+} VkSplatMeasuredRenderReceiptV1;
+
+/* Renders a registered training slot at its admitted grid and the requested
+ * map generation. Outputs are row-major FP32, with 3*pixel_count interleaved
+ * RGB values and pixel_count values per other span. Both depths are camera-Z
+ * in world metres. Inputs, outputs and receipt must be distinct caller-owned
+ * spans. Success settles one forward and no backward work. Outputs remain
+ * unchanged on failure. A native work failure quarantines the session. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_render_measured_v1(
+    VkSplatSession *session, const VkSplatMeasuredRenderV1 *input,
+    const VkSplatMeasuredRenderOutputV1 *output, VkSplatMeasuredRenderReceiptV1 *receipt
+);
+
 typedef struct VkSplatMeasuredAppendV1 {
     uint64_t expected_generation;
     uint64_t train_slot;

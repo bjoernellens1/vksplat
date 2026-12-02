@@ -38,6 +38,21 @@ int main(void) {
     CHECK(vksplat_session_optimize_measured_v1(first, &optimization, &optimizer_receipt) ==
           VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(optimizer_receipt.queue_submissions == 99);
+    VkSplatMeasuredRenderV1 render = {1, 0, 1, 1};
+    float rgb[3] = {1}, expected[1] = {2}, first_depth[1] = {3}, alpha[1] = {4};
+    VkSplatMeasuredRenderOutputV1 pixels = {1, rgb, expected, first_depth, alpha};
+    VkSplatMeasuredRenderReceiptV1 render_receipt = {.queue_submissions = 99};
+    CHECK(vksplat_session_render_measured_v1(first, &render, &pixels, &render_receipt) ==
+          VKSPLAT_SESSION_BAD_STATE);
+    pixels.alpha = rgb + 2;
+    CHECK(vksplat_session_render_measured_v1(first, &render, &pixels, &render_receipt) ==
+          VKSPLAT_SESSION_INVALID_ARGUMENT);
+    pixels.alpha = alpha;
+    render.height = 4097;
+    CHECK(vksplat_session_render_measured_v1(first, &render, &pixels, &render_receipt) ==
+          VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(rgb[0] == 1 && expected[0] == 2 && first_depth[0] == 3 && alpha[0] == 4 &&
+          render_receipt.queue_submissions == 99);
     float xyz[6] = {1}, sh_first[1536] = {2}, sh_second[1536] = {3};
     float rotation[8] = {4}, scales_opacity[8] = {5};
     const VkSplatMeasuredAdamOutputV1 adam = {1, 1536, xyz, sh_first, sh_second, rotation, scales_opacity};

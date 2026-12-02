@@ -33,6 +33,8 @@ public:
     void rasterize_forward();
     void rasterize_backward(bool probe = false);
     void forward();
+    void render_rgbd();
+    void copy_rendered_rgbd(float* rgb, float* depth_expected, float* depth_first_surface, float* alpha) const;
     void backward_optimize(int step, bool profile = false, bool probe = false);
     void compute_pixel_loss_grad(size_t train_idx, int step);
     void post_backward_step(int step);

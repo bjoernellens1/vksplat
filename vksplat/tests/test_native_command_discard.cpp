@@ -324,7 +324,29 @@ int testGroupTailRetiresCommandBatchAfterFenceFault(bool& injected_fault, const 
     return 0;
 }
 
+int testRenderedRgbdChannelLayout() {
+    VulkanGSTraining training{};
+    training.uniforms.image_width = 2;
+    training.uniforms.image_height = 1;
+    training.buffers.num_splats = 1;
+    training.buffers.pixel_state.assign({0.25f, 0.5f, 0.75f, -1.0f, 0.75f, 0.5f, 0.25f, -1.0f});
+    training.buffers.pixel_depth.assign({2.0f, 1.5f, 0.5f, -1.0f, 4.0f, 3.0f, 0.75f, -1.0f});
+    std::array<float, 6> rgb;
+    std::array<float, 2> expected, first, alpha;
+    training.copy_rendered_rgbd(rgb.data(), expected.data(), first.data(), alpha.data());
+    CHECK((rgb == std::array{0.25f, 0.5f, 0.75f, 0.75f, 0.5f, 0.25f}));
+    CHECK((expected == std::array{2.0f, 4.0f}));
+    CHECK((first == std::array{1.5f, 3.0f}));
+    CHECK((alpha == std::array{0.5f, 0.75f}));
+    training.buffers.num_splats = 0;
+    training.copy_rendered_rgbd(rgb.data(), expected.data(), first.data(), alpha.data());
+    CHECK((rgb == std::array<float, 6>{} && expected == std::array<float, 2>{} &&
+           first == std::array<float, 2>{} && alpha == std::array<float, 2>{}));
+    return 0;
+}
+
 int main() {
+    CHECK(testRenderedRgbdChannelLayout() == 0);
     TestPipeline<VulkanGSPipeline> pipeline;
     try {
         DeviceGuard outer(&pipeline);

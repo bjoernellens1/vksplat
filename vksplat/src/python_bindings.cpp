@@ -3431,48 +3431,17 @@ public:
         std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         const size_t h = uniforms.image_height;
         const size_t w = uniforms.image_width;
-        const size_t num_pixels = h * w;
-
         py::array_t<float> depth_expected({h, w});
         py::array_t<float> depth_first_surface({h, w});
         py::array_t<float> alpha({h, w});
         py::array_t<float> rgb({h, w, static_cast<size_t>(3)});
 
-        float* d_exp_ptr = depth_expected.mutable_data();
-        float* d_first_ptr = depth_first_surface.mutable_data();
-        float* alpha_ptr = alpha.mutable_data();
-        float* rgb_ptr = rgb.mutable_data();
-
-        if (buffers.num_splats == 0 || num_pixels == 0) {
-            std::fill(d_exp_ptr, d_exp_ptr + num_pixels, 0.0f);
-            std::fill(d_first_ptr, d_first_ptr + num_pixels, 0.0f);
-            std::fill(alpha_ptr, alpha_ptr + num_pixels, 0.0f);
-            std::fill(rgb_ptr, rgb_ptr + 3 * num_pixels, 0.0f);
-        } else {
-            {
-                py::gil_scoped_release release;
-                {
-                    auto deviceGuard = DeviceGuard(&trainer);
-                    projection_forward();
-                    process_tiles();
-                    trainer.executeRasterizeForwardDepth(uniforms, buffers);
-                }
-                trainer.copyFromDevice(buffers.pixel_state);
-                trainer.copyFromDevice(buffers.pixel_depth);
-            }
-            // Convert normalized-space camera Z depth into world-space camera Z units matching c2w.
-            const float inv_scale = 1.0f / trainer.get_world_to_normalized_scale();
-            const float* ps = buffers.pixel_state.data();
-            const float* pd = buffers.pixel_depth.data();
-            for (size_t i = 0; i < num_pixels; ++i) {
-                d_exp_ptr[i] = pd[4 * i + 0] * inv_scale;
-                d_first_ptr[i] = pd[4 * i + 1] * inv_scale;
-                alpha_ptr[i] = pd[4 * i + 2];
-                rgb_ptr[3 * i + 0] = ps[4 * i + 0];
-                rgb_ptr[3 * i + 1] = ps[4 * i + 1];
-                rgb_ptr[3 * i + 2] = ps[4 * i + 2];
-            }
+        {
+            py::gil_scoped_release release;
+            render_rgbd();
         }
+        copy_rendered_rgbd(rgb.mutable_data(), depth_expected.mutable_data(),
+                           depth_first_surface.mutable_data(), alpha.mutable_data());
 
         py::dict out;
         out["depth_expected"] = depth_expected;

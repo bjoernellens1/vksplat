@@ -106,6 +106,51 @@ void VulkanGSTraining::forward() {
     rasterize_forward();
 }
 
+void VulkanGSTraining::render_rgbd() {
+    const size_t pixels = static_cast<size_t>(uniforms.image_height) * uniforms.image_width;
+    if (!buffers.num_splats || !pixels)
+        return;
+    {
+        auto deviceGuard = DeviceGuard(&trainer);
+        projection_forward();
+        process_tiles();
+        trainer.executeRasterizeForwardDepth(uniforms, buffers);
+    }
+    for (auto* buffer : {&buffers.pixel_state, &buffers.pixel_depth}) {
+        if (trainer.requiresStrictResults()) {
+            const size_t values = 4 * pixels;
+            if (buffer->deviceSize() < values)
+                throw std::runtime_error("Incomplete device RGB-D render");
+            buffer->resize(values);
+            trainer.downloadDeviceSlice(buffer->deviceBuffer, 0, buffer->data(), values * sizeof(float),
+                VulkanGSPipeline::DeviceReadbackSource::TransferAndComputeWrite);
+        } else {
+            trainer.copyFromDevice(*buffer);
+        }
+    }
+}
+
+void VulkanGSTraining::copy_rendered_rgbd(
+    float* rgb, float* depth_expected, float* depth_first_surface, float* alpha
+) const {
+    const size_t pixels = static_cast<size_t>(uniforms.image_height) * uniforms.image_width;
+    if (!buffers.num_splats || !pixels) {
+        std::fill_n(rgb, 3 * pixels, 0.0f);
+        for (auto* channel : {depth_expected, depth_first_surface, alpha})
+            std::fill_n(channel, pixels, 0.0f);
+        return;
+    }
+    const float inv_scale = 1.0f / trainer.get_world_to_normalized_scale();
+    const float* color = buffers.pixel_state.data();
+    const float* depth = buffers.pixel_depth.data();
+    for (size_t i = 0; i < pixels; ++i) {
+        depth_expected[i] = depth[4 * i] * inv_scale;
+        depth_first_surface[i] = depth[4 * i + 1] * inv_scale;
+        alpha[i] = depth[4 * i + 2];
+        std::copy_n(color + 4 * i, 3, rgb + 3 * i);
+    }
+}
+
 void VulkanGSTraining::backward_optimize(int step, bool profile, bool probe) {
     auto deviceGuard = DeviceGuard(&trainer);
 

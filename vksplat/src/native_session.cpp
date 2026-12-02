@@ -763,6 +763,89 @@ VkSplatSessionStatus vksplat_session_read_measured_adam_v1(
     return readAdamSnapshot(session, output);
 }
 
+VkSplatSessionStatus vksplat_session_render_measured_v1(
+    VkSplatSession* session, const VkSplatMeasuredRenderV1* input,
+    const VkSplatMeasuredRenderOutputV1* output, VkSplatMeasuredRenderReceiptV1* receipt
+) {
+    if (!session || !aligned(input) || !aligned(output) || !aligned(receipt) ||
+        !input->expected_generation || !input->width || !input->height ||
+        input->width > kMaxFrameDimension || input->height > kMaxFrameDimension)
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    const size_t pixels = static_cast<size_t>(input->width) * input->height;
+    if (output->pixel_count != pixels || !aligned(output->rgb) || !aligned(output->depth_expected) ||
+        !aligned(output->depth_first_surface) || !aligned(output->alpha))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+
+    const auto range = [](const void* pointer, size_t bytes) {
+        return std::pair{reinterpret_cast<uintptr_t>(pointer), bytes};
+    };
+    const size_t depth_bytes = pixels * sizeof(float);
+    std::array ranges{range(input, sizeof(*input)), range(output, sizeof(*output)),
+        range(receipt, sizeof(*receipt)), range(output->rgb, 3 * depth_bytes),
+        range(output->depth_expected, depth_bytes), range(output->depth_first_surface, depth_bytes),
+        range(output->alpha, depth_bytes)};
+    std::sort(ranges.begin(), ranges.end());
+    for (size_t i = 0; i < ranges.size(); ++i) {
+        const auto [start, bytes] = ranges[i];
+        if (start > UINTPTR_MAX - bytes || (i && start - ranges[i - 1].first < ranges[i - 1].second))
+            return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    }
+
+    auto& training = session->training;
+    auto& trainer = training.trainer;
+    if (session->map_state != VkSplatSession::MapState::Seeded || !training.buffers.num_splats ||
+        trainer.isCommandBatchInProgress() || input->train_slot >= trainer.num_train())
+        return VKSPLAT_SESSION_BAD_STATE;
+    const auto generation = trainer.get_map_generation();
+    if (generation != input->expected_generation)
+        return VKSPLAT_SESSION_STALE_GENERATION;
+    const auto& camera = trainer.get_train_image(input->train_slot).camera;
+    VkSplatMeasuredRenderReceiptV1 settled{};
+    if (camera.w != input->width || camera.h != input->height ||
+        !copy_finite_row_major(camera.world_view_transform, settled.world_to_camera_normalized_row_major))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    const float scale = trainer.get_world_to_normalized_scale();
+    if (!(scale > 0.0f) || !std::isfinite(scale) || !std::isfinite(1.0f / scale))
+        return VKSPLAT_SESSION_BAD_STATE;
+
+    try {
+        const auto saved_uniforms = training.uniforms;
+        const auto* saved_depth = training.current_train_depth_buf;
+        session->map_state = VkSplatSession::MapState::Failed;
+        session->requires_full_queue_drain = true;
+        VulkanGSPipeline::SubmissionProbe submissions(trainer, true);
+        const auto before = PerfTimer::work_counters;
+        training.set_train_image(input->train_slot);
+        training.render_rgbd();
+        const auto after = PerfTimer::work_counters;
+        if (trainer.get_map_generation() != generation || !submissions.count ||
+            after.forward_passes - before.forward_passes != 1 ||
+            after.backward_dispatches != before.backward_dispatches)
+            return VKSPLAT_SESSION_VULKAN_ERROR;
+
+        settled.train_slot = input->train_slot;
+        settled.map_generation = generation;
+        settled.queue_submissions = submissions.count;
+        settled.forward_passes = 1;
+        settled.tile_intersections = after.tile_intersections_last;
+        settled.width = input->width;
+        settled.height = input->height;
+        training.copy_rendered_rgbd(output->rgb, output->depth_expected, output->depth_first_surface, output->alpha);
+        training.uniforms = saved_uniforms;
+        training.current_train_depth_buf = saved_depth;
+        *receipt = settled;
+        session->requires_full_queue_drain = false;
+        session->map_state = VkSplatSession::MapState::Seeded;
+        return VKSPLAT_SESSION_OK;
+    } catch (const std::bad_alloc&) {
+        return VKSPLAT_SESSION_OUT_OF_MEMORY;
+    } catch (const std::runtime_error&) {
+        return VKSPLAT_SESSION_VULKAN_ERROR;
+    } catch (...) {
+        return VKSPLAT_SESSION_INTERNAL_ERROR;
+    }
+}
+
 #ifdef VKSPLAT_C7B_TRANSPORT_FIXTURE
 #include "native_c7b_transport_fixture.inc"
 #endif
