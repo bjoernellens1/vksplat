@@ -91,6 +91,12 @@ VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_get_device_info_v1(
     const VkSplatSession *session, VkSplatDeviceInfoV1 *info
 );
 
+/* Reads the current trainer slot counts of a usable Vulkan session. Output
+ * pointers must be aligned and disjoint. Both outputs are unchanged on error. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_get_live_slots_v1(
+    const VkSplatSession *session, uint64_t *train_slots, uint64_t *validation_slots
+);
+
 typedef struct VkSplatColmapBootstrapV1 {
     const char *dataset_dir;
     uint32_t dataset_dir_bytes;

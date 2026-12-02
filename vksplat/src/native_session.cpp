@@ -249,6 +249,23 @@ VkSplatSessionStatus vksplat_session_get_device_info_v1(const VkSplatSession *se
     return VKSPLAT_SESSION_OK;
 }
 
+VkSplatSessionStatus vksplat_session_get_live_slots_v1(
+    const VkSplatSession* session, uint64_t* train_slots, uint64_t* validation_slots
+) {
+    if (!session || !aligned(train_slots) || !aligned(validation_slots))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    const auto train_address = reinterpret_cast<uintptr_t>(train_slots);
+    const auto validation_address = reinterpret_cast<uintptr_t>(validation_slots);
+    if (std::max(train_address, validation_address) - std::min(train_address, validation_address) < sizeof(uint64_t))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    if (!session->vulkan_lease.active || session->map_state == VkSplatSession::MapState::Failed)
+        return VKSPLAT_SESSION_BAD_STATE;
+    const auto& trainer = session->training.trainer;
+    *train_slots = trainer.num_train();
+    *validation_slots = trainer.num_val();
+    return VKSPLAT_SESSION_OK;
+}
+
 VkSplatSessionStatus vksplat_session_bootstrap_colmap_v1(
     VkSplatSession *session, const VkSplatColmapBootstrapV1 *input, VkSplatColmapBootstrapReceiptV1 *out
 ) {

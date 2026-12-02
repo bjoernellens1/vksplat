@@ -81,6 +81,13 @@ int main(void) {
     CHECK(vksplat_session_get_map_generation(first, NULL) == VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(vksplat_session_get_map_generation(first, &generation) == VKSPLAT_SESSION_OK);
     CHECK(generation == 1);
+    uint64_t train_slots = 17, validation_slots = 19;
+    CHECK(vksplat_session_get_live_slots_v1(NULL, &train_slots, &validation_slots) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_get_live_slots_v1(first, NULL, &validation_slots) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_get_live_slots_v1(first, &train_slots, NULL) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_get_live_slots_v1(first, &train_slots, &train_slots) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_get_live_slots_v1(first, &train_slots, &validation_slots) == VKSPLAT_SESSION_BAD_STATE);
+    CHECK(train_slots == 17 && validation_slots == 19);
     CHECK(check_checkpoint_refusal(first) == 0);
     VkSplatMeasuredOptimizeV1 optimization = {1, 0, 1, VKSPLAT_MEASURED_OPTIMIZER_WINDOWED};
     VkSplatMeasuredOptimizeReceiptV1 optimizer_receipt = {0};
