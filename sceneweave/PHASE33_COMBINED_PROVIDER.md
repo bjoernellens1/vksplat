@@ -19,3 +19,7 @@ VK_DRIVER_FILES=/dev/null VK_ICD_FILENAMES=/dev/null \
 To reproduce the checked CPython profile, stage the pinned Rust AGO archive at `vksplat/ago_control_plane/target/release/libago_control_plane.a` before configuration. For device tests, use the registered shader manifest recorded in the host receipt and an exclusive validation-enabled Vulkan lease. Keep separate binary hashes for `libvksplat_native_session.so.1` and `vksplat.cpython-313-*.so` when pinning a consumer.
 
 The predictive C ABI supports speculative append, committed opacity suppression and mixed-map Adam readback. The checked Python geometry path validates its concrete native group/state/mask and cursor before staging a bounded write. A C7b append carries legacy-group state. A later geometry edit requires its own eligible tentative UID and XYZ/rotation authorization. Source co-location retains these authority checks. The host gate covers linkage, exported interfaces and non-device tests. Ordinary mixed native frame-loop qualification is a separate application gate.
+
+## Radeon qualification
+
+The [exclusive device receipt](phase33_combined_provider_device.json) records 20 passing checked geometry and C7b controls on Radeon 8060S, with zero Vulkan validation findings. Both process guards found zero competing workloads. This qualifies the checked CPython paths on the pinned build. The mixed native C ABI remains to be exercised by the ordinary Rust runtime.

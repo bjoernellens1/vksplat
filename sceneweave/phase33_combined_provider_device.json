@@ -1,0 +1,68 @@
+{
+  "run_id": "phase33_combined_provider_radeon_2026-12-02",
+  "status": "SCOPED_CPYTHON_DEVICE_PASS",
+  "evidence_type": "exclusive Radeon checked provider regression controls",
+  "research_goals": [
+    "RG2",
+    "RG4",
+    "RG6"
+  ],
+  "source_commit": "6081d033be9828eaf73132ce1220a897ad105e95",
+  "tested_tree": "83b640856edbd62c3b55ade7e13f209c1f6550e1",
+  "binary_sha256": {
+    "cpython": "2bcb004cd25e5f33920523340b6ae26ac1bbe394c2a8a4f8df67e7e9707cdd7f",
+    "native": "79780a9bb762a6fc47eaf38524885fd8ac685fba114c87ff1b9ec9afc6fa2c7a"
+  },
+  "device_binding": "cpython",
+  "native_c_abi_device_status": "pending through the ordinary Rust mixed runtime",
+  "shader_manifest_sha256": "7293eb765f480a8e5461593b6013719c1e7ba1ecf5fb6a7ce2813f4c72e092f4",
+  "device": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+  "icd": {
+    "manifest": "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json",
+    "sha256": "d7db9126aec4895d2f2c4d50b74d160547cabc0a84180245e3c6adf21e769a33"
+  },
+  "validation": {
+    "layer": "VK_LAYER_KHRONOS_validation",
+    "api_version": "1.4.341",
+    "library_sha256": "be6f49f745d0be0c554ab2b2b0275f44ead3e52890db704cfece884b221c452e",
+    "device_layer_loaded": true,
+    "findings": 0
+  },
+  "lease": {
+    "path": "/tmp/sceneweave-radeon8060s-mod-gate9.lock",
+    "render_node": "/dev/dri/renderD128",
+    "guard_sha256": "9ff80bed65bf39887365d8365d205ea83c9cde7f00aea9228d2fc6a64718acc4",
+    "before": {
+      "timestamp_utc": "2026-12-02T18:17:54Z",
+      "ready": true,
+      "competing_workloads": 0
+    },
+    "after": {
+      "timestamp_utc": "2026-12-02T18:17:56Z",
+      "ready": true,
+      "competing_workloads": 0
+    }
+  },
+  "test_files": [
+    "sceneweave/test_native_gaussian_transaction.py",
+    "sceneweave/test_checked_c7b_binding.py"
+  ],
+  "test_command": "RUN_GPU_TESTS=1 python3.13 -B -m pytest -q -p no:cacheprovider -s sceneweave/test_native_gaussian_transaction.py sceneweave/test_checked_c7b_binding.py",
+  "tests": {
+    "passed": 20,
+    "failed": 0,
+    "skipped": 0,
+    "pytest_marker_warnings": 3,
+    "pytest_elapsed_seconds": 1.44,
+    "process_wall_seconds": 1.6,
+    "exit_code": 0
+  },
+  "log_sha256": {
+    "checked-native.log": "84a1a0a9470a33947d0e4af8179f07909baf7a82f57916b99a6d506db9ac8610",
+    "gpu-before.json": "7456a221c68918a6de3d298c4a123072c0e4d319d9c3778180ee951fb8be74d6",
+    "gpu-after.json": "5c0c5843a29066ed43be069d75a919b5b72a2448b9bf1dee295fd2d7efc31697"
+  },
+  "prediction_path": "synthetic native Gaussian geometry and C7b controls through the checked CPython provider",
+  "comparator": "protected UIDs and Adam before/after, invalid/stale authorization controls and settled retry/quarantine checks",
+  "decision": "Accept the checked CPython provider paths for this device and exact build. Keep the ordinary Rust mixed frame-loop, component matrix and matched physical-quality and performance comparisons open."
+}
