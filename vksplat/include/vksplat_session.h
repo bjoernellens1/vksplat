@@ -223,6 +223,39 @@ VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_read_rgbd_v1(
     uint8_t *rgba, uint64_t rgba_bytes, float *depth_weight, uint64_t depth_weight_values
 );
 
+typedef struct VkSplatRgbdU16ReadV1 {
+    uint64_t expected_generation;
+    uint64_t train_slot;
+    uint32_t rgb_width, rgb_height;
+    uint32_t depth_width, depth_height;
+    uint8_t *rgba;
+    uint64_t rgba_bytes;
+    uint32_t *depth_words;
+    uint64_t depth_word_count;
+} VkSplatRgbdU16ReadV1;
+
+typedef struct VkSplatRgbdU16ReadReceiptV1 {
+    uint64_t map_generation;
+    uint64_t train_slot;
+    uint64_t settled_copy_submissions;
+    uint64_t rgba_bytes;
+    uint64_t depth_word_count;
+    uint32_t rgb_width, rgb_height;
+    uint32_t depth_width, depth_height;
+    uint32_t depth_format; /* 1: native packed millimetres. */
+    uint32_t reserved;
+} VkSplatRgbdU16ReadReceiptV1;
+
+/* Explicit diagnostic readback of tight RGB and packed device words from one
+ * registered slot. Expected grid sizes and output lengths must equal the
+ * resident values. Each word has two uint16 millimetre samples, low half
+ * first, with a zero high half for an odd final sample. Request, receipt and
+ * destination spans must be distinct. Failure leaves all outputs unchanged
+ * and quarantines the session if native work began. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_read_rgbd_u16_v1(
+    VkSplatSession *session, const VkSplatRgbdU16ReadV1 *input, VkSplatRgbdU16ReadReceiptV1 *out
+);
+
 typedef struct VkSplatMeasuredRenderV1 {
     uint64_t expected_generation;
     uint64_t train_slot;

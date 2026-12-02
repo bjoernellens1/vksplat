@@ -2,6 +2,8 @@
 
 #include "gs_training.h"
 #include "native_optimizer_cursor.h"
+#include "native_checkpoint_device_transfer.h"
+#include "native_packed_rgbd_readback.h"
 #include "native_measured_checkpoint_codec.h"
 #include "native_render_state.h"
 #include "perf_timer.h"
@@ -546,6 +548,83 @@ VkSplatSessionStatus vksplat_session_read_rgbd_v1(
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
     } catch (const std::runtime_error &) {
         session->map_state = VkSplatSession::MapState::Failed;
+        return VKSPLAT_SESSION_VULKAN_ERROR;
+    } catch (...) {
+        return VKSPLAT_SESSION_INTERNAL_ERROR;
+    }
+}
+
+VkSplatSessionStatus vksplat_session_read_rgbd_u16_v1(
+    VkSplatSession *session, const VkSplatRgbdU16ReadV1 *input, VkSplatRgbdU16ReadReceiptV1 *out
+) {
+    if (!session || !aligned(input) || !aligned(out) || !input->expected_generation ||
+        !input->rgba || !aligned(input->depth_words) ||
+        !input->rgb_width || !input->rgb_height || !input->depth_width || !input->depth_height ||
+        input->rgb_width > kMaxFrameDimension || input->rgb_height > kMaxFrameDimension ||
+        input->depth_width > kMaxFrameDimension || input->depth_height > kMaxFrameDimension)
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    const size_t rgba_bytes = size_t{4} * input->rgb_width * input->rgb_height;
+    const size_t depth_samples = size_t{input->depth_width} * input->depth_height;
+    const size_t depth_words = (depth_samples + 1) / 2;
+    const size_t depth_bytes = depth_words * sizeof(uint32_t);
+    if (input->rgba_bytes != rgba_bytes || input->depth_word_count != depth_words)
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    const auto range = [](const void* ptr, size_t bytes) {
+        return std::pair{reinterpret_cast<uintptr_t>(ptr), bytes};
+    };
+    std::array ranges{range(input, sizeof(*input)), range(out, sizeof(*out)),
+                      range(input->rgba, rgba_bytes), range(input->depth_words, depth_bytes)};
+    std::sort(ranges.begin(), ranges.end());
+    for (size_t i = 0; i < ranges.size(); ++i) {
+        const auto [start, bytes] = ranges[i];
+        if (start > UINTPTR_MAX - bytes || (i && start - ranges[i - 1].first < ranges[i - 1].second))
+            return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    }
+    if (session->map_state != VkSplatSession::MapState::Seeded)
+        return VKSPLAT_SESSION_BAD_STATE;
+    auto& trainer = session->training.trainer;
+    const auto generation = trainer.get_map_generation();
+    if (input->expected_generation != generation)
+        return VKSPLAT_SESSION_STALE_GENERATION;
+    const auto slots = trainer.num_train();
+    if (input->train_slot >= slots)
+        return VKSPLAT_SESSION_BAD_STATE;
+    const auto& image = trainer.get_train_image(input->train_slot);
+    const auto& rgb = image.buffer.deviceBuffer;
+    const auto& depth = image.depth_weight.deviceBuffer;
+    if (!image.has_depth || image.depth_format != 1 ||
+        image.camera.w != static_cast<int>(input->rgb_width) ||
+        image.camera.h != static_cast<int>(input->rgb_height) ||
+        image.depth_width != input->depth_width || image.depth_height != input->depth_height ||
+        rgb.buffer == VK_NULL_HANDLE || depth.buffer == VK_NULL_HANDLE ||
+        rgb.size != rgba_bytes || depth.size != depth_bytes)
+        return VKSPLAT_SESSION_BAD_STATE;
+
+    try {
+        vksplat::native::PackedRgbdReadback staged(rgba_bytes, depth_samples);
+        session->map_state = VkSplatSession::MapState::Failed;
+        session->requires_full_queue_drain = true;
+        VulkanGSPipeline::SubmissionProbe submissions(trainer, true);
+        const auto before = PerfTimer::work_counters;
+        staged.readAndPublish(*input, [&](bool packed, void* dst, size_t bytes) {
+            trainer.downloadDeviceSlice(packed ? depth : rgb, 0, dst, bytes,
+                                        VulkanGSPipeline::DeviceReadbackSource::TransferWrite);
+        }, [&] {
+            vksplat::native::requireSettled(submissions, before.fence_waits_total, 2);
+            const auto& after = PerfTimer::work_counters;
+            if (trainer.get_map_generation() != generation || trainer.num_train() != slots ||
+                before.forward_passes != after.forward_passes ||
+                before.backward_dispatches != after.backward_dispatches)
+                throw std::runtime_error("Packed RGB-D readback changed the map or optimizer work");
+        });
+        *out = {generation, input->train_slot, submissions.count, rgba_bytes, depth_words,
+                input->rgb_width, input->rgb_height, image.depth_width, image.depth_height, image.depth_format, 0};
+        session->requires_full_queue_drain = false;
+        session->map_state = VkSplatSession::MapState::Seeded;
+        return VKSPLAT_SESSION_OK;
+    } catch (const std::bad_alloc&) {
+        return VKSPLAT_SESSION_OUT_OF_MEMORY;
+    } catch (const std::runtime_error&) {
         return VKSPLAT_SESSION_VULKAN_ERROR;
     } catch (...) {
         return VKSPLAT_SESSION_INTERNAL_ERROR;

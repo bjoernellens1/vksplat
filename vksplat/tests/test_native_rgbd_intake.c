@@ -116,6 +116,46 @@ int main(void) {
     CHECK(vksplat_session_admit_rgbd_u16_v1(session, &u16, &u16_out) == VKSPLAT_SESSION_BAD_STATE);
     CHECK(memcmp(&u16_out, u16_sentinel, sizeof(u16_out)) == 0);
 
+    _Static_assert(sizeof(VkSplatRgbdU16ReadV1) == 64, "packed read request layout");
+    _Static_assert(offsetof(VkSplatRgbdU16ReadV1, depth_words) == 48, "packed destination offset");
+    _Static_assert(sizeof(VkSplatRgbdU16ReadReceiptV1) == 64, "packed read receipt layout");
+    _Static_assert(offsetof(VkSplatRgbdU16ReadReceiptV1, depth_format) == 56, "packed read format offset");
+    uint32_t words[2] = {0x50, 0x60};
+    const uint8_t rgba_sentinel[sizeof(rgba)] = {0};
+    VkSplatRgbdU16ReadV1 read = {
+        .expected_generation = 2,
+        .rgb_width = 2, .rgb_height = 2, .depth_width = 3, .depth_height = 1,
+        .rgba = rgba, .rgba_bytes = sizeof(rgba), .depth_words = words, .depth_word_count = 2,
+    };
+    VkSplatRgbdU16ReadReceiptV1 read_out;
+    memset(&read_out, 0xbc, sizeof(read_out));
+    uint8_t read_sentinel[sizeof(read_out)];
+    memcpy(read_sentinel, &read_out, sizeof(read_out));
+    CHECK(vksplat_session_read_rgbd_u16_v1(session, &read, &read_out) == VKSPLAT_SESSION_BAD_STATE);
+    CHECK(vksplat_session_read_rgbd_u16_v1(session, NULL, &read_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_read_rgbd_u16_v1(session, &read, NULL) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    read.expected_generation = 0;
+    CHECK(vksplat_session_read_rgbd_u16_v1(session, &read, &read_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    read.expected_generation = 2;
+    read.depth_word_count = 1;
+    CHECK(vksplat_session_read_rgbd_u16_v1(session, &read, &read_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    read.depth_word_count = 2;
+    read.rgba_bytes--;
+    CHECK(vksplat_session_read_rgbd_u16_v1(session, &read, &read_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    read.rgba_bytes++;
+    read.depth_height = 0;
+    CHECK(vksplat_session_read_rgbd_u16_v1(session, &read, &read_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    read.depth_height = 1;
+    read.depth_words = NULL;
+    CHECK(vksplat_session_read_rgbd_u16_v1(session, &read, &read_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    read.depth_words = words;
+    read.rgba = (uint8_t*)words;
+    CHECK(vksplat_session_read_rgbd_u16_v1(session, &read, &read_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    read.rgba = rgba;
+    CHECK(vksplat_session_read_rgbd_u16_v1(session, &read, (VkSplatRgbdU16ReadReceiptV1*)&read) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(memcmp(&read_out, read_sentinel, sizeof(read_out)) == 0);
+    CHECK(memcmp(rgba, rgba_sentinel, sizeof(rgba)) == 0 && words[0] == 0x50 && words[1] == 0x60);
+
     float packed[8] = {42};
     CHECK(vksplat_session_read_rgbd_v1(session, 2, 0, rgba, sizeof(rgba), packed, 8) == VKSPLAT_SESSION_BAD_STATE);
     CHECK(packed[0] == 42);
