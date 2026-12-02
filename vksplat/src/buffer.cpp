@@ -137,8 +137,10 @@ static VkBufferCreateInfo deviceBufferInfo(size_t size) {
 size_t VulkanGSPipeline::measureDeviceBufferAllocation(size_t size) {
     const auto info = deviceBufferInfo(size);
     VkBuffer probe = VK_NULL_HANDLE;
-    if (vkCreateBuffer(device, &info, nullptr, &probe) != VK_SUCCESS)
-        _THROW_ERROR("Failed to query device scratch buffer size");
+    if (vkCreateBuffer(device, &info, nullptr, &probe) != VK_SUCCESS) {
+        checkInitialization(false, "Failed to query device scratch buffer size");
+        return SIZE_MAX;
+    }
     VkMemoryRequirements requirements{};
     vkGetBufferMemoryRequirements(device, probe, &requirements);
     vkDestroyBuffer(device, probe, nullptr);

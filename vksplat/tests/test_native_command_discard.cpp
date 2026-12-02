@@ -20,6 +20,7 @@ unsigned readback_barriers = 0;
 unsigned barriers_before_copy = 0;
 unsigned copies = 0;
 unsigned failed_allocations = 0;
+unsigned invalid_scratch_buffer_calls = 0;
 uint32_t staged_word = 0x12345678;
 
 template<class Pipeline>
@@ -116,6 +117,19 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateBuffer(
     return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 }
 
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements(
+    VkDevice, VkBuffer buffer, VkMemoryRequirements* out
+) {
+    if (buffer == VK_NULL_HANDLE)
+        ++invalid_scratch_buffer_calls;
+    *out = {};
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyBuffer(VkDevice, VkBuffer buffer, const VkAllocationCallbacks*) {
+    if (buffer == VK_NULL_HANDLE)
+        ++invalid_scratch_buffer_calls;
+}
+
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWriteTimestamp(
     VkCommandBuffer, VkPipelineStageFlagBits, VkQueryPool, uint32_t
 ) {}
@@ -171,6 +185,17 @@ int testStrictTrainingFaults() {
     CHECK(submits == before_submits && discards == before_discards + 1 && copies == before_copies);
     CHECK(rejected_unfinished_gate);
     CHECK(failed_allocations == 1 && !owner.trainer.gateActive() && !owner.trainer.isCommandBatchInProgress());
+
+    bool scratch_error = false;
+    try {
+        owner.trainer.measureDeviceBufferAllocation(4096);
+    } catch (const std::runtime_error& original) {
+        scratch_error = std::string_view(original.what()) == "Failed to query device scratch buffer size";
+    }
+    CHECK(failed_allocations == 2 && invalid_scratch_buffer_calls == 0 && scratch_error);
+    TestPipeline<VulkanGSPipeline> legacy(false);
+    CHECK(legacy.measureDeviceBufferAllocation(4096) == SIZE_MAX);
+    CHECK(failed_allocations == 3 && invalid_scratch_buffer_calls == 0);
     return 0;
 }
 
