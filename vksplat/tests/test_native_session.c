@@ -36,6 +36,7 @@ static int check_checkpoint_refusal(VkSplatSession *session) {
     memset(&output, 0x5a, sizeof(output));
     unsigned char before[sizeof(output)];
     memcpy(before, &output, sizeof(output));
+    const VkSplatMeasuredCheckpointInfoV1 expected = {0};
     unsigned calls = 0;
     CHECK(vksplat_session_checkpoint_info_v1(NULL, 1, 1, &output) == VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(vksplat_session_checkpoint_info_v1(session, 0, 1, &output) == VKSPLAT_SESSION_INVALID_ARGUMENT);
@@ -43,14 +44,25 @@ static int check_checkpoint_refusal(VkSplatSession *session) {
     CHECK(vksplat_session_checkpoint_info_v1(session, 1, 1, &output) == VKSPLAT_SESSION_BAD_STATE);
     CHECK(vksplat_session_write_checkpoint_v1(session, 1, 1, NULL, &calls) == VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(vksplat_session_write_checkpoint_v1(session, 1, 1, checkpoint_write, &calls) == VKSPLAT_SESSION_BAD_STATE);
-    CHECK(vksplat_session_restore_checkpoint_v1(session, 1, NULL, checkpoint_verify_slot, &calls, &output) ==
+    CHECK(vksplat_session_validate_checkpoint_v1(1, NULL, checkpoint_verify_slot, &calls, &output) ==
           VKSPLAT_SESSION_INVALID_ARGUMENT);
-    CHECK(vksplat_session_restore_checkpoint_v1(session, 1, checkpoint_read, NULL, &calls, &output) ==
+    CHECK(vksplat_session_validate_checkpoint_v1(1, checkpoint_read, NULL, &calls, &output) ==
           VKSPLAT_SESSION_INVALID_ARGUMENT);
-    CHECK(vksplat_session_restore_checkpoint_v1(session, 0, checkpoint_read, checkpoint_verify_slot, &calls, &output) ==
+    CHECK(vksplat_session_validate_checkpoint_v1(1, checkpoint_read, checkpoint_verify_slot, &calls, NULL) ==
           VKSPLAT_SESSION_INVALID_ARGUMENT);
-    CHECK(vksplat_session_restore_checkpoint_v1(session, 1, checkpoint_read, checkpoint_verify_slot, &calls, &output) ==
-          VKSPLAT_SESSION_BAD_STATE);
+    CHECK(vksplat_session_restore_checkpoint_v1(session, 1, NULL, checkpoint_verify_slot, &calls, &expected, &output) ==
+          VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_restore_checkpoint_v1(session, 1, checkpoint_read, NULL, &calls, &expected, &output) ==
+          VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_restore_checkpoint_v1(session, 0, checkpoint_read, checkpoint_verify_slot, &calls,
+                                               &expected, &output) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_restore_checkpoint_v1(session, 1, checkpoint_read, checkpoint_verify_slot, &calls,
+                                               NULL, &output) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_restore_checkpoint_v1(session, 1, checkpoint_read, checkpoint_verify_slot, &calls,
+                                               &expected, &output) == VKSPLAT_SESSION_BAD_STATE);
+    CHECK(calls == 0);
+    CHECK(vksplat_session_validate_checkpoint_v1(1, checkpoint_read, checkpoint_verify_slot, &calls, &output) ==
+          VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(calls == 0 && memcmp(before, &output, sizeof(output)) == 0);
     return 0;
 }

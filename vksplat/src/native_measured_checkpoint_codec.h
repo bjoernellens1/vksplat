@@ -16,6 +16,10 @@ struct CheckpointStorageLimit : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+struct CheckpointBoundaryMismatch : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 class CheckpointReader {
 public:
     CheckpointReader(uint64_t bytes, VkSplatCheckpointReadAtV1 callback, void* context);
@@ -53,7 +57,8 @@ uint64_t checkpointPrefixSize(uint64_t live_splats);
 uint64_t checkpointSlotSize(size_t id_bytes, uint32_t width, uint32_t height);
 void writeCheckpointPrefix(CheckpointWriter& writer, const VkSplatMeasuredCheckpointInfoV1& info,
                            const MeasuredMapState& map);
-MeasuredCheckpointPrefix readCheckpointPrefix(CheckpointReader& reader, size_t max_buffer_bytes);
+MeasuredCheckpointPrefix readCheckpointPrefix(CheckpointReader& reader, size_t max_buffer_bytes,
+                                              const VkSplatMeasuredCheckpointInfoV1* expected = nullptr);
 void writeCheckpointSlot(CheckpointWriter& writer, const MeasuredTrainSlotState& slot);
 MeasuredTrainSlotState readCheckpointSlot(CheckpointReader& reader, uint64_t expected_slot, size_t max_buffer_bytes);
 void verifyCheckpointSlots(CheckpointReader& reader, uint64_t count, size_t max_buffer_bytes,

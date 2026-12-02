@@ -1206,11 +1206,33 @@ VkSplatSessionStatus vksplat_session_write_checkpoint_v1(
     }
 }
 
+VkSplatSessionStatus vksplat_session_validate_checkpoint_v1(
+    uint64_t native_bytes, VkSplatCheckpointReadAtV1 read_at, VkSplatCheckpointVerifySlotV1 verify_slot,
+    void* context, VkSplatMeasuredCheckpointInfoV1* out
+) {
+    if (!native_bytes || !read_at || !verify_slot || !aligned(out))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    try {
+        CheckpointReader reader(native_bytes, read_at, context);
+        const auto prefix = readCheckpointPrefix(reader, SIZE_MAX);
+        verifyCheckpointSlots(reader, prefix.info.train_slots, SIZE_MAX, verify_slot, context);
+        *out = prefix.info;
+        return VKSPLAT_SESSION_OK;
+    } catch (const std::invalid_argument&) {
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    } catch (const std::bad_alloc&) {
+        return VKSPLAT_SESSION_OUT_OF_MEMORY;
+    } catch (...) {
+        return VKSPLAT_SESSION_INTERNAL_ERROR;
+    }
+}
+
 VkSplatSessionStatus vksplat_session_restore_checkpoint_v1(
     VkSplatSession* candidate, uint64_t native_bytes, VkSplatCheckpointReadAtV1 read_at,
-    VkSplatCheckpointVerifySlotV1 verify_slot, void* context, VkSplatMeasuredCheckpointInfoV1* out
+    VkSplatCheckpointVerifySlotV1 verify_slot, void* context,
+    const VkSplatMeasuredCheckpointInfoV1* expected, VkSplatMeasuredCheckpointInfoV1* out
 ) {
-    if (!candidate || !native_bytes || !read_at || !verify_slot || !aligned(out))
+    if (!candidate || !native_bytes || !read_at || !verify_slot || !aligned(expected) || !aligned(out))
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
     if (candidate->map_state == VkSplatSession::MapState::Failed)
         return VKSPLAT_SESSION_CHECKPOINT_QUARANTINED;
@@ -1223,12 +1245,13 @@ VkSplatSessionStatus vksplat_session_restore_checkpoint_v1(
         return VKSPLAT_SESSION_BAD_STATE;
 
     try {
+        const auto expected_info = *expected;
         VkPhysicalDeviceProperties2 properties{};
         properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         trainer.readPhysicalDeviceIdentity(properties);
         const size_t max_buffer_bytes = properties.properties.limits.maxStorageBufferRange;
         CheckpointReader reader(native_bytes, read_at, context);
-        const auto prefix = readCheckpointPrefix(reader, max_buffer_bytes);
+        const auto prefix = readCheckpointPrefix(reader, max_buffer_bytes, &expected_info);
         const auto& info = prefix.info;
         float native_basis[16];
         const float native_scene_scale = trainer.get_scene_scale();
@@ -1262,6 +1285,8 @@ VkSplatSessionStatus vksplat_session_restore_checkpoint_v1(
         candidate->requires_full_queue_drain = false;
         candidate->map_state = VkSplatSession::MapState::Seeded;
         return VKSPLAT_SESSION_OK;
+    } catch (const CheckpointBoundaryMismatch&) {
+        return checkpointFailure(*candidate, VKSPLAT_SESSION_BAD_STATE);
     } catch (const CheckpointStorageLimit&) {
         return checkpointFailure(*candidate, VKSPLAT_SESSION_BAD_STATE);
     } catch (const std::invalid_argument&) {

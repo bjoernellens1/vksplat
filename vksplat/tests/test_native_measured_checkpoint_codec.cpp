@@ -4,7 +4,6 @@
 
 #include <cassert>
 #include <cstring>
-#include <limits>
 
 using namespace vksplat::native;
 
@@ -15,6 +14,7 @@ struct IO {
     std::vector<uint8_t> bytes;
     std::vector<uint64_t> checked_slots;
     uint64_t rejected_slot = UINT64_MAX;
+    uint64_t bytes_read = 0;
 };
 
 int32_t writeBytes(void* context, const uint8_t* bytes, uint64_t count) {
@@ -26,10 +26,12 @@ int32_t writeBytes(void* context, const uint8_t* bytes, uint64_t count) {
 
 int32_t readAt(void* context, uint64_t offset, uint8_t* out, uint64_t count) {
     assert(count <= UINT64_C(1048576));
-    const auto& bytes = static_cast<IO*>(context)->bytes;
+    auto& io = *static_cast<IO*>(context);
+    const auto& bytes = io.bytes;
     if (offset > bytes.size() || count > bytes.size() - offset)
         return 1;
     std::memcpy(out, bytes.data() + offset, count);
+    io.bytes_read += count;
     return 0;
 }
 
@@ -48,6 +50,17 @@ void expectInvalid(Read read) {
         read();
         assert(false);
     } catch (const std::invalid_argument&) {}
+}
+
+void checkExpectedBoundaryConflict(IO& io, const VkSplatMeasuredCheckpointInfoV1& conflicting) {
+    io.bytes_read = 0;
+    CheckpointReader reader(io.bytes.size(), readAt, &io);
+    assert(validCheckpointBoundary(conflicting));
+    try {
+        readCheckpointPrefix(reader, kMaxBufferBytes, &conflicting);
+        assert(false);
+    } catch (const CheckpointBoundaryMismatch&) {}
+    assert(io.bytes_read == 192);
 }
 }  // namespace
 
@@ -110,8 +123,28 @@ int main() {
     writeCheckpointSlot(writer, slot);
     assert(writer.position() == info.native_bytes && io.bytes.size() == info.native_bytes);
 
+    VkSplatMeasuredCheckpointInfoV1 validated{};
+    assert(vksplat_session_validate_checkpoint_v1(info.native_bytes, readAt, acceptSlot, &io, &validated) ==
+           VKSPLAT_SESSION_OK);
+    assert(std::memcmp(&info, &validated, sizeof(info)) == 0);
+    assert(io.checked_slots == (std::vector<uint64_t>{0,1}));
+
+    io.checked_slots.clear();
+    auto conflicting = info;
+    ++conflicting.optimizer_step;
+    checkExpectedBoundaryConflict(io, conflicting);
+    conflicting = info;
+    ++conflicting.map_generation;
+    ++conflicting.last_optimized_generation;
+    checkExpectedBoundaryConflict(io, conflicting);
+    conflicting = info;
+    const double other_timestamp = .2;
+    std::memcpy(&conflicting.last_timestamp_bits, &other_timestamp, sizeof(other_timestamp));
+    checkExpectedBoundaryConflict(io, conflicting);
+    assert(io.checked_slots.empty());
+
     CheckpointReader reader(info.native_bytes, readAt, &io);
-    const auto decoded = readCheckpointPrefix(reader, kMaxBufferBytes);
+    const auto decoded = readCheckpointPrefix(reader, kMaxBufferBytes, &info);
     assert(std::memcmp(&info, &decoded.info, sizeof(info)) == 0);
     assert(decoded.map.device == map.device && decoded.map.uids == map.uids);
     const auto slot_offset = reader.position();
@@ -123,6 +156,13 @@ int main() {
     assert(first.rgba == slot.rgba && first.depth_weight == slot.depth_weight);
 
     io.rejected_slot = 1;
+    io.checked_slots.clear();
+    std::memset(&validated, 0x5a, sizeof(validated));
+    const auto untouched = validated;
+    assert(vksplat_session_validate_checkpoint_v1(info.native_bytes, readAt, acceptSlot, &io, &validated) ==
+           VKSPLAT_SESSION_INVALID_ARGUMENT);
+    assert(std::memcmp(&validated, &untouched, sizeof(validated)) == 0);
+    assert(io.checked_slots == (std::vector<uint64_t>{0}));
     io.checked_slots.clear();
     reader.seek(slot_offset);
     expectInvalid([&] { verifyCheckpointSlots(reader, decoded.info.train_slots, kMaxBufferBytes, acceptSlot, &io); });
@@ -148,6 +188,11 @@ int main() {
     } catch (const CheckpointStorageLimit&) {}
 
     io.bytes.pop_back();
+    io.checked_slots.clear();
+    assert(vksplat_session_validate_checkpoint_v1(info.native_bytes, readAt, acceptSlot, &io, &validated) ==
+           VKSPLAT_SESSION_INVALID_ARGUMENT);
+    assert(std::memcmp(&validated, &untouched, sizeof(validated)) == 0);
+    assert(io.checked_slots == (std::vector<uint64_t>{0}));
     io.checked_slots.clear();
     reader.seek(slot_offset);
     expectInvalid([&] { verifyCheckpointSlots(reader, decoded.info.train_slots, kMaxBufferBytes, acceptSlot, &io); });

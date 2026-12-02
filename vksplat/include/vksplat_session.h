@@ -429,10 +429,12 @@ typedef struct VkSplatMeasuredCheckpointInfoV1 {
 
 /* Checkpoint callbacks return zero on success and must not re-enter the session.
  * Reads and writes request at most 1 MiB per callback. The reader must supply
- * stable, authenticated bytes on both passes. The verifier is called once per
- * slot in order during typed preflight, before restore uploads any state.
- * Restore takes a fresh unpublished, muted seed candidate. Failures leave the
- * output descriptor untouched. Release a CHECKPOINT_QUARANTINED candidate. */
+ * stable, authenticated bytes across validation and restore. The verifier is
+ * called once per slot in order in each preflight. Validation requires no
+ * session or Vulkan. Restore takes a fresh unpublished, muted seed candidate
+ * and requires an exact match to the caller's expected boundary before any
+ * uploads. An incompatible boundary fails with BAD_STATE. Failed calls leave
+ * the output descriptor untouched. Release any CHECKPOINT_QUARANTINED session. */
 VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_checkpoint_info_v1(
     VkSplatSession *session, uint64_t expected_generation, uint32_t expected_optimizer_step,
     VkSplatMeasuredCheckpointInfoV1 *out
@@ -441,9 +443,14 @@ VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_write_checkpoint_v1(
     VkSplatSession *session, uint64_t expected_generation, uint32_t expected_optimizer_step,
     VkSplatCheckpointWriteV1 write, void* context
 );
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_validate_checkpoint_v1(
+    uint64_t native_bytes, VkSplatCheckpointReadAtV1 read_at, VkSplatCheckpointVerifySlotV1 verify_slot,
+    void* context, VkSplatMeasuredCheckpointInfoV1 *out
+);
 VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_restore_checkpoint_v1(
     VkSplatSession *candidate, uint64_t native_bytes, VkSplatCheckpointReadAtV1 read_at,
-    VkSplatCheckpointVerifySlotV1 verify_slot, void* context, VkSplatMeasuredCheckpointInfoV1 *out
+    VkSplatCheckpointVerifySlotV1 verify_slot, void* context,
+    const VkSplatMeasuredCheckpointInfoV1 *expected, VkSplatMeasuredCheckpointInfoV1 *out
 );
 
 #ifdef __cplusplus

@@ -226,7 +226,8 @@ if(VKSPLAT_BUILD_NATIVE_ABI)
         add_test(NAME native_measured_slot_transfer_cpu COMMAND test_native_measured_slot_transfer)
         add_executable(test_native_measured_checkpoint_codec tests/test_native_measured_checkpoint_codec.cpp
             $<TARGET_OBJECTS:vksplat_native_core>)
-        target_link_libraries(test_native_measured_checkpoint_codec PRIVATE Vulkan::Vulkan glm::glm Threads::Threads)
+        target_link_libraries(test_native_measured_checkpoint_codec PRIVATE
+            vksplat_native_session Vulkan::Vulkan glm::glm Threads::Threads)
         target_compile_definitions(test_native_measured_checkpoint_codec PRIVATE ${VKSPLAT_PLATFORM})
         target_include_directories(test_native_measured_checkpoint_codec PRIVATE src include)
         add_test(NAME native_measured_checkpoint_codec_cpu COMMAND test_native_measured_checkpoint_codec)

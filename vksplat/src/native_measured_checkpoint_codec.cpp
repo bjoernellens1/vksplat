@@ -127,7 +127,8 @@ void writeCheckpointPrefix(CheckpointWriter& writer, const VkSplatMeasuredCheckp
         writer.write(bytes.data(), bytes.size());
 }
 
-MeasuredCheckpointPrefix readCheckpointPrefix(CheckpointReader& reader, size_t max_buffer_bytes) {
+MeasuredCheckpointPrefix readCheckpointPrefix(CheckpointReader& reader, size_t max_buffer_bytes,
+                                              const VkSplatMeasuredCheckpointInfoV1* expected) {
     WirePrefix wire{};
     reader.read(&wire, sizeof(wire));
     const auto& info = wire.info;
@@ -136,6 +137,8 @@ MeasuredCheckpointPrefix readCheckpointPrefix(CheckpointReader& reader, size_t m
     const uint64_t prefix_bytes = checkpointPrefixSize(info.live_splats);
     if (prefix_bytes > info.native_bytes || info.train_slots > (info.native_bytes - prefix_bytes) / (sizeof(WireSlot) + 13))
         throw std::invalid_argument("Native checkpoint payload extents are truncated");
+    if (expected && std::memcmp(&info, expected, sizeof(info)) != 0)
+        throw CheckpointBoundaryMismatch("Native checkpoint boundary differs from the authorized state");
     const auto sizes = measuredMapByteSizes(info.live_splats);
     if (*std::max_element(sizes.begin(), sizes.end()) > max_buffer_bytes)
         throw CheckpointStorageLimit("Native checkpoint map exceeds the device storage limit");
