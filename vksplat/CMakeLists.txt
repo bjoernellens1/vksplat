@@ -45,6 +45,7 @@ set(SOURCES
     src/gs_pipeline.cpp
     src/gs_renderer.cpp
     src/gs_trainer.cpp
+    src/gs_training.cpp
     src/perf_timer.cpp
     src/ago/spatial/dirty_tracking.cpp
     src/ago/core/admission_control.cpp
@@ -61,6 +62,7 @@ set(HEADERS
     src/gs_pipeline.h
     src/gs_renderer.h
     src/gs_trainer.h
+    src/gs_training.h
     src/perf_timer.h
     src/shader_inputs.h
     src/ago/core/action_protocol.h
@@ -159,6 +161,10 @@ if(VKSPLAT_BUILD_NATIVE_ABI)
 
     include(CTest)
     if(BUILD_TESTING)
+        add_library(test_native_training_owner OBJECT tests/test_native_training_owner.cpp)
+        target_include_directories(test_native_training_owner PRIVATE src)
+        target_compile_definitions(test_native_training_owner PRIVATE ${VKSPLAT_PLATFORM})
+        target_link_libraries(test_native_training_owner PRIVATE Vulkan::Vulkan glm::glm)
         add_executable(test_native_session tests/test_native_session.c)
         target_link_libraries(test_native_session PRIVATE vksplat_native_session)
         add_test(NAME native_session_cpu COMMAND test_native_session)
