@@ -4652,10 +4652,10 @@ PYBIND11_MODULE(vksplat, m) {
              py::arg("delta_logit") = 2.5f, py::arg("min_opacity") = 1e-4f,
              py::arg("reset_moments") = true, py::arg("respect_protected_states") = true)
         .def("read_c7b_opacity_bits_by_uid", &VkSplat::read_c7b_opacity_bits_by_uid,
-             "Read settled opacity bits for one UID in the exact IMAGINED group and generation",
+             "Read settled opacity bits for one eligible UID in the exact IMAGINED group and generation",
              py::arg("uid"), py::arg("expected_generation"), py::arg("expected_group"))
         .def("checked_c7b_decay_opacity_by_uid", &VkSplat::checked_c7b_decay_opacity_by_uid,
-             "Apply fixed C7b decay to one caller-authorized UID and verify its device opacity and Adam lanes",
+             "Recheck the resident role and verify fixed C7b decay and Adam settlement for one caller-authorized UID",
              py::arg("uid"), py::arg("expected_generation"), py::arg("expected_group"), py::arg("expected_opacity_bits"))
         .def("supports_imagined_protection", [](VkSplat&) { return true; }, "True when the optimizer and MCMC kernels keep IMAGINED (state 1) group geometry/opacity frozen")
         .def("set_sparse_backward", &VkSplat::set_sparse_backward,

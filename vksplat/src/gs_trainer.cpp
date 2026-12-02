@@ -5833,11 +5833,13 @@ VulkanGSTrainer::CheckedC7bReceipt VulkanGSTrainer::checked_c7b_opacity_by_uid(
     const auto covers = [](const auto& buffer, size_t count) {
         return buffer.deviceBuffer.buffer != VK_NULL_HANDLE && buffer.deviceSize() >= count;
     };
+    // Only a resident LEGACY_GROUP word inherits the group role. A missing
+    // per-splat word cannot establish that the row is safe to edit.
     if (row > std::numeric_limits<uint32_t>::max() || !covers(buffers.group_ids, row + 1) ||
-        !covers(buffers.group_state, group + 1) || !covers(buffers.scales_opacs, 4 * (row + 1)))
+        !covers(buffers.group_state, group + 1) || !covers(buffers.splat_state, row + 1) ||
+        !covers(buffers.scales_opacs, 4 * (row + 1)))
         return receipt;
-    if (expected_opacity_bits &&
-        (!covers(buffers.splat_state, row + 1) || !covers(buffers.g_scales_opacs, 8 * (row + 1))))
+    if (expected_opacity_bits && !covers(buffers.g_scales_opacs, 8 * (row + 1)))
         return receipt;
 
     const auto bits = [](float value) {
@@ -5867,6 +5869,14 @@ VulkanGSTrainer::CheckedC7bReceipt VulkanGSTrainer::checked_c7b_opacity_by_uid(
         uint32_t group_state = 0;
         read(buffers.group_state, group, group_state);
         if (group_state != 1u) // IMAGINED
+            return receipt;
+        uint32_t raw_state = 0;
+        read(buffers.splat_state, row, raw_state);
+        // Match Slang's splat_base_state and is_splat_frozen_invisible.
+        constexpr uint32_t legacy_group = 0xFFFFFFFFu;
+        constexpr uint32_t base_state_mask = 0xFFFFu;
+        constexpr uint32_t frozen_invisible = 0x00040000u;
+        if (raw_state != legacy_group && (raw_state & (base_state_mask | frozen_invisible)) != 0u)
             return receipt;
 
         std::array<float, 4> before{};
