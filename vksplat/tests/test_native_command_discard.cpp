@@ -199,6 +199,43 @@ int testStrictTrainingFaults() {
     return 0;
 }
 
+int testStrictOrderedFallback() {
+    VulkanGSTraining owner{};
+    try {
+        owner.trainer.initialize({}, 0, true);
+        CHECK(false && "Mock initialization must fail");
+    } catch (const std::runtime_error& original) {
+        CHECK(std::string_view(original.what()) == "Failed to create instance");
+    }
+
+    owner.config.external_strategy_mode = false;
+    owner.persplat_probe_mode_ = VulkanGSTraining::PerSplatProbeMode::Windowed;
+    owner.persplat_probe_max_windows_ = DeterministicBackward::kMaxWindows;
+    owner.persplat_probe_scratch_budget_ = DeterministicBackward::kMaxWindowScratchBytes;
+    owner.uniforms.grid_width = 1;
+    owner.uniforms.grid_height = 1;
+    owner.buffers.num_splats = 1;
+    owner.buffers.num_indices = 1;
+    const unsigned before_submits = submits;
+    const unsigned before_discards = discards;
+    const auto backward = PerfTimer::work_counters.backward_dispatches;
+    try {
+        owner.backward_optimize(1, false, true);
+        CHECK(false && "Checked ordered fallback must exit before optimizer dispatch");
+    } catch (const std::runtime_error& original) {
+        if (std::string_view(original.what()) != "unsupported_raster_controls")
+            std::fprintf(stderr, "Unexpected ordered fallback failure: %s\n", original.what());
+        CHECK(std::string_view(original.what()) == "unsupported_raster_controls");
+    }
+    const auto& receipt = owner.trainer.perSplatProbeReceipt();
+    CHECK(std::string_view(receipt.status) == "rejected");
+    CHECK(receipt.fallback && std::string_view(receipt.fallback) == "unsupported_raster_controls");
+    CHECK(PerfTimer::work_counters.backward_dispatches == backward);
+    CHECK(submits == before_submits && discards == before_discards + 1);
+    CHECK(!owner.trainer.isCommandBatchInProgress());
+    return 0;
+}
+
 int main() {
     TestPipeline<VulkanGSPipeline> pipeline;
     try {
@@ -273,5 +310,6 @@ int main() {
     barriers_before_copy = 0;
     readback.downloadDeviceSlice(source, 0, &result, sizeof(result));
     CHECK(barriers_before_copy == 2);
-    return testStrictTrainingFaults();
+    CHECK(testStrictTrainingFaults() == 0);
+    return testStrictOrderedFallback();
 }

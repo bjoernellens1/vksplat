@@ -897,6 +897,10 @@ void VulkanGSRenderer::executePerSplatBackwardProbe(const VulkanGSRendererUnifor
         }
     }
     if (receipt.fallback) {
+        if (deterministic && requiresStrictResults()) {
+            receipt.status = "rejected";
+            throw std::runtime_error(receipt.fallback);
+        }
         executeRasterizeBackward(uniforms, buffers, depth);
         receipt.status = "fallback";
         return;
