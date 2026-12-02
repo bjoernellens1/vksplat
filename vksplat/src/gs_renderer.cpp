@@ -1576,7 +1576,9 @@ float VulkanGSRenderer::readBatchLossL1() {
     range.memory = loss_host_memory_;
     range.offset = 0;
     range.size = VK_WHOLE_SIZE;
-    vkInvalidateMappedMemoryRanges(device, 1, &range);
+    const VkResult invalidated = vkInvalidateMappedMemoryRanges(device, 1, &range);
+    if (requiresStrictResults() && invalidated != VK_SUCCESS)
+        throw std::runtime_error("Failed to invalidate optimizer loss readback memory");
     std::atomic_thread_fence(std::memory_order_seq_cst);
 
     const uint32_t w = last_loss_width_;
@@ -1596,11 +1598,14 @@ float VulkanGSRenderer::readBatchLossL1() {
             const uint32_t bits = loss_host_ptr_[ty * gw + tx];
             float tile_l1 = 0.0f;
             std::memcpy(&tile_l1, &bits, sizeof(float));
-            if (std::isfinite(tile_l1)) {
-                const double pix = static_cast<double>(tw) * static_cast<double>(th);
-                weighted_sum += static_cast<double>(tile_l1) * pix;
-                total_pixels += pix;
+            if (!std::isfinite(tile_l1)) {
+                if (requiresStrictResults())
+                    throw std::runtime_error("Optimizer loss readback contains a nonfinite tile");
+                continue;
             }
+            const double pix = static_cast<double>(tw) * static_cast<double>(th);
+            weighted_sum += static_cast<double>(tile_l1) * pix;
+            total_pixels += pix;
         }
     }
     if (total_pixels <= 0.0) {

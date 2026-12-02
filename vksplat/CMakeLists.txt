@@ -196,6 +196,14 @@ if(VKSPLAT_BUILD_NATIVE_ABI)
             add_test(NAME native_command_discard_cpu COMMAND test_native_command_discard)
             set_tests_properties(native_command_discard_cpu PROPERTIES
                 ENVIRONMENT "VK_DRIVER_FILES=/dev/null;VK_ICD_FILENAMES=/dev/null")
+            add_executable(test_native_loss_readback tests/test_native_loss_readback.cpp
+                $<TARGET_OBJECTS:vksplat_native_core>)
+            target_link_libraries(test_native_loss_readback PRIVATE Vulkan::Vulkan glm::glm Threads::Threads)
+            target_compile_definitions(test_native_loss_readback PRIVATE ${VKSPLAT_PLATFORM})
+            target_include_directories(test_native_loss_readback PRIVATE src)
+            add_test(NAME native_loss_readback_cpu COMMAND test_native_loss_readback)
+            set_tests_properties(native_loss_readback_cpu PROPERTIES
+                ENVIRONMENT "VK_DRIVER_FILES=/dev/null;VK_ICD_FILENAMES=/dev/null")
             add_executable(test_native_device_rollback tests/test_native_device_init.c tests/mock_device_init_failure.c)
             target_link_libraries(test_native_device_rollback PRIVATE vksplat_native_session Vulkan::Vulkan)
             target_compile_definitions(test_native_device_rollback PRIVATE VKSPLAT_TEST_MOCK_VULKAN)
