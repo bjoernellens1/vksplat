@@ -652,13 +652,15 @@ VkSplatSessionStatus vksplat_session_optimize_measured_v1(
         training.persplat_probe_scratch_budget_ = windowed ? DeterministicBackward::kMaxWindowScratchBytes : 0;
         training.persplat_probe_allow_legacy_group_freeze_ = windowed;
 
-        VulkanGSPipeline::SubmissionProbe submissions(trainer, true);
+        // Windowed training already owns the step's submission probe.
+        VulkanGSPipeline::SubmissionProbe submissions(trainer, !windowed);
         const auto before = PerfTimer::work_counters;
         const auto loss = training.train_step_sync(static_cast<size_t>(input->train_slot),
                                                    static_cast<int>(input->optimizer_step), true);
         const auto after = PerfTimer::work_counters;
         const auto& probe = trainer.perSplatProbeReceipt();
-        if (!submissions.count || !std::isfinite(loss) || trainer.get_map_generation() != generation ||
+        const uint64_t submission_count = windowed ? training.persplat_probe_submissions_ : submissions.count;
+        if (!submission_count || !std::isfinite(loss) || trainer.get_map_generation() != generation ||
             trainer.get_splat_uids() != initial_uids || training.buffers.num_splats != initial_uids.size() ||
             after.forward_passes - before.forward_passes != 1 ||
             after.backward_dispatches == before.backward_dispatches || !after.tile_intersections_last ||
@@ -666,7 +668,7 @@ VkSplatSessionStatus vksplat_session_optimize_measured_v1(
                           std::strcmp(probe.status, "deterministic") != 0)))
             return VKSPLAT_SESSION_VULKAN_ERROR;
 
-        *out = {input->train_slot, generation, initial_uids.size(), submissions.count,
+        *out = {input->train_slot, generation, initial_uids.size(), submission_count,
                 after.forward_passes - before.forward_passes, after.backward_dispatches - before.backward_dispatches,
                 after.backward_tiles_dispatched - before.backward_tiles_dispatched, after.tile_intersections_last,
                 input->optimizer_step, input->backward_mode, loss};
