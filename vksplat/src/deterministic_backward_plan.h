@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
 
 namespace DeterministicBackward {
@@ -17,6 +18,8 @@ constexpr size_t kMaxExtendedWindows = 48;
 constexpr size_t kExtendedWindowsPerBatch = 8;
 constexpr size_t kMaxExtendedIntersections = 491520;
 constexpr size_t kMaxExtendedRows = 6016;
+constexpr size_t kExtendedWidth = 960;
+constexpr size_t kExtendedHeight = 720;
 constexpr size_t kExtendedTiles = 2700;
 constexpr size_t kMinExtendedWindowCapacity = 16255;
 constexpr size_t kMaxWindowScratchBytes = 872448;
@@ -83,8 +86,16 @@ struct WindowPlan {
     std::vector<TileWindow> windows;
 };
 
-inline constexpr size_t windowLimit(bool extended) {
-    return extended ? kMaxExtendedWindows : kMaxWindows;
+enum class WindowLayout { Standard, Extended, Streaming };
+
+struct CapacityError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+inline constexpr size_t windowLimit(WindowLayout layout) {
+    if (layout == WindowLayout::Streaming)
+        return kExtendedTiles;
+    return layout == WindowLayout::Extended ? kMaxExtendedWindows : kMaxWindows;
 }
 
 inline constexpr size_t windowChunkSize(size_t remaining, bool extended) {
@@ -93,19 +104,59 @@ inline constexpr size_t windowChunkSize(size_t remaining, bool extended) {
 
 inline const char* extendedLayoutFallback(size_t width, size_t height, size_t rows, size_t tiles,
                                           size_t intersections) {
-    if (width != 960 || height != 720 || tiles != kExtendedTiles)
+    if (width != kExtendedWidth || height != kExtendedHeight || tiles != kExtendedTiles)
         return "unsupported_extended_grid";
     if (rows > kMaxExtendedRows || intersections > kMaxExtendedIntersections)
         return "extended_extent_limit";
     return nullptr;
 }
 
-constexpr size_t kMaxExtendedLayoutBytes = sizeof(int32_t) * (kExtendedTiles + 1 + kMaxIntersections) +
-    sizeof(uint32_t) * kMaxExtendedRows + sizeof(TileWindow) * kMaxExtendedWindows;
+inline const char* streamingLayoutFallback(size_t width, size_t height, size_t rows, size_t tiles) {
+    if (width != kExtendedWidth || height != kExtendedHeight || tiles != kExtendedTiles)
+        return "unsupported_extended_grid";
+    if (rows > kMaxRows)
+        return "row_cap";
+    return nullptr;
+}
+
+inline constexpr size_t rasterKeyReserve(size_t intersections, size_t rows) {
+    return std::max(intersections + (intersections >> 1), rows * 16);
+}
+
+inline const char* streamingRasterFallback(size_t intersections, size_t rows, size_t key_bytes,
+                                           size_t tiles, size_t max_groups, size_t max_storage_range,
+                                           size_t retained_range, bool reserve_keys) {
+    // Each projected Gaussian can contribute at most one intersection per tile.
+    // The global prefix table uses a signed 32-bit count.
+    static_assert(kMaxRows * kExtendedTiles < INT32_MAX);
+    if (rows > kMaxRows || tiles != kExtendedTiles || intersections > rows * tiles)
+        return "invalid_intersection_count";
+    if (intersections > tiles * kMaxIntersections)
+        return "window_count_limit";
+    const size_t parts = (intersections + kRadixPartition - 1) / kRadixPartition;
+    const size_t range_groups = intersections / 256 + 1;
+    if (std::max(parts, range_groups) > max_groups)
+        return "raster_dispatch_limit";
+    // Both sort keys are at least as wide as the int32 row entries.
+    const size_t extent = reserve_keys ? rasterKeyReserve(intersections, rows) : intersections;
+    const size_t histogram_words = ((extent + kRadixPartition - 1) / kRadixPartition) * kRadix;
+    if (retained_range > max_storage_range || extent > max_storage_range / key_bytes ||
+        histogram_words > max_storage_range / sizeof(uint32_t))
+        return "raster_storage_range";
+    return nullptr;
+}
+
+inline constexpr size_t layoutBytes(size_t rows, size_t windows) {
+    return sizeof(int32_t) * (kExtendedTiles + 1 + kMaxIntersections) +
+        sizeof(uint32_t) * rows + sizeof(TileWindow) * windows;
+}
+
+constexpr size_t kMaxExtendedLayoutBytes = layoutBytes(kMaxExtendedRows, kMaxExtendedWindows);
+constexpr size_t kMaxStreamingLayoutBytes = layoutBytes(kMaxRows, kExtendedTiles);
 
 inline WindowPlan partitionTiles(const std::vector<int32_t>& offsets, size_t intersections,
-                                 size_t capacity, size_t max_windows, bool extended = false) {
-    if (capacity == 0 || capacity > kMaxIntersections || max_windows == 0 || max_windows > windowLimit(extended))
+                                 size_t capacity, size_t max_windows, WindowLayout layout = WindowLayout::Standard) {
+    if (capacity == 0 || capacity > kMaxIntersections || max_windows == 0 || max_windows > windowLimit(layout))
         return {"invalid_window_limit", {}};
     if (intersections == 0)
         return {"empty_raster", {}};
@@ -114,7 +165,7 @@ inline WindowPlan partitionTiles(const std::vector<int32_t>& offsets, size_t int
         return {"invalid_tile_ranges", {}};
 
     WindowPlan result{nullptr, {}};
-    if (extended)
+    if (layout != WindowLayout::Standard)
         result.windows.reserve(max_windows);
     uint32_t tile_begin = 0;
     const auto append = [&](uint32_t tile_end) {

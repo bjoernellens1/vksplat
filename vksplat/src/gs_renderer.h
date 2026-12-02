@@ -96,7 +96,9 @@ public:
                                     VulkanGSPipelineBuffers& buffers, const _VulkanBuffer* depth,
                                     bool deterministic, bool external_strategy,
                                     size_t max_windows = 0, size_t scratch_budget = 0,
-                                    bool extended_windows = false, bool allow_legacy_group_freeze = false);
+                                    DeterministicBackward::WindowLayout layout = DeterministicBackward::WindowLayout::Standard,
+                                    bool allow_legacy_group_freeze = false);
+    void checkStreamingRasterCapacity(const VulkanGSPipelineBuffers& buffers, size_t tiles) const;
     bool supportsPerSplatProbeControls(const VulkanGSRendererUniforms& uniforms,
                                       const VulkanGSPipelineBuffers& buffers, bool external_strategy,
                                       bool allow_legacy_group_freeze) const;
@@ -177,7 +179,8 @@ private:
     Buffer<float> backward_partials_;
     _VulkanBuffer backward_window_count_;
     std::array<_VulkanBuffer*, 8> backwardProbeScratch();
-    DeterministicBackward::WindowPlan validateExtendedWindowLayout(VulkanGSPipelineBuffers& buffers, size_t max_windows);
+    DeterministicBackward::WindowPlan validateWindowLayout(VulkanGSPipelineBuffers& buffers, size_t max_windows,
+                                                          DeterministicBackward::WindowLayout layout);
     void executePerSplatGather(const VulkanGSRendererUniforms& uniforms, VulkanGSPipelineBuffers& buffers,
                               const DeterministicBackward::Plan& plan,
                               const DeterministicBackward::TileWindow* window = nullptr);

@@ -812,7 +812,9 @@ public:
         const bool extended = mode == "windowed_extended";
         const bool windowed = mode == "windowed" || extended;
         if (windowed) {
-            if (max_windows == 0 || max_windows > DeterministicBackward::windowLimit(extended) ||
+            using Layout = DeterministicBackward::WindowLayout;
+            const auto layout = extended ? Layout::Extended : Layout::Standard;
+            if (max_windows == 0 || max_windows > DeterministicBackward::windowLimit(layout) ||
                 scratch_budget_bytes == 0 || scratch_budget_bytes > DeterministicBackward::kMaxWindowScratchBytes)
                 throw std::invalid_argument("PerSplat window count and scratch budget exceed supported limits");
             persplat_probe_mode_ = extended ? PerSplatProbeMode::ExtendedWindowed : PerSplatProbeMode::Windowed;

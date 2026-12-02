@@ -13,7 +13,7 @@ public:
     bool isect_capacity_forced = false;  // test hook: skip the proactive capacity growth once
     size_t last_isects = 0;  // intersection count of the last gated step (sizes the next batch)
     const _VulkanBuffer* current_train_depth_buf = nullptr;  // active frame's depth+weight GPU buffer when D1 depth loss is enabled
-    enum class PerSplatProbeMode { Off, Legacy, Deterministic, Windowed, ExtendedWindowed };
+    enum class PerSplatProbeMode { Off, Legacy, Deterministic, Windowed, ExtendedWindowed, StreamingWindowed };
     PerSplatProbeMode persplat_probe_mode_ = PerSplatProbeMode::Off;
     size_t persplat_probe_max_windows_ = 0;
     size_t persplat_probe_scratch_budget_ = 0;
@@ -27,6 +27,7 @@ public:
     uint64_t persplat_probe_timestamp_queries_ = 0;
     uint32_t persplat_probe_peak_timestamp_queries_ = 0;
     size_t persplat_probe_slot_ = 0;
+    DeterministicBackward::WindowLayout persplatProbeWindowLayout() const;
 
     void projection_forward(bool profile_counters = false);
     void process_tiles();

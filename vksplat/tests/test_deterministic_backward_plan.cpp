@@ -1,4 +1,6 @@
 // CPU-only: c++ -std=c++17 -Wall -Wextra -Werror this_file.cpp -o /tmp/test_backward_plan
+#undef NDEBUG
+
 #include "../src/deterministic_backward_plan.h"
 
 #include <cassert>
@@ -75,7 +77,7 @@ int main() {
     }
     high_offsets.resize(2701, high_offsets.back());
     assert(strcmp(partitionTiles(high_offsets, 491520, 16255, 9).fallback, "window_count_limit") == 0);
-    const auto high = partitionTiles(high_offsets, 491520, 16255, 48, true);
+    const auto high = partitionTiles(high_offsets, 491520, 16255, 48, WindowLayout::Extended);
     assert(!high.fallback && high.windows.size() == 48);
     assert(kMaxExtendedLayoutBytes == 101172);
     std::vector<uint32_t> high_tags(6016);
@@ -90,9 +92,46 @@ int main() {
         intersection_end += w.num_intersections;
     }
     assert(tile_end == 2700 && intersection_end == 491520);
-    assert(strcmp(partitionTiles(high_offsets, 491520, 16255, 47, true).fallback, "window_count_limit") == 0);
-    assert(strcmp(partitionTiles(high_offsets, 491520, 16255, 49, true).fallback, "invalid_window_limit") == 0);
+    assert(strcmp(partitionTiles(high_offsets, 491520, 16255, 47, WindowLayout::Extended).fallback, "window_count_limit") == 0);
+    assert(strcmp(partitionTiles(high_offsets, 491520, 16255, 49, WindowLayout::Extended).fallback, "invalid_window_limit") == 0);
     assert(strcmp(partitionTiles(high_offsets, 491520, 16255, 10).fallback, "invalid_window_limit") == 0);
+
+    // A longer fixed grid must reuse an unchanged 8-window batch and reject the
+    // earlier 48-window cap even though each individual tile still fits.
+    std::vector<int32_t> streaming_offsets{0};
+    for (size_t tile = 0; tile < kExtendedTiles; ++tile)
+        streaming_offsets.push_back(streaming_offsets.back() + (tile < 60 ? 10000 : 0));
+    const size_t streaming_intersections = streaming_offsets.back();
+    using Layout = WindowLayout;
+    for (size_t rows : {16 + 100 * 500, 16 + 300 * 500}) {
+        assert(!streamingLayoutFallback(960, 720, rows, kExtendedTiles));
+        const auto capacity = windowCapacity(rows, kMaxWindowScratchBytes, [](size_t bytes) { return bytes; });
+        assert(capacity >= 10000 && capacity <= kMaxIntersections);
+        assert(!streamingRasterFallback(streaming_intersections, rows, sizeof(uint32_t),
+                                        kExtendedTiles, 65535, 1u << 27, 0, true));
+        const auto long_plan = partitionTiles(streaming_offsets, streaming_intersections,
+                                              capacity, windowLimit(Layout::Streaming), Layout::Streaming);
+        assert(!long_plan.fallback && long_plan.windows.size() == 60);
+        assert(long_plan.windows.back().first_tile + long_plan.windows.back().num_tiles == kExtendedTiles);
+        assert(long_plan.windows.back().first_intersection +
+               long_plan.windows.back().num_intersections == streaming_intersections);
+        assert(windowChunkSize(long_plan.windows.size(), true) == 8);
+        assert(strcmp(partitionTiles(streaming_offsets, streaming_intersections, capacity, 48, WindowLayout::Extended).fallback,
+                      "window_count_limit") == 0);
+        assert(strcmp(partitionTiles(streaming_offsets, streaming_intersections, 9999,
+                                     windowLimit(Layout::Streaming), Layout::Streaming).fallback,
+                      "tile_exceeds_window_limit") == 0);
+    }
+    assert(strcmp(streamingLayoutFallback(960, 720, kMaxRows + 1, kExtendedTiles), "row_cap") == 0);
+    assert(strcmp(streamingLayoutFallback(256, 192, 500, 192), "unsupported_extended_grid") == 0);
+    assert(strcmp(streamingRasterFallback(SIZE_MAX, 50016, 4, kExtendedTiles, 65535, 1u << 27, 0, true),
+                  "invalid_intersection_count") == 0);
+    assert(strcmp(streamingRasterFallback(600000, 50016, 4, kExtendedTiles, 2343, 1u << 27, 0, true),
+                  "raster_dispatch_limit") == 0);
+    assert(strcmp(streamingRasterFallback(600000, 50016, 4, kExtendedTiles, 65535, 3000000, 0, true),
+                  "raster_storage_range") == 0);
+    assert(strcmp(streamingRasterFallback(600000, 50016, 4, kExtendedTiles, 65535, 1u << 27,
+                                          (1u << 27) + 1, false), "raster_storage_range") == 0);
 
     const std::vector<int32_t> two_offsets{0, 0, 2, 2, 3, 5, 5};
     std::vector<uint32_t> row_tags(3);

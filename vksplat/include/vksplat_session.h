@@ -30,6 +30,7 @@ enum {
     VKSPLAT_SESSION_BAD_STATE = 6,
     VKSPLAT_SESSION_STALE_GENERATION = 7,
     VKSPLAT_SESSION_BOOTSTRAP_ERROR = 8,
+    VKSPLAT_SESSION_CAPACITY_EXCEEDED = 9,
 };
 
 VKSPLAT_SESSION_API uint32_t vksplat_session_abi_version(void);
@@ -283,6 +284,7 @@ enum {
     VKSPLAT_MEASURED_OPTIMIZER_CONCURRENT = 0,
     VKSPLAT_MEASURED_OPTIMIZER_WINDOWED = 1,
     VKSPLAT_MEASURED_OPTIMIZER_EXTENDED_WINDOWED = 2,
+    VKSPLAT_MEASURED_OPTIMIZER_STREAMING_WINDOWED = 3,
 };
 
 typedef struct VkSplatMeasuredOptimizeV1 {
@@ -308,10 +310,14 @@ typedef struct VkSplatMeasuredOptimizeReceiptV1 {
 
 /* Runs one explicit synchronous RGB optimization step on the latest measured
  * append. Steps start at 1 and advance only after success, with at most one
- * step per appended slot. Both windowed modes require a completed deterministic
- * backward receipt. Extended windowed mode uses the bounded 960x720 schedule
- * without legacy group freeze. A failure during native work quarantines the
- * session and leaves the output unchanged. */
+ * step per appended slot. Windowed modes require a completed deterministic
+ * backward receipt. Extended and streaming modes use 960x720 and require no
+ * legacy group freeze. Select concurrent or standard windowed mode for other
+ * resolutions. Streaming mode supports up to 262144 live rows and
+ * 2700 whole-tile windows in batches of at most 8, subject to device limits and
+ * the fixed backward scratch budget. A capacity rejection returns
+ * CAPACITY_EXCEEDED. A failure during native work quarantines the session and
+ * leaves the output unchanged. */
 VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_optimize_measured_v1(
     VkSplatSession *session, const VkSplatMeasuredOptimizeV1 *input, VkSplatMeasuredOptimizeReceiptV1 *out
 );

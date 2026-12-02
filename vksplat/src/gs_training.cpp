@@ -80,6 +80,13 @@ void VulkanGSTraining::rasterize_forward() {
     }
 }
 
+DeterministicBackward::WindowLayout VulkanGSTraining::persplatProbeWindowLayout() const {
+    using Layout = DeterministicBackward::WindowLayout;
+    if (persplat_probe_mode_ == PerSplatProbeMode::StreamingWindowed)
+        return Layout::Streaming;
+    return persplat_probe_mode_ == PerSplatProbeMode::ExtendedWindowed ? Layout::Extended : Layout::Standard;
+}
+
 void VulkanGSTraining::rasterize_backward(bool probe) {
     set_freeze_flags();
     try {
@@ -89,8 +96,7 @@ void VulkanGSTraining::rasterize_backward(bool probe) {
             trainer.executePerSplatBackwardProbe(uniforms, buffers, current_train_depth_buf,
                 persplat_probe_mode_ != PerSplatProbeMode::Legacy, config.external_strategy_mode,
                 persplat_probe_max_windows_, persplat_probe_scratch_budget_,
-                persplat_probe_mode_ == PerSplatProbeMode::ExtendedWindowed,
-                persplat_probe_allow_legacy_group_freeze_);
+                persplatProbeWindowLayout(), persplat_probe_allow_legacy_group_freeze_);
         } else {
             trainer.executeRasterizeBackward(uniforms, buffers, current_train_depth_buf);
         }
@@ -300,8 +306,10 @@ void VulkanGSTraining::begin_step(size_t train_idx, int step) {
 // command batch: the intersection count is read back mid-forward (one extra fence per step).
 float VulkanGSTraining::train_step_sync(size_t train_idx, int step, bool measure_loss) {
     const bool probe = persplat_probe_mode_ != PerSplatProbeMode::Off;
+    using Layout = DeterministicBackward::WindowLayout;
+    const auto layout = persplatProbeWindowLayout();
     VulkanGSPipeline::SubmissionProbe submissions(
-        trainer, probe, persplat_probe_mode_ == PerSplatProbeMode::ExtendedWindowed);
+        trainer, probe, layout != Layout::Standard);
     const auto fences_before = probe ? PerfTimer::work_counters.fence_waits_total : 0;
     if (probe)
         persplat_probe_completed_ = false;
@@ -325,6 +333,8 @@ float VulkanGSTraining::train_step_sync(size_t train_idx, int step, bool measure
         } catch (const std::runtime_error& err) {
             handleTrainingError(trainer, err, "executeCalculateIndexBufferOffset");
         }
+        if (layout == Layout::Streaming)
+            trainer.checkStreamingRasterCapacity(buffers, static_cast<size_t>(uniforms.grid_width) * uniforms.grid_height);
         if (profile) {
             trainer.resetAgoTimestamps(VulkanGSTrainer::kStageQ_TileStart, 8u);
             trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_TileStart, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
