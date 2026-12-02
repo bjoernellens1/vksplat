@@ -154,6 +154,8 @@ struct TrainerConfig {
 
 
 
+namespace vksplat::native { struct MeasuredMapTransfer; }
+
 class VulkanGSTrainer : public VulkanGSRenderer {
 public:
     VulkanGSTrainer();
@@ -811,6 +813,7 @@ public:
     );
 
 private:
+    friend struct vksplat::native::MeasuredMapTransfer;
     void upload_train_depth(DatasetImage& image, const float* depth_m,
                             const float* weight_map, int h, int w);
     std::default_random_engine rng;
