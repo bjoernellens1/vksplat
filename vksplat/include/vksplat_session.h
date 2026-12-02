@@ -187,6 +187,34 @@ VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_admit_rgbd_v1(
     VkSplatSession *session, const VkSplatRgbdFrameV1 *input, VkSplatRgbdReceiptV1 *out
 );
 
+typedef struct VkSplatRgbdU16FrameV1 {
+    VkSplatRgbdFrameV1 frame; /* Tight RGBA and calibration. depth_m and depth_values must be zero. */
+    uint32_t depth_width;
+    uint32_t depth_height;
+    const uint16_t *depth_mm;
+    uint64_t depth_values;
+} VkSplatRgbdU16FrameV1;
+
+typedef struct VkSplatRgbdU16ReceiptV1 {
+    VkSplatRgbdReceiptV1 frame;
+    uint32_t depth_width;
+    uint32_t depth_height;
+    uint32_t depth_format; /* 1: native packed millimetres. */
+    uint32_t reserved;
+} VkSplatRgbdU16ReceiptV1;
+
+/* Appends tight RGB and its registered native-grid uint16 millimetre operand.
+ * The caller supplies depth aligned to the RGB optical frame. The trainer
+ * uses its incumbent integer image-to-depth lookup and treats zero as missing.
+ * Both spans stay valid until synchronous return. The receipt reports the full packed
+ * device byte count, including a zero high half-word for odd sample counts.
+ * The weight/optimizer policy is unchanged. The FP32 diagnostic and measured
+ * checkpoint interfaces cannot export this format. Failure leaves out
+ * unchanged. A failure during native work quarantines the session. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_admit_rgbd_u16_v1(
+    VkSplatSession *session, const VkSplatRgbdU16FrameV1 *input, VkSplatRgbdU16ReceiptV1 *out
+);
+
 /* Diagnostic readback from a settled slot. Returns tight RGBA8 and
  * interleaved FP32 (metres, weight) from the renderer's device buffers.
  * On failure, both destination spans are unchanged. */

@@ -402,19 +402,21 @@ VkSplatSessionStatus vksplat_session_mute_bootstrap_v1(
     }
 }
 
-VkSplatSessionStatus vksplat_session_admit_rgbd_v1(
-    VkSplatSession *session, const VkSplatRgbdFrameV1 *input, VkSplatRgbdReceiptV1 *out
+namespace {
+VkSplatSessionStatus admitRgbd(
+    VkSplatSession *session, const VkSplatRgbdFrameV1 *input, VkSplatRgbdReceiptV1 *out,
+    const VkSplatRgbdU16FrameV1 *packed = nullptr
 ) {
-    if (!session || !input || !out || !input->source_id || !input->rgba || !input->depth_m ||
+    if (!session || !input || !out || !input->source_id || !input->rgba ||
+        (!packed && !aligned(input->depth_m)) ||
         input->source_id_bytes == 0 || input->source_id_bytes > 255 ||
         std::memchr(input->source_id, '\0', input->source_id_bytes) ||
         !std::isfinite(input->timestamp_s) || input->timestamp_s < 0.0 || input->expected_generation == 0 ||
         input->width == 0 || input->height == 0 || input->width > kMaxFrameDimension || input->height > kMaxFrameDimension ||
-        reinterpret_cast<uintptr_t>(input->depth_m) % alignof(float) != 0 ||
         !valid_camera_calibration(input->fx, input->fy, input->cx, input->cy, input->c2w_row_major))
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
     const size_t pixels = static_cast<size_t>(input->width) * input->height;
-    if (input->rgba_bytes != 4 * pixels || input->depth_values != pixels)
+    if (input->rgba_bytes != 4 * pixels || (!packed && input->depth_values != pixels))
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
     if (session->map_state != VkSplatSession::MapState::Seeded)
         return VKSPLAT_SESSION_BAD_STATE;
@@ -431,17 +433,30 @@ VkSplatSessionStatus vksplat_session_admit_rgbd_v1(
         const std::string source(input->source_id, input->source_id_bytes);
         session->map_state = VkSplatSession::MapState::Failed;
         trainer.async_frame_upload = false;
+        if (packed)
+            session->requires_full_queue_drain = true;
         VulkanGSPipeline::SubmissionProbe submissions(trainer, true);
         const uint64_t waits_before = PerfTimer::work_counters.fence_waits_total;
         const size_t slot = trainer.append_train_image_from_memory(
             source, input->rgba, input->height, input->width, input->fx, input->fy, input->cx, input->cy,
             input->c2w_row_major, input->depth_m);
+        if (slot != input->expected_train_slot || trainer.num_train() != slot + 1)
+            return VKSPLAT_SESSION_INTERNAL_ERROR;
+        if (packed)
+            trainer.set_train_depth_u16_mm(slot, packed->depth_mm, packed->depth_height, packed->depth_width);
         const auto generation_after = trainer.get_map_generation();
-        if (generation_after != generation || slot != input->expected_train_slot || trainer.num_train() != slot + 1)
+        if (generation_after != generation)
             return VKSPLAT_SESSION_INTERNAL_ERROR;
         const auto& image = trainer.get_train_image(slot);
-        if (!image.has_depth || image.depth_format != 0 || image.buffer.deviceBuffer.size != input->rgba_bytes ||
-            image.depth_weight.deviceSize() != 2 * pixels || submissions.count != 2 ||
+        const auto depth_width = packed ? packed->depth_width : input->width;
+        const auto depth_height = packed ? packed->depth_height : input->height;
+        const auto depth_words = packed ? (packed->depth_values + 1) / 2 : 2 * pixels;
+        if (!image.has_depth || image.depth_format != unsigned(packed != nullptr) ||
+            image.depth_width != depth_width || image.depth_height != depth_height ||
+            image.buffer.deviceBuffer.buffer == VK_NULL_HANDLE ||
+            image.depth_weight.deviceBuffer.buffer == VK_NULL_HANDLE ||
+            image.buffer.deviceBuffer.size != input->rgba_bytes ||
+            image.depth_weight.deviceBuffer.size != depth_words * sizeof(uint32_t) || submissions.count != 2 ||
             PerfTimer::work_counters.fence_waits_total - waits_before != submissions.count)
             return VKSPLAT_SESSION_INTERNAL_ERROR;
 
@@ -457,6 +472,8 @@ VkSplatSessionStatus vksplat_session_admit_rgbd_v1(
         if (!copy_finite_row_major(image.camera.world_view_transform, receipt.world_to_camera_normalized_row_major))
             return VKSPLAT_SESSION_INTERNAL_ERROR;
         session->last_frame_timestamp_s = input->timestamp_s;
+        if (packed)
+            session->requires_full_queue_drain = false;
         session->map_state = VkSplatSession::MapState::Seeded;
         *out = receipt;
         return VKSPLAT_SESSION_OK;
@@ -467,6 +484,34 @@ VkSplatSessionStatus vksplat_session_admit_rgbd_v1(
     } catch (...) {
         return VKSPLAT_SESSION_INTERNAL_ERROR;
     }
+}
+
+}  // namespace
+
+VkSplatSessionStatus vksplat_session_admit_rgbd_v1(
+    VkSplatSession *session, const VkSplatRgbdFrameV1 *input, VkSplatRgbdReceiptV1 *out
+) {
+    return admitRgbd(session, input, out);
+}
+
+VkSplatSessionStatus vksplat_session_admit_rgbd_u16_v1(
+    VkSplatSession *session, const VkSplatRgbdU16FrameV1 *input, VkSplatRgbdU16ReceiptV1 *out
+) {
+    if (!aligned(input) || !aligned(out) || input->frame.depth_m || input->frame.depth_values ||
+        !aligned(input->depth_mm) || !input->depth_width || !input->depth_height ||
+        input->depth_width > kMaxFrameDimension || input->depth_height > kMaxFrameDimension ||
+        input->depth_values != uint64_t{input->depth_width} * input->depth_height)
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+
+    VkSplatRgbdU16ReceiptV1 receipt{};
+    const auto status = admitRgbd(session, &input->frame, &receipt.frame, input);
+    if (status == VKSPLAT_SESSION_OK) {
+        receipt.depth_width = input->depth_width;
+        receipt.depth_height = input->depth_height;
+        receipt.depth_format = 1;
+        *out = receipt;
+    }
+    return status;
 }
 
 VkSplatSessionStatus vksplat_session_read_rgbd_v1(
@@ -485,7 +530,7 @@ VkSplatSessionStatus vksplat_session_read_rgbd_v1(
         return VKSPLAT_SESSION_BAD_STATE;
     const auto& image = trainer.get_train_image(slot);
     const size_t pixels = static_cast<size_t>(image.camera.w) * image.camera.h;
-    if (rgba_bytes != 4 * pixels || depth_weight_values != 2 * pixels)
+    if (image.depth_format != 0 || rgba_bytes != 4 * pixels || depth_weight_values != 2 * pixels)
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
 
     try {
@@ -1133,6 +1178,8 @@ VkSplatMeasuredCheckpointInfoV1 residentCheckpointInfo(VkSplatSession& session) 
     info.native_bytes = checkpointPrefixSize(info.live_splats);
     for (size_t slot = 0; slot < info.train_slots; ++slot) {
         const auto& image = trainer.get_train_image(slot);
+        if (image.depth_format != 0)
+            throw std::invalid_argument("Measured checkpoint does not support native packed depth");
         const auto bytes = checkpointSlotSize(image.image_path.size(), image.camera.w, image.camera.h);
         if (bytes > UINT64_MAX - info.native_bytes)
             throw std::invalid_argument("Measured checkpoint exceeds the native byte range");

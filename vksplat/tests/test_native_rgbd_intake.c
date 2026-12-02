@@ -2,6 +2,8 @@
 
 #include <float.h>
 #include <math.h>
+#include <stddef.h>
+#include <string.h>
 #include <stdio.h>
 
 #define CHECK(condition) do { \
@@ -67,6 +69,53 @@ int main(void) {
     invalid.c2w_row_major[15] = 0;
     CHECK(vksplat_session_admit_rgbd_v1(session, &invalid, &out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(out.map_generation_after == 99 && out.train_slot == 99);
+    _Static_assert(sizeof(VkSplatRgbdU16FrameV1) == 184, "packed admission request layout");
+    _Static_assert(offsetof(VkSplatRgbdU16FrameV1, depth_mm) == 168, "packed samples offset");
+    _Static_assert(sizeof(VkSplatRgbdU16ReceiptV1) == 144, "packed admission receipt layout");
+    _Static_assert(offsetof(VkSplatRgbdU16ReceiptV1, depth_format) == 136, "packed depth format offset");
+    uint16_t millimetres[] = {0, 1001, UINT16_MAX};
+    VkSplatRgbdU16FrameV1 u16 = {
+        .frame = valid,
+        .depth_width = 3, .depth_height = 1,
+        .depth_mm = millimetres, .depth_values = 3,
+    };
+    u16.frame.depth_m = NULL;
+    u16.frame.depth_values = 0;
+    VkSplatRgbdU16ReceiptV1 u16_out;
+    memset(&u16_out, 0xab, sizeof(u16_out));
+    uint8_t u16_sentinel[sizeof(u16_out)];
+    memcpy(u16_sentinel, &u16_out, sizeof(u16_out));
+
+    CHECK(vksplat_session_admit_rgbd_u16_v1(NULL, &u16, &u16_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_admit_rgbd_u16_v1(session, NULL, &u16_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_admit_rgbd_u16_v1(session, &u16, NULL) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_admit_rgbd_u16_v1(session, &u16, &u16_out) == VKSPLAT_SESSION_BAD_STATE);
+    u16.depth_width = 0;
+    CHECK(vksplat_session_admit_rgbd_u16_v1(session, &u16, &u16_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    u16.depth_width = UINT32_MAX;
+    CHECK(vksplat_session_admit_rgbd_u16_v1(session, &u16, &u16_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    u16.depth_width = 3;
+    u16.depth_values = 2;
+    CHECK(vksplat_session_admit_rgbd_u16_v1(session, &u16, &u16_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    u16.depth_values = 3;
+    u16.depth_mm = NULL;
+    CHECK(vksplat_session_admit_rgbd_u16_v1(session, &u16, &u16_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    _Alignas(uint16_t) uint8_t misaligned[8] = {0};
+    u16.depth_mm = (const uint16_t *)(misaligned + 1);
+    CHECK(vksplat_session_admit_rgbd_u16_v1(session, &u16, &u16_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    u16.depth_mm = millimetres;
+    u16.frame.depth_m = depth;
+    CHECK(vksplat_session_admit_rgbd_u16_v1(session, &u16, &u16_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    u16.frame.depth_m = NULL;
+    u16.frame.depth_values = 4;
+    CHECK(vksplat_session_admit_rgbd_u16_v1(session, &u16, &u16_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    u16.frame.depth_values = 0;
+    u16.frame.c2w_row_major[15] = 0;
+    CHECK(vksplat_session_admit_rgbd_u16_v1(session, &u16, &u16_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    u16.frame.c2w_row_major[15] = 1;
+    CHECK(vksplat_session_admit_rgbd_u16_v1(session, &u16, &u16_out) == VKSPLAT_SESSION_BAD_STATE);
+    CHECK(memcmp(&u16_out, u16_sentinel, sizeof(u16_out)) == 0);
+
     float packed[8] = {42};
     CHECK(vksplat_session_read_rgbd_v1(session, 2, 0, rgba, sizeof(rgba), packed, 8) == VKSPLAT_SESSION_BAD_STATE);
     CHECK(packed[0] == 42);
