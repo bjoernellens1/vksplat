@@ -305,6 +305,10 @@ public:
     };
     void set_per_gaussian_param_masks(const uint32_t* masks, size_t count);
     void clear_per_gaussian_param_masks();
+    // Keep the per-Gaussian mask buffer aligned with splat count/order (no-ops when masks are inactive).
+    // Mask host vector == splat-order mirror; commit uploads it and sets the count uniform to its size.
+    void commitParamMasks();
+    void resizeParamMasks(size_t n);
     void reset_work_elimination_counters();
     bool has_per_gaussian_param_masks() const { return per_gaussian_param_mask_count_ > 0u; }
     size_t get_per_gaussian_param_mask_count() const { return per_gaussian_param_mask_count_; }
@@ -602,7 +606,8 @@ public:
         const float* new_opacities,
         const int32_t* new_group_ids,
         size_t n_add,
-        const uint32_t* new_splat_states = nullptr
+        const uint32_t* new_splat_states = nullptr,
+        const uint32_t* new_param_masks = nullptr  // (M,) per-Gaussian masks for the appended rows; nullptr -> PG_MASK_ALL
     );
 
     void ensureGroupBuffersOnDevice(VulkanGSPipelineBuffers& buffers, size_t num_splats);
@@ -951,13 +956,15 @@ private:
         std::vector<int32_t> splat_entity_ids;
         std::vector<uint64_t> splat_uids;
         std::vector<float> splat_anchors_host;
+        std::vector<uint32_t> per_gaussian_param_masks;
         size_t total_bytes() const noexcept {
             return xyz_ws_bytes.size() + sh_coeffs_bytes.size() + rotations_bytes.size() +
                    scales_opacs_bytes.size() + g_xyz_ws_bytes.size() + g_sh_coeffs_1_bytes.size() +
                    g_sh_coeffs_2_bytes.size() + g_rotations_bytes.size() + g_scales_opacs_bytes.size() +
                    group_ids.size() * sizeof(int32_t) + group_state.size() * sizeof(uint32_t) +
                    splat_state.size() * sizeof(uint32_t) + splat_entity_ids.size() * sizeof(int32_t) +
-                   splat_uids.size() * sizeof(uint64_t) + splat_anchors_host.size() * sizeof(float);
+                   splat_uids.size() * sizeof(uint64_t) + splat_anchors_host.size() * sizeof(float) +
+                   per_gaussian_param_masks.size() * sizeof(uint32_t);
         }
     };
     std::unordered_map<uint64_t, AgoRamSnapshot> ago_ram_snapshots_;

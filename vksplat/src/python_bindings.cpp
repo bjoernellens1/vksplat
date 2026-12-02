@@ -1095,7 +1095,8 @@ public:
         py::array_t<float, py::array::c_style | py::array::forcecast> scales,
         py::array_t<float, py::array::c_style | py::array::forcecast> opacities,
         py::array_t<int32_t, py::array::c_style | py::array::forcecast> group_ids,
-        py::object splat_states_obj = py::none()
+        py::object splat_states_obj = py::none(),
+        py::object param_masks_obj = py::none()
     ) {
         auto xyz_buf = xyz_ws.request();
         auto sh_buf = sh_coeffs.request();
@@ -1124,6 +1125,14 @@ public:
             if ((size_t)st_arr.size() == n_add)
                 st_ptr = st_arr.data();
         }
+        py::array_t<uint32_t, py::array::c_style | py::array::forcecast> pm_arr;
+        const uint32_t* pm_ptr = nullptr;
+        if (!param_masks_obj.is_none()) {
+            pm_arr = param_masks_obj.cast<py::array_t<uint32_t, py::array::c_style | py::array::forcecast>>();
+            if ((size_t)pm_arr.size() != n_add)
+                throw std::runtime_error("param_masks must have M elements");
+            pm_ptr = pm_arr.data();
+        }
         py::gil_scoped_release release;
         std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         return trainer.append_splats_preserving_optimizer(
@@ -1135,7 +1144,8 @@ public:
             static_cast<const float*>(opac_buf.ptr),
             gid_ptr,
             n_add,
-            st_ptr
+            st_ptr,
+            pm_ptr
         );
     }
 
@@ -1205,6 +1215,7 @@ public:
     void restore_optimizer_state(py::dict snap) {
         size_t n = snap["num_splats"].cast<size_t>();
         buffers.num_splats = n;
+        trainer.resizeParamMasks(n);  // masks are not part of the optimizer snapshot: keep count == num_splats
         array_to_buffer(snap["xyz_ws"].cast<py::array_t<float>>(), buffers.xyz_ws);
         auto sh_arr = snap["sh_coeffs"].cast<py::array_t<float>>();
         auto sh_buf = sh_arr.request();
@@ -1506,6 +1517,19 @@ public:
 
     uint32_t get_ago_param_mask() const {
         return config.ago_param_mask;
+    }
+
+    // Diagnostic: device-uniform count (what the optimizer shader sees) vs host mirror vs splat count.
+    py::dict get_per_gaussian_param_mask_state() {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        const auto& host = trainer.get_per_gaussian_param_masks_host();
+        py::dict d;
+        d["active"] = trainer.has_per_gaussian_param_masks();
+        d["count"] = trainer.get_per_gaussian_param_mask_count();
+        d["host_size"] = host.size();
+        d["num_splats"] = buffers.num_splats;
+        d["masks"] = py::array_t<uint32_t>({static_cast<py::ssize_t>(host.size())}, {static_cast<py::ssize_t>(sizeof(uint32_t))}, host.data());
+        return d;
     }
 
     void set_per_gaussian_param_masks(
@@ -4929,7 +4953,7 @@ PYBIND11_MODULE(vksplat, m) {
         .def("replace_train_frame", &VkSplat::replace_train_frame, "Replace an existing training frame slot in-place",
              py::arg("train_idx"), py::arg("image_rgba"), py::arg("c2w_world"), py::arg("fx"), py::arg("fy"), py::arg("cx"), py::arg("cy"), py::arg("image_name") = "stream_frame.png")
         .def("append_splats_preserving_optimizer", &VkSplat::append_splats_preserving_optimizer, "Append new Gaussians while preserving Adam optimizer state of existing splats",
-             py::arg("xyz_ws"), py::arg("sh_coeffs"), py::arg("rotations"), py::arg("scales"), py::arg("opacities"), py::arg("group_ids"), py::arg("splat_states") = py::none())
+             py::arg("xyz_ws"), py::arg("sh_coeffs"), py::arg("rotations"), py::arg("scales"), py::arg("opacities"), py::arg("group_ids"), py::arg("splat_states") = py::none(), py::arg("param_masks") = py::none())
         .def("get_optimizer_moments", &VkSplat::get_optimizer_moments, "Device readback of the Adam moments and densification statistics (diagnostic)")
         .def("snapshot_optimizer_state", &VkSplat::snapshot_optimizer_state, "Take a non-destructive snapshot of Gaussian parameters and Adam optimizer state")
         .def("restore_optimizer_state", &VkSplat::restore_optimizer_state, "Restore a non-destructive snapshot of Gaussian parameters and Adam optimizer state", py::arg("snap"))
@@ -5004,6 +5028,8 @@ PYBIND11_MODULE(vksplat, m) {
              py::arg("mask"))
         .def("get_ago_param_mask", &VkSplat::get_ago_param_mask,
              "Return active AGO-L0 parameter-specific Adam update bitmask")
+        .def("get_per_gaussian_param_mask_state", &VkSplat::get_per_gaussian_param_mask_state,
+             "Diagnostic dict: active, count (shader uniform), host_size, num_splats, masks (host mirror)")
         .def("set_per_gaussian_param_masks", &VkSplat::set_per_gaussian_param_masks,
              "Upload per-Gaussian parameter-permission bitmask uint32[N] (POS=1, SCALE=2, ROT=4, OPACITY=8, SH_DC=16, SH_REST=32); optionally sync compact active_indices",
              py::arg("masks"), py::arg("sync_active_indices") = false)
