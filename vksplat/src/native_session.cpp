@@ -107,6 +107,10 @@ struct VkSplatSession {
     uint64_t last_optimized_slot = UINT64_MAX;
     uint32_t last_optimizer_step = 0;
     bool requires_full_queue_drain = false;
+#ifdef VKSPLAT_C7B_TRANSPORT_FIXTURE
+    enum class C7bFixtureState { Unbound, Authorized, Consumed };
+    C7bFixtureState c7b_fixture_state = C7bFixtureState::Unbound;
+#endif
 
     ~VkSplatSession() {
         training.trainer.discardCommandBatch();
@@ -686,27 +690,19 @@ VkSplatSessionStatus vksplat_session_optimize_measured_v1(
     }
 }
 
-VkSplatSessionStatus vksplat_session_read_measured_adam_v1(
-    VkSplatSession *session, uint64_t expected_generation, uint64_t train_slot,
-    const VkSplatMeasuredAdamOutputV1 *output
-) {
-    if (!session || !aligned(output) || !expected_generation ||
-        !output->splat_count || output->splat_count > kMaxMeasuredAppendRows ||
-        !aligned(output->xyz) || !aligned(output->sh_first) || !aligned(output->sh_second) ||
-        !aligned(output->rotations) || !aligned(output->scales_opacity))
-        return VKSPLAT_SESSION_INVALID_ARGUMENT;
-    if (session->map_state != VkSplatSession::MapState::Seeded ||
-        !session->last_optimizer_step || train_slot != session->last_optimized_slot)
-        return VKSPLAT_SESSION_BAD_STATE;
+namespace {
+bool validAdamOutput(const VkSplatMeasuredAdamOutputV1 *output) {
+    return aligned(output) && output->splat_count && output->splat_count <= kMaxMeasuredAppendRows &&
+        aligned(output->xyz) && aligned(output->sh_first) && aligned(output->sh_second) &&
+        aligned(output->rotations) && aligned(output->scales_opacity);
+}
 
+VkSplatSessionStatus readAdamSnapshot(VkSplatSession *session, const VkSplatMeasuredAdamOutputV1 *output) {
     auto& trainer = session->training.trainer;
-    if (trainer.get_map_generation() != expected_generation)
-        return VKSPLAT_SESSION_STALE_GENERATION;
     const auto& map = session->training.buffers;
     const size_t count = output->splat_count;
     const size_t sh_values = 48 * _CEIL_ROUND(count, SH_REORDER_SIZE);
-    if (count != map.num_splats || output->sh_values != sh_values ||
-        train_slot != session->last_measured_append_slot)
+    if (count != map.num_splats || output->sh_values != sh_values)
         return VKSPLAT_SESSION_BAD_STATE;
 
     struct Span {
@@ -747,3 +743,24 @@ VkSplatSessionStatus vksplat_session_read_measured_adam_v1(
         return VKSPLAT_SESSION_INTERNAL_ERROR;
     }
 }
+}  // namespace
+
+VkSplatSessionStatus vksplat_session_read_measured_adam_v1(
+    VkSplatSession *session, uint64_t expected_generation, uint64_t train_slot,
+    const VkSplatMeasuredAdamOutputV1 *output
+) {
+    if (!session || !expected_generation || !validAdamOutput(output))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    if (session->map_state != VkSplatSession::MapState::Seeded ||
+        !session->last_optimizer_step || train_slot != session->last_optimized_slot)
+        return VKSPLAT_SESSION_BAD_STATE;
+    if (session->training.trainer.get_map_generation() != expected_generation)
+        return VKSPLAT_SESSION_STALE_GENERATION;
+    if (train_slot != session->last_measured_append_slot)
+        return VKSPLAT_SESSION_BAD_STATE;
+    return readAdamSnapshot(session, output);
+}
+
+#ifdef VKSPLAT_C7B_TRANSPORT_FIXTURE
+#include "native_c7b_transport_fixture.inc"
+#endif

@@ -3,6 +3,7 @@ project(VkSplat)
 
 option(VKSPLAT_BUILD_PYTHON "Build the existing Python extension" ON)
 option(VKSPLAT_BUILD_NATIVE_ABI "Build the standalone native session ABI" OFF)
+option(VKSPLAT_BUILD_C7B_TRANSPORT_FIXTURE "Build the uninstalled C7b transport fixture" OFF)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -167,6 +168,18 @@ if(VKSPLAT_BUILD_NATIVE_ABI)
     install(TARGETS vksplat_native_session LIBRARY DESTINATION lib RUNTIME DESTINATION bin ARCHIVE DESTINATION lib)
     install(FILES include/vksplat_session.h DESTINATION include)
 
+    if(VKSPLAT_BUILD_C7B_TRANSPORT_FIXTURE)
+        add_library(vksplat_c7b_transport_fixture SHARED $<TARGET_OBJECTS:vksplat_native_core> src/native_session.cpp)
+        target_link_libraries(vksplat_c7b_transport_fixture PRIVATE Vulkan::Vulkan glm::glm Threads::Threads)
+        target_compile_definitions(vksplat_c7b_transport_fixture PRIVATE
+            VKSPLAT_SESSION_BUILD VKSPLAT_C7B_TRANSPORT_FIXTURE ${VKSPLAT_PLATFORM})
+        target_include_directories(vksplat_c7b_transport_fixture PUBLIC include tests)
+        set_target_properties(vksplat_c7b_transport_fixture PROPERTIES
+            CXX_VISIBILITY_PRESET hidden
+            VISIBILITY_INLINES_HIDDEN TRUE
+        )
+    endif()
+
     include(CTest)
     if(BUILD_TESTING)
         add_library(test_native_training_owner OBJECT tests/test_native_training_owner.cpp)
@@ -188,6 +201,14 @@ if(VKSPLAT_BUILD_NATIVE_ABI)
         set_tests_properties(native_device_init_no_icd PROPERTIES
             ENVIRONMENT "VK_DRIVER_FILES=/dev/null;VK_ICD_FILENAMES=/dev/null")
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            if(VKSPLAT_BUILD_C7B_TRANSPORT_FIXTURE)
+                add_executable(test_native_c7b_transport_fixture tests/test_native_c7b_transport_fixture.c)
+                target_link_libraries(test_native_c7b_transport_fixture PRIVATE
+                    vksplat_c7b_transport_fixture ${CMAKE_DL_LIBS})
+                add_test(NAME native_c7b_transport_fixture_no_icd COMMAND test_native_c7b_transport_fixture)
+                set_tests_properties(native_c7b_transport_fixture_no_icd PROPERTIES
+                    ENVIRONMENT "VK_DRIVER_FILES=/dev/null;VK_ICD_FILENAMES=/dev/null")
+            endif()
             add_executable(test_native_command_discard tests/test_native_command_discard.cpp
                 $<TARGET_OBJECTS:vksplat_native_core>)
             target_link_libraries(test_native_command_discard PRIVATE Vulkan::Vulkan glm::glm Threads::Threads)
