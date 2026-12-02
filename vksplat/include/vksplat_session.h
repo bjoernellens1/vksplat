@@ -389,6 +389,18 @@ VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_read_measured_adam_v1(
     const VkSplatMeasuredAdamOutputV1 *output
 );
 
+/* Reads the same raw Adam spans at an exact successful optimizer boundary,
+ * independently of admission and append slots. The session's current map
+ * generation and positive committed optimizer cursor must match that boundary.
+ * Following a map-generation change, optimize again before requesting a
+ * snapshot. All spans, including the output descriptor, must be disjoint.
+ * Failures leave all destination arrays untouched. OPTIMIZER_QUARANTINED
+ * means native settlement is unproved or the session was already quarantined. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_read_adam_at_cursor_v1(
+    VkSplatSession *session, uint64_t expected_generation, uint32_t expected_optimizer_step,
+    const VkSplatMeasuredAdamOutputV1 *output
+);
+
 #ifdef __cplusplus
 }
 #endif

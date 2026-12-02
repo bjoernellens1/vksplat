@@ -96,6 +96,17 @@ int main(void) {
     float rotation[8] = {4}, scales_opacity[8] = {5};
     const VkSplatMeasuredAdamOutputV1 adam = {1, 1536, xyz, sh_first, sh_second, rotation, scales_opacity};
     CHECK(vksplat_session_read_measured_adam_v1(first, 1, 0, &adam) == VKSPLAT_SESSION_BAD_STATE);
+    CHECK(vksplat_session_read_adam_at_cursor_v1(first, 1, 1, &adam) == VKSPLAT_SESSION_BAD_STATE);
+    CHECK(vksplat_session_read_adam_at_cursor_v1(first, 1, 0, &adam) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    VkSplatMeasuredAdamOutputV1 overlap = adam;
+    overlap.sh_second = overlap.sh_first;
+    CHECK(vksplat_session_read_adam_at_cursor_v1(first, 1, 1, &overlap) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    overlap = adam;
+    overlap.sh_values += 1;
+    CHECK(vksplat_session_read_adam_at_cursor_v1(first, 1, 1, &overlap) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    overlap = adam;
+    overlap.xyz = (float *)(void *)&overlap;
+    CHECK(vksplat_session_read_adam_at_cursor_v1(first, 1, 1, &overlap) == VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(xyz[0] == 1 && sh_first[0] == 2 && sh_second[0] == 3 && rotation[0] == 4 && scales_opacity[0] == 5);
     vksplat_session_destroy(first);
     generation = 99;

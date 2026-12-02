@@ -717,7 +717,7 @@ VkSplatSessionStatus settleOptimizer(VkSplatSession& session, const VkSplatMeasu
                 after.forward_passes - before.forward_passes, backward_dispatches, backward_tiles,
                 after.tile_intersections_last,
                 input.optimizer_step, input.backward_mode, loss};
-        session.optimizer.commit(input.train_slot, session.last_measured_append_slot);
+        session.optimizer.commit(input.train_slot, session.last_measured_append_slot, generation);
         session.requires_full_queue_drain = false;
         session.map_state = VkSplatSession::MapState::Seeded;
         return VKSPLAT_SESSION_OK;
@@ -803,7 +803,30 @@ bool validAdamOutput(const VkSplatMeasuredAdamOutputV1 *output) {
         aligned(output->rotations) && aligned(output->scales_opacity);
 }
 
-VkSplatSessionStatus readAdamSnapshot(VkSplatSession *session, const VkSplatMeasuredAdamOutputV1 *output) {
+bool validCursorAdamOutput(const VkSplatMeasuredAdamOutputV1* output) {
+    if (!validAdamOutput(output))
+        return false;
+    const size_t count = output->splat_count;
+    const size_t sh_values = 48 * _CEIL_ROUND(count, SH_REORDER_SIZE);
+    if (output->sh_values != sh_values)
+        return false;
+    const auto range = [](const void* ptr, size_t bytes) {
+        return std::pair{reinterpret_cast<uintptr_t>(ptr), bytes};
+    };
+    std::array ranges{range(output, sizeof(*output)), range(output->xyz, 6 * count * sizeof(float)),
+        range(output->sh_first, sh_values * sizeof(float)), range(output->sh_second, sh_values * sizeof(float)),
+        range(output->rotations, 8 * count * sizeof(float)), range(output->scales_opacity, 8 * count * sizeof(float))};
+    std::sort(ranges.begin(), ranges.end());
+    for (size_t i = 0; i < ranges.size(); ++i) {
+        const auto [start, bytes] = ranges[i];
+        if (start > UINTPTR_MAX - bytes || (i && start - ranges[i - 1].first < ranges[i - 1].second))
+            return false;
+    }
+    return true;
+}
+
+VkSplatSessionStatus readAdamSnapshot(VkSplatSession *session, const VkSplatMeasuredAdamOutputV1 *output,
+                                     bool checked_boundary = false) {
     auto& trainer = session->training.trainer;
     const auto& map = session->training.buffers;
     const size_t count = output->splat_count;
@@ -823,18 +846,35 @@ VkSplatSessionStatus readAdamSnapshot(VkSplatSession *session, const VkSplatMeas
         {map.g_rotations, output->rotations, 8 * count},
         {map.g_scales_opacs, output->scales_opacity, 8 * count},
     }};
+    const auto generation = trainer.get_map_generation();
+    const auto optimizer_step = session->optimizer.committed_step;
+    const auto fail = [&](VkSplatSessionStatus status) -> VkSplatSessionStatus {
+        return checked_boundary && session->map_state == VkSplatSession::MapState::Failed
+            ? VKSPLAT_SESSION_OPTIMIZER_QUARANTINED : status;
+    };
     try {
         std::array<std::vector<float>, spans.size()> snapshots;
         for (size_t i = 0; i < spans.size(); ++i) {
-            if (spans[i].buffer.deviceSize() != spans[i].values)
+            const auto& buffer = spans[i].buffer;
+            if (buffer.deviceSize() != spans[i].values ||
+                (checked_boundary && buffer.deviceBuffer.buffer == VK_NULL_HANDLE))
                 return VKSPLAT_SESSION_INTERNAL_ERROR;
             snapshots[i].resize(spans[i].values);
         }
         session->map_state = VkSplatSession::MapState::Failed;
         session->requires_full_queue_drain = true;
+        VulkanGSPipeline::SubmissionProbe submissions(trainer, checked_boundary);
+        const auto fences = PerfTimer::work_counters.fence_waits_total;
         for (size_t i = 0; i < spans.size(); ++i) {
             trainer.downloadDeviceSlice(spans[i].buffer.deviceBuffer, 0, snapshots[i].data(),
                 spans[i].values * sizeof(float), VulkanGSPipeline::DeviceReadbackSource::TransferAndComputeWrite);
+        }
+        if (checked_boundary) {
+            const auto boundary = session->optimizer.check_snapshot(generation, trainer.get_map_generation(),
+                                                                    optimizer_step);
+            if (submissions.count != spans.size() || PerfTimer::work_counters.fence_waits_total - fences != spans.size() ||
+                boundary != VKSPLAT_SESSION_OK || map.num_splats != count || trainer.get_splat_uids().size() != count)
+                return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
         }
         for (size_t i = 0; i < spans.size(); ++i)
             std::copy(snapshots[i].begin(), snapshots[i].end(), spans[i].destination);
@@ -842,11 +882,11 @@ VkSplatSessionStatus readAdamSnapshot(VkSplatSession *session, const VkSplatMeas
         session->map_state = VkSplatSession::MapState::Seeded;
         return VKSPLAT_SESSION_OK;
     } catch (const std::bad_alloc &) {
-        return VKSPLAT_SESSION_OUT_OF_MEMORY;
+        return fail(VKSPLAT_SESSION_OUT_OF_MEMORY);
     } catch (const std::runtime_error &) {
-        return VKSPLAT_SESSION_VULKAN_ERROR;
+        return fail(VKSPLAT_SESSION_VULKAN_ERROR);
     } catch (...) {
-        return VKSPLAT_SESSION_INTERNAL_ERROR;
+        return fail(VKSPLAT_SESSION_INTERNAL_ERROR);
     }
 }
 }  // namespace
@@ -865,6 +905,27 @@ VkSplatSessionStatus vksplat_session_read_measured_adam_v1(
     if (train_slot != session->last_measured_append_slot || train_slot != session->optimizer.last_optimized_append_slot)
         return VKSPLAT_SESSION_BAD_STATE;
     return readAdamSnapshot(session, output);
+}
+
+VkSplatSessionStatus vksplat_session_read_adam_at_cursor_v1(
+    VkSplatSession* session, uint64_t expected_generation, uint32_t expected_optimizer_step,
+    const VkSplatMeasuredAdamOutputV1* output
+) {
+    if (!session || !expected_generation || !expected_optimizer_step || !validCursorAdamOutput(output))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    if (session->map_state == VkSplatSession::MapState::Failed)
+        return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
+    auto& trainer = session->training.trainer;
+    if (session->map_state != VkSplatSession::MapState::Seeded || !trainer.requiresStrictResults() ||
+        trainer.isCommandBatchInProgress() || !session->optimizer.committed_step)
+        return VKSPLAT_SESSION_BAD_STATE;
+    const auto status = session->optimizer.check_snapshot(expected_generation, trainer.get_map_generation(),
+                                                           expected_optimizer_step);
+    if (status != VKSPLAT_SESSION_OK)
+        return status;
+    if (trainer.get_splat_uids().size() != session->training.buffers.num_splats)
+        return VKSPLAT_SESSION_BAD_STATE;
+    return readAdamSnapshot(session, output, true);
 }
 
 namespace {
