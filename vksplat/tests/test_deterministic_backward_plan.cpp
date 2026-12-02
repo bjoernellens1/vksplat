@@ -6,6 +6,19 @@
 
 int main() {
     using namespace DeterministicBackward;
+    assert(supportsLegacyGroupFreeze(0, false, {}));
+    assert(!supportsLegacyGroupFreeze(1, false, {0, 1}));
+    assert(supportsLegacyGroupFreeze(1, true, {0, 1}));
+    assert(supportsLegacyGroupFreeze(2, true, {0, 2}));
+    assert(supportsLegacyGroupFreeze(3, true, {0, 1, 2}));
+    assert(!supportsLegacyGroupFreeze(4, true, {0, 1}));
+    assert(!supportsLegacyGroupFreeze(5, true, {0, 1}));
+    assert(!supportsLegacyGroupFreeze(8, true, {0, 1}));
+    assert(!supportsLegacyGroupFreeze(1, true, {}));
+    assert(!supportsLegacyGroupFreeze(1, true, {0, 2}));
+    assert(!supportsLegacyGroupFreeze(2, true, {0, 1}));
+    assert(!supportsLegacyGroupFreeze(1, true, {0, 1, 3}));
+    assert(!supportsLegacyGroupFreeze(3, true, {0, 1, 2, 4}));
     assert(std::strcmp(plan(0, 3, 1, 32).fallback, "empty_raster") == 0);
     assert(std::strcmp(plan(16385, 3, 1, 32).fallback, "intersection_cap") == 0);
     assert(std::strcmp(plan(1, 3, 16385, 32).fallback, "tile_cap") == 0);

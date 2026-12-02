@@ -70,6 +70,7 @@ public:
         uint64_t window_capacity = 0;
         uint64_t scratch_budget = 0;
         uint64_t max_device_push_constants = 0;
+        uint32_t freeze_flags = 0;
         std::vector<DeterministicBackward::TileWindow> windows;
         uint64_t emitter_dispatches = 0;
         uint64_t pack_dispatches = 0;
@@ -95,7 +96,10 @@ public:
                                     VulkanGSPipelineBuffers& buffers, const _VulkanBuffer* depth,
                                     bool deterministic, bool external_strategy,
                                     size_t max_windows = 0, size_t scratch_budget = 0,
-                                    bool extended_windows = false);
+                                    bool extended_windows = false, bool allow_legacy_group_freeze = false);
+    bool supportsPerSplatProbeControls(const VulkanGSRendererUniforms& uniforms,
+                                      const VulkanGSPipelineBuffers& buffers, bool external_strategy,
+                                      bool allow_legacy_group_freeze) const;
     const PerSplatProbeReceipt& perSplatProbeReceipt() const { return persplat_probe_receipt_; }
     // true when the backward pass of the scheduler pick `impl` is dispatched per pixel (2D) rather than per tile
     static bool backwardImplIsPerPixel(int impl) { return impl == 0; }
