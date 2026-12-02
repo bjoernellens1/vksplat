@@ -156,6 +156,43 @@ int main(void) {
     CHECK(memcmp(&read_out, read_sentinel, sizeof(read_out)) == 0);
     CHECK(memcmp(rgba, rgba_sentinel, sizeof(rgba)) == 0 && words[0] == 0x50 && words[1] == 0x60);
 
+    _Static_assert(sizeof(VkSplatTrainSlotDepthOptimizeV1) == 32, "depth step request layout");
+    _Static_assert(offsetof(VkSplatTrainSlotDepthOptimizeV1, depth_weight) == 24, "depth weight offset");
+    _Static_assert(sizeof(VkSplatTrainSlotDepthOptimizeReceiptV1) == 112, "depth step receipt layout");
+    _Static_assert(offsetof(VkSplatTrainSlotDepthOptimizeReceiptV1, depth_format) == 104, "applied format offset");
+    VkSplatTrainSlotDepthOptimizeV1 depth_step = {
+        .step = {.expected_generation = 2, .train_slot = 0},
+        .depth_weight = 0.5f, .depth_huber_delta_m = 0.15f,
+    };
+    VkSplatTrainSlotDepthOptimizeReceiptV1 depth_step_out;
+    memset(&depth_step_out, 0xee, sizeof(depth_step_out));
+    uint8_t depth_step_sentinel[sizeof(depth_step_out)];
+    memcpy(depth_step_sentinel, &depth_step_out, sizeof(depth_step_out));
+    CHECK(vksplat_session_optimize_train_slot_depth_v1(session, &depth_step, &depth_step_out) == VKSPLAT_SESSION_BAD_STATE);
+    CHECK(vksplat_session_optimize_train_slot_depth_v1(NULL, &depth_step, &depth_step_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_optimize_train_slot_depth_v1(session, NULL, &depth_step_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_optimize_train_slot_depth_v1(session, &depth_step, NULL) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    for (uint32_t mode = 1; mode <= 4; ++mode) {
+        depth_step.step.backward_mode = mode;
+        CHECK(vksplat_session_optimize_train_slot_depth_v1(session, &depth_step, &depth_step_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    }
+    depth_step.step.backward_mode = VKSPLAT_MEASURED_OPTIMIZER_CONCURRENT;
+    const float bad_values[] = {0, -0.5f, INFINITY, NAN};
+    for (size_t i = 0; i < sizeof(bad_values)/sizeof(*bad_values); ++i) {
+        depth_step.depth_weight = bad_values[i];
+        CHECK(vksplat_session_optimize_train_slot_depth_v1(session, &depth_step, &depth_step_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+        depth_step.depth_weight = 0.5f;
+        depth_step.depth_huber_delta_m = bad_values[i];
+        CHECK(vksplat_session_optimize_train_slot_depth_v1(session, &depth_step, &depth_step_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+        depth_step.depth_huber_delta_m = 0.15f;
+    }
+    depth_step.step.expected_optimizer_step = INT32_MAX;
+    CHECK(vksplat_session_optimize_train_slot_depth_v1(session, &depth_step, &depth_step_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    depth_step.step.expected_optimizer_step = 0;
+    CHECK(vksplat_session_optimize_train_slot_depth_v1(session, &depth_step,
+          (VkSplatTrainSlotDepthOptimizeReceiptV1*)&depth_step) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(memcmp(&depth_step_out, depth_step_sentinel, sizeof(depth_step_out)) == 0);
+
     float packed[8] = {42};
     CHECK(vksplat_session_read_rgbd_v1(session, 2, 0, rgba, sizeof(rgba), packed, 8) == VKSPLAT_SESSION_BAD_STATE);
     CHECK(packed[0] == 42);

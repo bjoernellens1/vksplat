@@ -57,8 +57,34 @@ int main() {
     assert(vksplat_session_get_device_info_v1(&session, &initial) == VKSPLAT_SESSION_OK);
     assert(initial.train_slots == 0 && initial.validation_slots == 0);
 
+    session.muted_seed_splats = 16;
+    session.optimizer.committed_step = 1;
+    const auto generation = trainer.get_map_generation();
+    VkSplatTrainSlotDepthOptimizeV1 objective{{generation + 1, 0, 1, 0}, 0.5f, 0.15f};
+    VkSplatTrainSlotDepthOptimizeReceiptV1 pending;
+    std::memset(&pending, 0xab, sizeof(pending));
+    std::array<uint8_t, sizeof(pending)> sentinel{};
+    std::memcpy(sentinel.data(), &pending, sizeof(pending));
+    assert(vksplat_session_optimize_train_slot_depth_v1(&session, &objective, &pending) ==
+           VKSPLAT_SESSION_STALE_GENERATION);
+    objective.step.expected_generation = generation;
+    objective.step.expected_optimizer_step = 0;
+    assert(vksplat_session_optimize_train_slot_depth_v1(&session, &objective, &pending) ==
+           VKSPLAT_SESSION_STALE_OPTIMIZER_CURSOR);
+    objective.step.expected_optimizer_step = 1;
+    objective.step.train_slot = 2;
+    assert(vksplat_session_optimize_train_slot_depth_v1(&session, &objective, &pending) ==
+           VKSPLAT_SESSION_BAD_STATE);
+    assert(std::memcmp(&pending, sentinel.data(), sizeof(pending)) == 0);
+    assert(trainer.get_map_generation() == generation && session.optimizer.committed_step == 1);
+    assert(trainer.get_depth_loss_weight() == 0.0f && trainer.get_depth_huber_delta() == 0.15f);
+
     session.map_state = VkSplatSession::MapState::Failed;
     assert(vksplat_session_get_live_slots_v1(&session, &train, &validation) == VKSPLAT_SESSION_BAD_STATE);
     assert(train == 2 && validation == 1);
+    objective.step.train_slot = 0;
+    assert(vksplat_session_optimize_train_slot_depth_v1(&session, &objective, &pending) ==
+           VKSPLAT_SESSION_OPTIMIZER_QUARANTINED);
+    assert(std::memcmp(&pending, sentinel.data(), sizeof(pending)) == 0);
     session.map_state = VkSplatSession::MapState::Empty;
 }

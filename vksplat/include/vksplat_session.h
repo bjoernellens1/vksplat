@@ -437,6 +437,33 @@ VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_optimize_train_slot_v1(
     VkSplatSession *session, const VkSplatTrainSlotOptimizeV1 *input, VkSplatMeasuredOptimizeReceiptV1 *out
 );
 
+typedef struct VkSplatTrainSlotDepthOptimizeV1 {
+    VkSplatTrainSlotOptimizeV1 step; /* Only Concurrent (0) is supported. */
+    float depth_weight;
+    float depth_huber_delta_m;
+} VkSplatTrainSlotDepthOptimizeV1;
+
+typedef struct VkSplatTrainSlotDepthOptimizeReceiptV1 {
+    VkSplatMeasuredOptimizeReceiptV1 step;
+    float applied_depth_weight;
+    float applied_depth_huber_delta_m;
+    float depth_loss_scale;
+    float depth_inv_scale;
+    uint32_t depth_width, depth_height, depth_format, reserved;
+} VkSplatTrainSlotDepthOptimizeReceiptV1;
+
+/* Runs one ordinary PerSplat step using the selected resident packed-u16
+ * depth slot and positive finite depth weight and Huber delta. The existing
+ * global optimizer cursor prevents repeating an accepted request. Explicit
+ * later work may use the same slot with the new cursor. Applied depth
+ * settings are restored after the call. step.loss_l1 is the existing RGB
+ * diagnostic. All refusals leave out unchanged. OPTIMIZER_QUARANTINED
+ * means the session must be released. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_optimize_train_slot_depth_v1(
+    VkSplatSession *session, const VkSplatTrainSlotDepthOptimizeV1 *input,
+    VkSplatTrainSlotDepthOptimizeReceiptV1 *out
+);
+
 typedef struct VkSplatMeasuredAdamOutputV1 {
     uint64_t splat_count;
     uint64_t sh_values;

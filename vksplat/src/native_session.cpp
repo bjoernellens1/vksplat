@@ -2,6 +2,7 @@
 
 #include "gs_training.h"
 #include "native_optimizer_cursor.h"
+#include "native_depth_objective.h"
 #include "native_checkpoint_device_transfer.h"
 #include "native_packed_rgbd_readback.h"
 #include "native_measured_checkpoint_codec.h"
@@ -769,7 +770,8 @@ VkSplatSessionStatus checkedFailure(const VkSplatSession& session, bool general,
 }
 
 VkSplatSessionStatus settleOptimizer(VkSplatSession& session, const VkSplatMeasuredOptimizeV1& input,
-                                    VkSplatMeasuredOptimizeReceiptV1* out, bool general) {
+                                    VkSplatMeasuredOptimizeReceiptV1* out, bool general,
+                                    VkSplatTrainSlotDepthOptimizeReceiptV1* depth = nullptr) {
     auto& training = session.training;
     auto& trainer = training.trainer;
     const auto generation = input.expected_generation;
@@ -855,6 +857,31 @@ VkSplatSessionStatus settleOptimizer(VkSplatSession& session, const VkSplatMeasu
                           training.persplat_probe_slot_ != input.train_slot))))
             return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
 
+        if (depth) {
+            const auto& frame = trainer.get_train_image(input.train_slot);
+            const auto& uniforms = training.uniforms;
+            const auto weight = trainer.get_depth_loss_weight();
+            const auto huber = trainer.get_depth_huber_delta();
+            const auto pixels = static_cast<float>(uniforms.image_width * uniforms.image_height);
+            if (weight != depth->applied_depth_weight || huber != depth->applied_depth_huber_delta_m ||
+                uniforms.image_width != static_cast<uint32_t>(frame.camera.w) ||
+                uniforms.image_height != static_cast<uint32_t>(frame.camera.h) ||
+                uniforms.depth_loss_scale <= 0.0f || uniforms.depth_loss_scale != weight / pixels ||
+                uniforms.depth_huber_delta != huber ||
+                uniforms.depth_inv_scale != 1.0f / trainer.get_world_to_normalized_scale() ||
+                uniforms.depth_width != frame.depth_width || uniforms.depth_height != frame.depth_height ||
+                uniforms.depth_format != 1 || uniforms.depth_pad ||
+                training.current_train_depth_buf != &frame.depth_weight.deviceBuffer ||
+                training.buffers.v_depths.deviceBuffer.buffer == VK_NULL_HANDLE ||
+                training.buffers.v_depths.deviceSize() < initial_uids.size() || backward_dispatches != 1)
+                return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
+            depth->depth_loss_scale = uniforms.depth_loss_scale;
+            depth->depth_inv_scale = uniforms.depth_inv_scale;
+            depth->depth_width = uniforms.depth_width;
+            depth->depth_height = uniforms.depth_height;
+            depth->depth_format = uniforms.depth_format;
+        }
+
         *out = {input.train_slot, generation, initial_uids.size(), submission_count,
                 after.forward_passes - before.forward_passes, backward_dispatches, backward_tiles,
                 after.tile_intersections_last,
@@ -893,6 +920,40 @@ VkSplatSessionStatus vksplat_session_optimize_measured_v1(
     return settleOptimizer(*session, *input, out, false);
 }
 
+namespace {
+VkSplatSessionStatus validateTrainSlotOptimizer(VkSplatSession& session, const VkSplatTrainSlotOptimizeV1& input) {
+    if (session.map_state == VkSplatSession::MapState::Failed)
+        return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
+    if (session.map_state != VkSplatSession::MapState::Seeded || !session.muted_seed_splats)
+        return VKSPLAT_SESSION_BAD_STATE;
+
+    auto& training = session.training;
+    auto& trainer = training.trainer;
+    if (trainer.get_map_generation() != input.expected_generation)
+        return VKSPLAT_SESSION_STALE_GENERATION;
+    const auto slot_status = session.optimizer.check_slot(input.train_slot, trainer.num_train(),
+                                                           input.expected_optimizer_step);
+    if (slot_status != VKSPLAT_SESSION_OK)
+        return slot_status;
+    const auto& map = training.buffers;
+    const auto& frame = trainer.get_train_image(input.train_slot);
+    const auto& config = training.config;
+    if (!trainer.requiresStrictResults() || trainer.isCommandBatchInProgress() ||
+        !config.external_strategy_mode || !config.freeze_skip_backward || config.sparse_tile_quantile != 0.0f ||
+        config.ago_param_mask != TrainerConfig::AGO_PARAM_ALL || config.freeze_geometry_after_iter != 0 ||
+        trainer.get_ago_telemetry_enabled() || trainer.get_use_active_index_dispatch() ||
+        trainer.has_per_gaussian_param_masks() || !trainer.get_splat_states().empty() ||
+        trainer.frame_has_depth_loss(input.train_slot) ||
+        std::any_of(map.group_state.begin(), map.group_state.end(), [](uint32_t state) { return state != 0; }) ||
+        !isMeasuredOptimizerMap(trainer.get_splat_group_ids(), session.muted_seed_splats, map.num_splats) ||
+        frame.camera.w <= 0 || frame.camera.h <= 0 || frame.buffer.deviceBuffer.buffer == VK_NULL_HANDLE ||
+        frame.buffer.deviceBuffer.size != 4 * static_cast<size_t>(frame.camera.w) * frame.camera.h)
+        return VKSPLAT_SESSION_BAD_STATE;
+
+    return VKSPLAT_SESSION_OK;
+}
+}  // namespace
+
 VkSplatSessionStatus vksplat_session_optimize_train_slot_v1(
     VkSplatSession *session, const VkSplatTrainSlotOptimizeV1 *input, VkSplatMeasuredOptimizeReceiptV1 *out
 ) {
@@ -905,37 +966,68 @@ VkSplatSessionStatus vksplat_session_optimize_train_slot_v1(
         input->expected_generation == 0 || input->expected_optimizer_step >= std::numeric_limits<int>::max() - 1 ||
         input->backward_mode > VKSPLAT_MEASURED_OPTIMIZER_STREAMING_WINDOWED)
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
-    if (session->map_state == VkSplatSession::MapState::Failed)
-        return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
-    if (session->map_state != VkSplatSession::MapState::Seeded || !session->muted_seed_splats)
-        return VKSPLAT_SESSION_BAD_STATE;
-
-    auto& training = session->training;
-    auto& trainer = training.trainer;
-    if (trainer.get_map_generation() != input->expected_generation)
-        return VKSPLAT_SESSION_STALE_GENERATION;
-    const auto slot_status = session->optimizer.check_slot(input->train_slot, trainer.num_train(),
-                                                           input->expected_optimizer_step);
-    if (slot_status != VKSPLAT_SESSION_OK)
-        return slot_status;
-    const auto& map = training.buffers;
-    const auto& frame = trainer.get_train_image(input->train_slot);
-    const auto& config = training.config;
-    if (!trainer.requiresStrictResults() || trainer.isCommandBatchInProgress() ||
-        !config.external_strategy_mode || !config.freeze_skip_backward || config.sparse_tile_quantile != 0.0f ||
-        config.ago_param_mask != TrainerConfig::AGO_PARAM_ALL || config.freeze_geometry_after_iter != 0 ||
-        trainer.get_ago_telemetry_enabled() || trainer.get_use_active_index_dispatch() ||
-        trainer.has_per_gaussian_param_masks() || !trainer.get_splat_states().empty() ||
-        trainer.frame_has_depth_loss(input->train_slot) ||
-        std::any_of(map.group_state.begin(), map.group_state.end(), [](uint32_t state) { return state != 0; }) ||
-        !isMeasuredOptimizerMap(trainer.get_splat_group_ids(), session->muted_seed_splats, map.num_splats) ||
-        frame.camera.w <= 0 || frame.camera.h <= 0 || frame.buffer.deviceBuffer.buffer == VK_NULL_HANDLE ||
-        frame.buffer.deviceBuffer.size != 4 * static_cast<size_t>(frame.camera.w) * frame.camera.h)
-        return VKSPLAT_SESSION_BAD_STATE;
+    const auto status = validateTrainSlotOptimizer(*session, *input);
+    if (status != VKSPLAT_SESSION_OK)
+        return status;
 
     const VkSplatMeasuredOptimizeV1 operation{input->expected_generation, input->train_slot,
                                                input->expected_optimizer_step + 1, input->backward_mode};
     return settleOptimizer(*session, operation, out, true);
+}
+
+VkSplatSessionStatus vksplat_session_optimize_train_slot_depth_v1(
+    VkSplatSession *session, const VkSplatTrainSlotDepthOptimizeV1 *input,
+    VkSplatTrainSlotDepthOptimizeReceiptV1 *out
+) {
+    if (!session || !aligned(input) || !aligned(out))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    const auto start = reinterpret_cast<uintptr_t>(input);
+    const auto end = reinterpret_cast<uintptr_t>(out);
+    const bool overlaps = end >= start ? end - start < sizeof(*input) : start - end < sizeof(*out);
+    const auto& step = input->step;
+    if (overlaps || start > UINTPTR_MAX - sizeof(*input) || end > UINTPTR_MAX - sizeof(*out) ||
+        !step.expected_generation || step.expected_optimizer_step >= std::numeric_limits<int>::max() - 1 ||
+        step.backward_mode != VKSPLAT_MEASURED_OPTIMIZER_CONCURRENT ||
+        !std::isfinite(input->depth_weight) || input->depth_weight <= 0.0f ||
+        !std::isfinite(input->depth_huber_delta_m) || input->depth_huber_delta_m <= 0.0f)
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    const auto status = validateTrainSlotOptimizer(*session, step);
+    if (status != VKSPLAT_SESSION_OK)
+        return status;
+
+    auto& trainer = session->training.trainer;
+    const auto& frame = trainer.get_train_image(step.train_slot);
+    const auto& operand = frame.depth_weight.deviceBuffer;
+    const auto depth_bytes = ((uint64_t{frame.depth_width} * frame.depth_height + 1) / 2) * sizeof(uint32_t);
+    if (!frame.has_depth || frame.depth_format != 1 || !frame.depth_width || !frame.depth_height ||
+        frame.depth_width > kMaxFrameDimension || frame.depth_height > kMaxFrameDimension ||
+        static_cast<uint32_t>(frame.camera.w) > kMaxFrameDimension ||
+        static_cast<uint32_t>(frame.camera.h) > kMaxFrameDimension ||
+        operand.buffer == VK_NULL_HANDLE || operand.size != depth_bytes)
+        return VKSPLAT_SESSION_BAD_STATE;
+
+    const auto inverse_scale = 1.0f / trainer.get_world_to_normalized_scale();
+    const auto pixels = static_cast<float>(frame.camera.w * frame.camera.h);
+    const auto per_pixel_weight = input->depth_weight / pixels;
+    if (!std::isfinite(inverse_scale) || inverse_scale <= 0.0f ||
+        per_pixel_weight <= 0.0f || !std::isfinite(per_pixel_weight * inverse_scale))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+
+    VkSplatTrainSlotDepthOptimizeReceiptV1 receipt{};
+    receipt.applied_depth_weight = input->depth_weight;
+    receipt.applied_depth_huber_delta_m = input->depth_huber_delta_m;
+    try {
+        vksplat::native::ScopedDepthObjective active(session->training, input->depth_weight, input->depth_huber_delta_m);
+        const VkSplatMeasuredOptimizeV1 operation{step.expected_generation, step.train_slot,
+                                                  step.expected_optimizer_step + 1, step.backward_mode};
+        const auto settled = settleOptimizer(*session, operation, &receipt.step, true, &receipt);
+        if (settled != VKSPLAT_SESSION_OK)
+            return settled;
+    } catch (const std::invalid_argument&) {
+        return checkedFailure(*session, true, VKSPLAT_SESSION_INVALID_ARGUMENT);
+    }
+    *out = receipt;
+    return VKSPLAT_SESSION_OK;
 }
 
 namespace {
