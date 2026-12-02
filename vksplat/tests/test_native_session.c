@@ -35,12 +35,11 @@ int main(void) {
     CHECK(vksplat_session_optimize_measured_v1(first, &optimization, &optimizer_receipt) ==
           VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(optimizer_receipt.queue_submissions == 99);
-    float moments[5] = {1, 2, 3, 4, 5};
-    const VkSplatMeasuredAdamOutputV1 adam = {
-        1, 48, &moments[0], &moments[1], &moments[2], &moments[3], &moments[4]
-    };
+    float xyz[6] = {1}, sh_first[1536] = {2}, sh_second[1536] = {3};
+    float rotation[8] = {4}, scales_opacity[8] = {5};
+    const VkSplatMeasuredAdamOutputV1 adam = {1, 1536, xyz, sh_first, sh_second, rotation, scales_opacity};
     CHECK(vksplat_session_read_measured_adam_v1(first, 1, 0, &adam) == VKSPLAT_SESSION_BAD_STATE);
-    CHECK(moments[0] == 1 && moments[4] == 5);
+    CHECK(xyz[0] == 1 && sh_first[0] == 2 && sh_second[0] == 3 && rotation[0] == 4 && scales_opacity[0] == 5);
     vksplat_session_destroy(first);
     generation = 99;
     CHECK(vksplat_session_get_map_generation(second, &generation) == VKSPLAT_SESSION_OK);

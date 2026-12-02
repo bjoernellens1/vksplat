@@ -77,7 +77,6 @@ void configure_measured_optimizer(VulkanGSTraining& training) {
     config.refine_stop_iter = 200'000;
     config.refine_every = 100;
     config.cap_max = 400'000;
-    training.trainer.forceBackwardImpl(1);
 }
 
 struct VulkanSessionLease {
@@ -107,7 +106,7 @@ struct VkSplatSession {
     uint64_t last_measured_append_slot = UINT64_MAX;
     uint64_t last_optimized_slot = UINT64_MAX;
     uint32_t last_optimizer_step = 0;
-    bool optimizer_work_unsettled = false;
+    bool requires_full_queue_drain = false;
 
     ~VkSplatSession() {
         training.trainer.discardCommandBatch();
@@ -139,7 +138,7 @@ VkSplatSessionStatus vksplat_session_create(VkSplatSession **out) {
 
 void vksplat_session_destroy(VkSplatSession *session) {
     if (session && session->map_state == VkSplatSession::MapState::Failed &&
-        !session->training.trainer.drainFailedSession(!session->optimizer_work_unsettled)) {
+        !session->training.trainer.drainFailedSession(!session->requires_full_queue_drain)) {
         std::fputs("VkSplat quarantined a device whose driver could not confirm queue retirement.\n", stderr);
         return;
     }
@@ -631,6 +630,13 @@ VkSplatSessionStatus vksplat_session_optimize_measured_v1(
 
     const bool windowed = input->backward_mode == VKSPLAT_MEASURED_OPTIMIZER_WINDOWED;
     try {
+        trainer.forceBackwardImpl(1);
+    } catch (const std::invalid_argument &) {
+        return VKSPLAT_SESSION_BAD_STATE;
+    } catch (...) {
+        return VKSPLAT_SESSION_INTERNAL_ERROR;
+    }
+    try {
         const auto initial_uids = trainer.get_splat_uids();
         if (initial_uids.empty() || initial_uids.size() != training.buffers.num_splats)
             return VKSPLAT_SESSION_INTERNAL_ERROR;
@@ -639,7 +645,7 @@ VkSplatSessionStatus vksplat_session_optimize_measured_v1(
         // starts, only a fully settled, checked result can make the map usable.
         session->map_state = VkSplatSession::MapState::Failed;
         // An append fence cannot prove earlier compute work has retired.
-        session->optimizer_work_unsettled = true;
+        session->requires_full_queue_drain = true;
         training.persplat_probe_mode_ = windowed ? VulkanGSTraining::PerSplatProbeMode::Windowed
                                                 : VulkanGSTraining::PerSplatProbeMode::Off;
         training.persplat_probe_max_windows_ = windowed ? DeterministicBackward::kMaxWindows : 0;
@@ -666,7 +672,7 @@ VkSplatSessionStatus vksplat_session_optimize_measured_v1(
                 input->optimizer_step, input->backward_mode, loss};
         session->last_optimized_slot = input->train_slot;
         session->last_optimizer_step = input->optimizer_step;
-        session->optimizer_work_unsettled = false;
+        session->requires_full_queue_drain = false;
         session->map_state = VkSplatSession::MapState::Seeded;
         return VKSPLAT_SESSION_OK;
     } catch (const std::bad_alloc &) {
@@ -721,14 +727,14 @@ VkSplatSessionStatus vksplat_session_read_measured_adam_v1(
             snapshots[i].resize(spans[i].values);
         }
         session->map_state = VkSplatSession::MapState::Failed;
-        session->optimizer_work_unsettled = true;
+        session->requires_full_queue_drain = true;
         for (size_t i = 0; i < spans.size(); ++i) {
             trainer.downloadDeviceSlice(spans[i].buffer.deviceBuffer, 0, snapshots[i].data(),
                 spans[i].values * sizeof(float), VulkanGSPipeline::DeviceReadbackSource::TransferAndComputeWrite);
         }
         for (size_t i = 0; i < spans.size(); ++i)
             std::copy(snapshots[i].begin(), snapshots[i].end(), spans[i].destination);
-        session->optimizer_work_unsettled = false;
+        session->requires_full_queue_drain = false;
         session->map_state = VkSplatSession::MapState::Seeded;
         return VKSPLAT_SESSION_OK;
     } catch (const std::bad_alloc &) {
