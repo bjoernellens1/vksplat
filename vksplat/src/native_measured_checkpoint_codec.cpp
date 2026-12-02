@@ -11,7 +11,12 @@
 
 namespace vksplat::native {
 namespace {
-constexpr std::array<char, 8> kMagic{'V','K','S','M','C','K','0','1'};
+constexpr std::array<char, 8> kLegacyMagic{'V','K','S','M','C','K','0','1'};
+constexpr std::array<char, 8> kPackedMagic{'V','K','S','P','C','K','0','1'};
+
+const auto& checkpointMagic(MeasuredCheckpointProfile profile) {
+    return profile == MeasuredCheckpointProfile::PackedU16 ? kPackedMagic : kLegacyMagic;
+}
 
 struct WirePrefix {
     std::array<char, 8> magic;
@@ -30,6 +35,14 @@ struct WireSlot {
     std::array<float, 16> world_to_camera_normalized;
 };
 
+struct WirePackedDepth {
+    uint32_t width;
+    uint32_t height;
+    uint32_t format;
+    uint32_t reserved;
+};
+
+static_assert(sizeof(WirePackedDepth) == 16);
 static_assert(sizeof(VkSplatMeasuredCheckpointInfoV1) == 176 && sizeof(WirePrefix) == 192 && sizeof(WireSlot) == 104);
 static_assert(sizeof(float) == 4 && sizeof(double) == 8 && std::numeric_limits<float>::is_iec559 &&
               std::numeric_limits<double>::is_iec559);
@@ -109,18 +122,20 @@ uint64_t checkpointPrefixSize(uint64_t live_splats) {
     return sizeof(WirePrefix) + live_splats * sizeof(uint64_t) + std::accumulate(sizes.begin(), sizes.end(), UINT64_C(0));
 }
 
-uint64_t checkpointSlotSize(size_t id_bytes, uint32_t width, uint32_t height) {
+uint64_t checkpointSlotSize(size_t id_bytes, uint32_t width, uint32_t height,
+    MeasuredCheckpointProfile profile, uint32_t depth_width, uint32_t depth_height) {
     if (id_bytes == 0 || id_bytes > 255)
         throw std::invalid_argument("Native checkpoint source ID length is out of range");
-    const auto sizes = measuredTrainSlotByteSizes(width, height);
-    return sizeof(WireSlot) + id_bytes + sizes[0] + sizes[1];
+    const auto sizes = measuredTrainSlotByteSizes(width, height, profile, depth_width, depth_height);
+    const size_t extension = profile == MeasuredCheckpointProfile::PackedU16 ? sizeof(WirePackedDepth) : 0;
+    return sizeof(WireSlot) + extension + id_bytes + sizes[0] + sizes[1];
 }
 
 void writeCheckpointPrefix(CheckpointWriter& writer, const VkSplatMeasuredCheckpointInfoV1& info,
-                           const MeasuredMapState& map) {
+                           const MeasuredMapState& map, MeasuredCheckpointProfile profile) {
     if (!validCheckpointBoundary(info) || !mapAgreesWithBoundary(map, info))
         throw std::invalid_argument("Native checkpoint prefix has inconsistent boundary data");
-    const WirePrefix wire{kMagic, info, map.applied_adam_step, static_cast<uint32_t>(map.parameter_mask_count)};
+    const WirePrefix wire{checkpointMagic(profile), info, map.applied_adam_step, static_cast<uint32_t>(map.parameter_mask_count)};
     writer.write(&wire, sizeof(wire));
     writer.write(map.uids.data(), map.uids.size() * sizeof(uint64_t));
     for (const auto& bytes : map.device)
@@ -128,14 +143,15 @@ void writeCheckpointPrefix(CheckpointWriter& writer, const VkSplatMeasuredCheckp
 }
 
 MeasuredCheckpointPrefix readCheckpointPrefix(CheckpointReader& reader, size_t max_buffer_bytes,
-                                              const VkSplatMeasuredCheckpointInfoV1* expected) {
+    const VkSplatMeasuredCheckpointInfoV1* expected, MeasuredCheckpointProfile profile) {
     WirePrefix wire{};
     reader.read(&wire, sizeof(wire));
     const auto& info = wire.info;
-    if (wire.magic != kMagic || info.native_bytes != reader.length() || !validCheckpointBoundary(info))
+    if (wire.magic != checkpointMagic(profile) || info.native_bytes != reader.length() || !validCheckpointBoundary(info))
         throw std::invalid_argument("Native checkpoint prefix or version is invalid");
     const uint64_t prefix_bytes = checkpointPrefixSize(info.live_splats);
-    if (prefix_bytes > info.native_bytes || info.train_slots > (info.native_bytes - prefix_bytes) / (sizeof(WireSlot) + 13))
+    const auto minimum_slot_bytes = checkpointSlotSize(1, 1, 1, profile, 1, 1);
+    if (prefix_bytes > info.native_bytes || info.train_slots > (info.native_bytes - prefix_bytes) / minimum_slot_bytes)
         throw std::invalid_argument("Native checkpoint payload extents are truncated");
     if (expected && std::memcmp(&info, expected, sizeof(info)) != 0)
         throw CheckpointBoundaryMismatch("Native checkpoint boundary differs from the authorized state");
@@ -161,28 +177,43 @@ MeasuredCheckpointPrefix readCheckpointPrefix(CheckpointReader& reader, size_t m
     return result;
 }
 
-void writeCheckpointSlot(CheckpointWriter& writer, const MeasuredTrainSlotState& slot) {
-    if (!validMeasuredTrainSlotState(slot))
+void writeCheckpointSlot(CheckpointWriter& writer, const MeasuredTrainSlotState& slot,
+                         MeasuredCheckpointProfile profile) {
+    if (slot.depth_format != static_cast<uint32_t>(profile) || !validMeasuredTrainSlotState(slot))
         throw std::invalid_argument("Native checkpoint training slot data is invalid");
     const WireSlot wire{slot.slot, static_cast<uint32_t>(slot.source_id.size()), slot.width, slot.height, 0,
                         slot.fx, slot.fy, slot.cx, slot.cy, slot.world_to_camera_normalized};
     writer.write(&wire, sizeof(wire));
+    if (profile == MeasuredCheckpointProfile::PackedU16) {
+        const WirePackedDepth depth{slot.depth_width, slot.depth_height, slot.depth_format, 0};
+        writer.write(&depth, sizeof(depth));
+    }
     writer.write(slot.source_id.data(), slot.source_id.size());
     writer.write(slot.rgba.data(), slot.rgba.size());
     writer.write(slot.depth_weight.data(), slot.depth_weight.size());
 }
 
-MeasuredTrainSlotState readCheckpointSlot(CheckpointReader& reader, uint64_t expected_slot, size_t max_buffer_bytes) {
+MeasuredTrainSlotState readCheckpointSlot(CheckpointReader& reader, uint64_t expected_slot, size_t max_buffer_bytes,
+                                          MeasuredCheckpointProfile profile) {
+    const auto start = reader.position();
     WireSlot wire{};
     reader.read(&wire, sizeof(wire));
-    if (wire.slot != expected_slot || wire.slot > SIZE_MAX || wire.reserved != 0 ||
-        checkpointSlotSize(wire.source_id_bytes, wire.width, wire.height) - sizeof(wire) > reader.remaining())
+    WirePackedDepth depth{};
+    if (profile == MeasuredCheckpointProfile::PackedU16) {
+        reader.read(&depth, sizeof(depth));
+        if (depth.format != static_cast<uint32_t>(profile) || depth.reserved != 0)
+            throw std::invalid_argument("Native checkpoint requires packed depth format 1");
+    }
+    const auto bytes = checkpointSlotSize(wire.source_id_bytes, wire.width, wire.height,
+                                          profile, depth.width, depth.height);
+    if (wire.slot != expected_slot || wire.slot > SIZE_MAX || wire.reserved != 0 || bytes > reader.length() - start)
         throw std::invalid_argument("Native checkpoint training slot order or extent is invalid");
-    const auto sizes = measuredTrainSlotByteSizes(wire.width, wire.height);
+    const auto sizes = measuredTrainSlotByteSizes(wire.width, wire.height, profile, depth.width, depth.height);
     if (std::max(sizes[0], sizes[1]) > max_buffer_bytes)
         throw CheckpointStorageLimit("Native checkpoint slot exceeds the device storage limit");
     MeasuredTrainSlotState state{static_cast<size_t>(wire.slot), {}, wire.width, wire.height, wire.fx, wire.fy,
-                                 wire.cx, wire.cy, wire.world_to_camera_normalized, {}, {}};
+                                 wire.cx, wire.cy, wire.world_to_camera_normalized, {}, {},
+                                 depth.format, depth.width, depth.height};
     state.source_id.resize(wire.source_id_bytes);
     reader.read(state.source_id.data(), state.source_id.size());
     state.rgba.resize(sizes[0]);
@@ -194,17 +225,39 @@ MeasuredTrainSlotState readCheckpointSlot(CheckpointReader& reader, uint64_t exp
     return state;
 }
 
-void verifyCheckpointSlots(CheckpointReader& reader, uint64_t count, size_t max_buffer_bytes,
-                           VkSplatCheckpointVerifySlotV1 verify, void* context) {
-    if (!verify)
-        throw std::invalid_argument("Native checkpoint slot verifier is required");
+namespace {
+
+template<typename Verify>
+void verifySlots(CheckpointReader& reader, uint64_t count, size_t max_buffer_bytes,
+                 MeasuredCheckpointProfile profile, Verify verify) {
     for (uint64_t i = 0; i < count; ++i) {
-        const auto slot = readCheckpointSlot(reader, i, max_buffer_bytes);
-        if (verify(context, i, slot.source_id.data(), static_cast<uint32_t>(slot.source_id.size())) != 0)
+        const auto slot = readCheckpointSlot(reader, i, max_buffer_bytes, profile);
+        if (verify(i, slot) != 0)
             throw std::invalid_argument("Native checkpoint training identity differs from authorized history");
     }
     if (reader.remaining() != 0)
         throw std::invalid_argument("Native checkpoint has trailing data");
 }
+}  // namespace
 
+void verifyCheckpointSlots(CheckpointReader& reader, uint64_t count, size_t max_buffer_bytes,
+                           VkSplatCheckpointVerifySlotV1 verify, void* context) {
+    if (!verify)
+        throw std::invalid_argument("Native checkpoint slot verifier is required");
+    verifySlots(reader, count, max_buffer_bytes, MeasuredCheckpointProfile::AlignedFp32,
+        [&](uint64_t i, const MeasuredTrainSlotState& slot) {
+            return verify(context, i, slot.source_id.data(), static_cast<uint32_t>(slot.source_id.size()));
+        });
+}
+
+void verifyCheckpointSlots(CheckpointReader& reader, uint64_t count, size_t max_buffer_bytes,
+                           VkSplatCheckpointVerifyPackedSlotV1 verify, void* context) {
+    if (!verify)
+        throw std::invalid_argument("Native checkpoint slot verifier is required");
+    verifySlots(reader, count, max_buffer_bytes, MeasuredCheckpointProfile::PackedU16,
+        [&](uint64_t i, const MeasuredTrainSlotState& slot) {
+            return verify(context, i, slot.source_id.data(), static_cast<uint32_t>(slot.source_id.size()),
+                          slot.width, slot.height, slot.depth_width, slot.depth_height);
+        });
+}
 }  // namespace vksplat::native

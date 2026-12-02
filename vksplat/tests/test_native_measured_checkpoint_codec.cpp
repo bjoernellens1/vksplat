@@ -44,6 +44,14 @@ int32_t acceptSlot(void* context, uint64_t slot, const char* source, uint32_t le
     return 0;
 }
 
+int32_t acceptPackedSlot(void* context, uint64_t slot, const char* source, uint32_t length,
+                         uint32_t width, uint32_t height, uint32_t depth_width, uint32_t depth_height) {
+    if (slot > 1 || (slot == 0 ? (width != 3 || height != 2 || depth_width != 3 || depth_height != 1)
+                              : (width != 2 || height != 4 || depth_width != 1 || depth_height != 3)))
+        return 1;
+    return acceptSlot(context, slot, source, length);
+}
+
 template<typename Read>
 void expectInvalid(Read read) {
     try {
@@ -197,4 +205,99 @@ int main() {
     reader.seek(slot_offset);
     expectInvalid([&] { verifyCheckpointSlots(reader, decoded.info.train_slots, kMaxBufferBytes, acceptSlot, &io); });
     assert(io.checked_slots == (std::vector<uint64_t>{0}));
+
+    // The packed profile owns an independent depth grid and holds the exact
+    // little-endian uint16 millimetres, including the odd last word's padding.
+    using Profile = MeasuredCheckpointProfile;
+    assert(std::memcmp(io.bytes.data(), "VKSMCK01", 8) == 0);
+    assert(checkpointSlotSize(12, 3, 2) == 104 + 12 + 24 + 48);
+    slot.slot = 0;
+    slot.source_id = "checkpoint_0";
+    slot.depth_format = 1;
+    slot.depth_width = 3;
+    slot.depth_height = 1;
+    slot.depth_weight = {0, 0, 0xe8, 3, 0xff, 0xff, 0, 0};
+    auto second = slot;
+    second.slot = 1;
+    second.source_id = "checkpoint_1";
+    second.width = 2;
+    second.height = 4;
+    second.rgba.assign(32, 63);
+    second.depth_width = 1;
+    second.depth_height = 3;
+    second.depth_weight = {0xb8, 0x0b, 0, 0, 0x90, 1, 0, 0};
+    const auto first_bytes = checkpointSlotSize(slot.source_id.size(), 3, 2, Profile::PackedU16, 3, 1);
+    const auto second_bytes = checkpointSlotSize(second.source_id.size(), 2, 4, Profile::PackedU16, 1, 3);
+    assert(first_bytes == 120 + 12 + 24 + 8 && second_bytes == 120 + 12 + 32 + 8);
+    assert(validMeasuredTrainSlotState(slot) && validMeasuredTrainSlotState(second));
+
+    auto packed_info = info;
+    packed_info.native_bytes = checkpointPrefixSize(info.live_splats) + first_bytes + second_bytes;
+    IO packed_io;
+    CheckpointWriter packed_writer(packed_info.native_bytes, writeBytes, &packed_io);
+    writeCheckpointPrefix(packed_writer, packed_info, map, Profile::PackedU16);
+    writeCheckpointSlot(packed_writer, slot, Profile::PackedU16);
+    writeCheckpointSlot(packed_writer, second, Profile::PackedU16);
+    assert(packed_writer.position() == packed_info.native_bytes);
+    assert(std::memcmp(packed_io.bytes.data(), "VKSPCK01", 8) == 0);
+    assert(vksplat_session_validate_packed_checkpoint_v1(packed_info.native_bytes, readAt, acceptPackedSlot,
+                                                        &packed_io, &validated) == VKSPLAT_SESSION_OK);
+    assert(packed_io.checked_slots == (std::vector<uint64_t>{0,1}));
+    assert(std::memcmp(&packed_info, &validated, sizeof(packed_info)) == 0);
+
+    const auto pristine = packed_io.bytes;
+    packed_io.checked_slots.clear();
+    assert(vksplat_session_validate_checkpoint_v1(packed_info.native_bytes, readAt, acceptSlot,
+                                                 &packed_io, &validated) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    assert(packed_io.checked_slots.empty());
+    io.bytes.push_back(0);
+    io.checked_slots.clear();
+    assert(vksplat_session_validate_packed_checkpoint_v1(info.native_bytes, readAt, acceptPackedSlot,
+                                                        &io, &validated) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    assert(io.checked_slots.empty());
+
+    CheckpointReader packed_reader(packed_info.native_bytes, readAt, &packed_io);
+    const auto decoded_packed = readCheckpointPrefix(packed_reader, kMaxBufferBytes, &packed_info, Profile::PackedU16);
+    assert(decoded_packed.map.device == map.device && decoded_packed.map.uids == map.uids);
+    assert(packed_reader.position() == slot_offset);
+    const auto first_packed = readCheckpointSlot(packed_reader, 0, kMaxBufferBytes, Profile::PackedU16);
+    const auto second_packed = readCheckpointSlot(packed_reader, 1, kMaxBufferBytes, Profile::PackedU16);
+    assert(first_packed.depth_weight == slot.depth_weight && second_packed.depth_weight == second.depth_weight);
+    assert(first_packed.width == 3 && first_packed.depth_width == 3 && first_packed.depth_height == 1);
+    assert(second_packed.width == 2 && second_packed.depth_width == 1 && second_packed.depth_height == 3);
+    assert(first_packed.world_to_camera_normalized == slot.world_to_camera_normalized);
+    assert(first_packed.rgba == slot.rgba && second_packed.rgba == second.rgba && !packed_reader.remaining());
+
+    // Coherent but unauthorized depth orientation, then invalid depth format.
+    const size_t second_slot = slot_offset + first_bytes;
+    const auto check_refusal = [&] {
+        packed_io.checked_slots.clear();
+        validated = untouched;
+        assert(vksplat_session_validate_packed_checkpoint_v1(packed_info.native_bytes, readAt, acceptPackedSlot,
+                                                            &packed_io, &validated) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+        assert(std::memcmp(&validated, &untouched, sizeof(validated)) == 0);
+        assert(packed_io.checked_slots == (std::vector<uint64_t>{0}));
+        packed_io.bytes = pristine;
+    };
+    std::swap(packed_io.bytes[second_slot + 104], packed_io.bytes[second_slot + 108]);
+    check_refusal();
+    packed_io.bytes[second_slot + 112] = 0;
+    check_refusal();
+    packed_io.bytes[second_slot + 116] = 1;  // Reserved packed field.
+    check_refusal();
+    packed_io.bytes[second_slot + 106] = 1;  // Depth width exceeds 4096.
+    check_refusal();
+    packed_io.bytes.back() = 0x7f;  // Upper half of the second slot's odd final u32.
+    check_refusal();
+    auto invalid_packed = second;
+    invalid_packed.depth_weight.back() = 0x7f;
+    assert(!validMeasuredTrainSlotState(invalid_packed));
+    expectInvalid([&] { writeCheckpointSlot(packed_writer, invalid_packed, Profile::PackedU16); });
+    packed_io.checked_slots.clear();
+    packed_reader.seek(slot_offset);
+    try {
+        verifyCheckpointSlots(packed_reader, 2, 31, acceptPackedSlot, &packed_io);
+        assert(false);
+    } catch (const CheckpointStorageLimit&) {}
+    assert(packed_io.checked_slots == (std::vector<uint64_t>{0}));
 }

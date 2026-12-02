@@ -543,6 +543,10 @@ typedef int32_t (*VkSplatCheckpointWriteV1)(void* context, const uint8_t* input,
 typedef int32_t (*VkSplatCheckpointVerifySlotV1)(void* context, uint64_t train_slot,
                                                  const char* source_id, uint32_t source_id_bytes);
 
+typedef int32_t (*VkSplatCheckpointVerifyPackedSlotV1)(void* context, uint64_t train_slot,
+    const char* source_id, uint32_t source_id_bytes, uint32_t rgb_width, uint32_t rgb_height,
+    uint32_t depth_width, uint32_t depth_height);
+
 typedef struct VkSplatMeasuredCheckpointInfoV1 {
     uint64_t native_bytes;
     uint64_t map_generation;
@@ -604,6 +608,29 @@ typedef struct VkSplatMeasuredCheckpointWorkV1 {
 VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_restore_checkpoint_v3(
     VkSplatSession *candidate, uint64_t native_bytes, VkSplatCheckpointReadAtV1 read_at,
     VkSplatCheckpointVerifySlotV1 verify_slot, void* context,
+    const VkSplatMeasuredCheckpointInfoV1 *expected, VkSplatMeasuredCheckpointInfoV1 *out,
+    VkSplatMeasuredCheckpointWorkV1 *work
+);
+
+/* Distinct packed profile. Every historical slot must be format 1 with
+ * exact packed u16 millimetres on its registered depth grid. Odd final words
+ * require zero in the upper half. The same callback, preflight, and work
+ * settlement rules apply. Loss policy belongs to the calling application. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_packed_checkpoint_info_v1(
+    VkSplatSession *session, uint64_t expected_generation, uint32_t expected_optimizer_step,
+    VkSplatMeasuredCheckpointInfoV1 *out
+);
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_write_packed_checkpoint_v1(
+    VkSplatSession *session, uint64_t expected_generation, uint32_t expected_optimizer_step,
+    VkSplatCheckpointWriteV1 write, void* context
+);
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_validate_packed_checkpoint_v1(
+    uint64_t native_bytes, VkSplatCheckpointReadAtV1 read_at, VkSplatCheckpointVerifyPackedSlotV1 verify_slot,
+    void* context, VkSplatMeasuredCheckpointInfoV1 *out
+);
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_restore_packed_checkpoint_v1(
+    VkSplatSession *candidate, uint64_t native_bytes, VkSplatCheckpointReadAtV1 read_at,
+    VkSplatCheckpointVerifyPackedSlotV1 verify_slot, void* context,
     const VkSplatMeasuredCheckpointInfoV1 *expected, VkSplatMeasuredCheckpointInfoV1 *out,
     VkSplatMeasuredCheckpointWorkV1 *work
 );

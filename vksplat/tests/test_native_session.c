@@ -30,6 +30,16 @@ static int32_t checkpoint_verify_slot(void *context, uint64_t slot, const char *
     return 1;
 }
 
+static int32_t checkpoint_verify_packed_slot(void *context, uint64_t slot, const char *id, uint32_t length,
+                                            uint32_t width, uint32_t height,
+                                            uint32_t depth_width, uint32_t depth_height) {
+    (void)width;
+    (void)height;
+    (void)depth_width;
+    (void)depth_height;
+    return checkpoint_verify_slot(context, slot, id, length);
+}
+
 static int check_checkpoint_refusal(VkSplatSession *session) {
     _Static_assert(sizeof(VkSplatMeasuredCheckpointInfoV1) == 176, "Unexpected checkpoint C layout");
     VkSplatMeasuredCheckpointInfoV1 output;
@@ -72,6 +82,17 @@ static int check_checkpoint_refusal(VkSplatSession *session) {
     CHECK(calls == 0 && memcmp(&work, &work_before, sizeof(work)) == 0);
     CHECK(vksplat_session_validate_checkpoint_v1(1, checkpoint_read, checkpoint_verify_slot, &calls, &output) ==
           VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_packed_checkpoint_info_v1(NULL, 1, 1, &output) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_packed_checkpoint_info_v1(session, 1, 1, &output) == VKSPLAT_SESSION_BAD_STATE);
+    CHECK(vksplat_session_write_packed_checkpoint_v1(session, 1, 1, checkpoint_write, &calls) ==
+          VKSPLAT_SESSION_BAD_STATE);
+    CHECK(vksplat_session_validate_packed_checkpoint_v1(1, checkpoint_read, checkpoint_verify_packed_slot, &calls,
+                                                        &output) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_restore_packed_checkpoint_v1(session, 1, checkpoint_read, checkpoint_verify_packed_slot,
+                    &calls, &expected, &output, (void*)&output) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_restore_packed_checkpoint_v1(session, 1, checkpoint_read, checkpoint_verify_packed_slot,
+                    &calls, &expected, &output, &work) == VKSPLAT_SESSION_BAD_STATE);
+    CHECK(memcmp(&work, &work_before, sizeof(work)) == 0);
     CHECK(calls == 0 && memcmp(before, &output, sizeof(output)) == 0);
     return 0;
 }

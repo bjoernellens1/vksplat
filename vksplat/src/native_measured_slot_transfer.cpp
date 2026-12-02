@@ -46,19 +46,35 @@ VulkanGSTrainer::Camera restoreCamera(const MeasuredTrainSlotState& state) {
 }
 }  // namespace
 
-std::array<size_t, 2> measuredTrainSlotByteSizes(uint32_t width, uint32_t height) {
+std::array<size_t, 2> measuredTrainSlotByteSizes(uint32_t width, uint32_t height,
+    MeasuredCheckpointProfile profile, uint32_t depth_width, uint32_t depth_height) {
     if (!validSlotGrid(width, height))
         throw std::invalid_argument("Measured checkpoint slot grid is out of range");
     const auto pixels = static_cast<size_t>(width) * height;
-    return {4 * pixels, 2 * pixels * sizeof(float)};
+    if (profile == MeasuredCheckpointProfile::AlignedFp32)
+        return {4 * pixels, 2 * pixels * sizeof(float)};
+    if (profile != MeasuredCheckpointProfile::PackedU16 || !validSlotGrid(depth_width, depth_height))
+        throw std::invalid_argument("Measured checkpoint packed depth grid or format is invalid");
+    const auto depth_pixels = static_cast<size_t>(depth_width) * depth_height;
+    return {4 * pixels, ((depth_pixels + 1) / 2) * sizeof(uint32_t)};
 }
 
 bool validMeasuredTrainSlotState(const MeasuredTrainSlotState& state) {
     if (!validSlotCamera(state))
         return false;
-    const auto sizes = measuredTrainSlotByteSizes(state.width, state.height);
+    const auto profile = static_cast<MeasuredCheckpointProfile>(state.depth_format);
+    const bool packed = profile == MeasuredCheckpointProfile::PackedU16;
+    if (packed ? !validSlotGrid(state.depth_width, state.depth_height)
+               : (profile != MeasuredCheckpointProfile::AlignedFp32 || state.depth_width || state.depth_height))
+        return false;
+    const auto sizes = measuredTrainSlotByteSizes(state.width, state.height, profile,
+                                                  state.depth_width, state.depth_height);
     if (state.rgba.size() != sizes[0] || state.depth_weight.size() != sizes[1])
         return false;
+    if (packed) {
+        const auto depth_pixels = static_cast<size_t>(state.depth_width) * state.depth_height;
+        return depth_pixels % 2 == 0 || (state.depth_weight[sizes[1] - 2] == 0 && state.depth_weight.back() == 0);
+    }
     for (size_t offset = 0; offset < sizes[1]; offset += 2 * sizeof(float)) {
         float pair[2];
         std::memcpy(pair, state.depth_weight.data() + offset, sizeof(pair));
@@ -68,15 +84,18 @@ bool validMeasuredTrainSlotState(const MeasuredTrainSlotState& state) {
     return true;
 }
 
-MeasuredTrainSlotState MeasuredTrainSlotTransfer::capture(VulkanGSTrainer& trainer, size_t slot) {
+MeasuredTrainSlotState MeasuredTrainSlotTransfer::capture(VulkanGSTrainer& trainer, size_t slot,
+                                                          MeasuredCheckpointProfile profile) {
     if (!MeasuredMapTransfer::settledProfile(trainer) || trainer.dataset_val.size() != 1 ||
         slot >= trainer.dataset_train.size())
         throw std::invalid_argument("Expected a settled measured training slot");
     const auto& image = trainer.dataset_train[slot];
     const auto& camera = image.camera;
+    const bool packed = profile == MeasuredCheckpointProfile::PackedU16;
     if (camera.model != VulkanGSTrainer::Camera::PINHOLE || !image.mask_path.empty() || !image.has_depth ||
-        image.depth_format != 0 || !validSlotGrid(camera.w, camera.h) ||
-        image.depth_width != static_cast<uint32_t>(camera.w) || image.depth_height != static_cast<uint32_t>(camera.h))
+        image.depth_format != static_cast<uint32_t>(profile) || !validSlotGrid(camera.w, camera.h) ||
+        (!packed && (image.depth_width != static_cast<uint32_t>(camera.w) ||
+                     image.depth_height != static_cast<uint32_t>(camera.h))))
         throw std::invalid_argument("Measured checkpoint slot camera or depth format is unsupported");
 
     MeasuredTrainSlotState state{};
@@ -93,7 +112,13 @@ MeasuredTrainSlotState MeasuredTrainSlotTransfer::capture(VulkanGSTrainer& train
             state.world_to_camera_normalized[4 * r + c] = camera.world_view_transform[c][r];
     if (!validSlotCamera(state))
         throw std::invalid_argument("Measured checkpoint slot calibration is invalid");
-    const auto sizes = measuredTrainSlotByteSizes(state.width, state.height);
+    state.depth_format = image.depth_format;
+    if (packed) {
+        state.depth_width = image.depth_width;
+        state.depth_height = image.depth_height;
+    }
+    const auto sizes = measuredTrainSlotByteSizes(state.width, state.height, profile,
+                                                  state.depth_width, state.depth_height);
     const std::array buffers{&image.buffer.deviceBuffer, &image.depth_weight.deviceBuffer};
     const std::array output{&state.rgba, &state.depth_weight};
     for (size_t i = 0; i < sizes.size(); ++i) {
@@ -133,9 +158,9 @@ uint64_t MeasuredTrainSlotTransfer::upload(VulkanGSTrainer& candidate, const Mea
     VulkanGSTrainer::DatasetImage image;
     image.image_path = state.source_id;
     image.camera = restoreCamera(state);
-    image.depth_width = state.width;
-    image.depth_height = state.height;
-    image.depth_format = 0;
+    image.depth_width = state.depth_format ? state.depth_width : state.width;
+    image.depth_height = state.depth_format ? state.depth_height : state.height;
+    image.depth_format = state.depth_format;
     image.has_depth = true;
     const std::array buffers{&image.buffer.deviceBuffer, &image.depth_weight.deviceBuffer};
     const std::array payloads{&state.rgba, &state.depth_weight};

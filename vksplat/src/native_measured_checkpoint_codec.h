@@ -54,14 +54,22 @@ struct MeasuredCheckpointPrefix {
 
 bool validCheckpointBoundary(const VkSplatMeasuredCheckpointInfoV1& info);
 uint64_t checkpointPrefixSize(uint64_t live_splats);
-uint64_t checkpointSlotSize(size_t id_bytes, uint32_t width, uint32_t height);
+uint64_t checkpointSlotSize(size_t id_bytes, uint32_t width, uint32_t height,
+    MeasuredCheckpointProfile profile = MeasuredCheckpointProfile::AlignedFp32,
+    uint32_t depth_width = 0, uint32_t depth_height = 0);
 void writeCheckpointPrefix(CheckpointWriter& writer, const VkSplatMeasuredCheckpointInfoV1& info,
-                           const MeasuredMapState& map);
+                           const MeasuredMapState& map,
+                           MeasuredCheckpointProfile profile = MeasuredCheckpointProfile::AlignedFp32);
 MeasuredCheckpointPrefix readCheckpointPrefix(CheckpointReader& reader, size_t max_buffer_bytes,
-                                              const VkSplatMeasuredCheckpointInfoV1* expected = nullptr);
-void writeCheckpointSlot(CheckpointWriter& writer, const MeasuredTrainSlotState& slot);
-MeasuredTrainSlotState readCheckpointSlot(CheckpointReader& reader, uint64_t expected_slot, size_t max_buffer_bytes);
+    const VkSplatMeasuredCheckpointInfoV1* expected = nullptr,
+    MeasuredCheckpointProfile profile = MeasuredCheckpointProfile::AlignedFp32);
+void writeCheckpointSlot(CheckpointWriter& writer, const MeasuredTrainSlotState& slot,
+    MeasuredCheckpointProfile profile = MeasuredCheckpointProfile::AlignedFp32);
+MeasuredTrainSlotState readCheckpointSlot(CheckpointReader& reader, uint64_t expected_slot, size_t max_buffer_bytes,
+    MeasuredCheckpointProfile profile = MeasuredCheckpointProfile::AlignedFp32);
 void verifyCheckpointSlots(CheckpointReader& reader, uint64_t count, size_t max_buffer_bytes,
                            VkSplatCheckpointVerifySlotV1 verify, void* context);
+void verifyCheckpointSlots(CheckpointReader& reader, uint64_t count, size_t max_buffer_bytes,
+                           VkSplatCheckpointVerifyPackedSlotV1 verify, void* context);
 
 }  // namespace vksplat::native
