@@ -1,6 +1,7 @@
 #include "native_measured_map_transfer.h"
 
 #include "gs_trainer.h"
+#include "native_checkpoint_device_transfer.h"
 #include "native_optimizer_cursor.h"
 
 #include <algorithm>
@@ -14,7 +15,6 @@ namespace vksplat::native {
 namespace {
 constexpr size_t kMaxMeasuredRows = 1u << 20;  // Retain the checked measured snapshot extent.
 constexpr size_t kGroupCount = kMeasuredResidualGroup + 1;
-constexpr size_t kTransferChunkBytes = 1u << 20;
 
 template<typename Buffers>
 auto mapBuffers(Buffers& b) {
@@ -33,23 +33,6 @@ bool validUidPrefix(const std::vector<uint64_t>& uids, uint64_t next_uid) {
     return true;
 }
 
-template<typename Copy>
-size_t transferChunks(size_t bytes, Copy copy) {
-    size_t count = 0;
-    for (size_t offset = 0; offset < bytes;) {
-        const size_t size = std::min(kTransferChunkBytes, bytes - offset);
-        copy(offset, size);
-        offset += size;
-        ++count;
-    }
-    return count;
-}
-
-void requireSettled(const VulkanGSPipeline::SubmissionProbe& submissions, uint64_t starting_fences,
-                    size_t expected) {
-    if (submissions.count != expected || PerfTimer::work_counters.fence_waits_total - starting_fences != expected)
-        throw std::runtime_error("Measured checkpoint transfers did not settle");
-}
 }  // namespace
 
 std::array<size_t, MeasuredMapFieldCount> measuredMapByteSizes(size_t rows) {

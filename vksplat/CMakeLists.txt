@@ -154,7 +154,8 @@ endif()
 
 if(VKSPLAT_BUILD_NATIVE_ABI)
     find_package(Threads REQUIRED)
-    add_library(vksplat_native_core OBJECT ${SOURCES} ${HEADERS} src/native_measured_map_transfer.cpp)
+    add_library(vksplat_native_core OBJECT ${SOURCES} ${HEADERS}
+        src/native_measured_map_transfer.cpp src/native_measured_slot_transfer.cpp)
     target_include_directories(vksplat_native_core PRIVATE include)
     target_link_libraries(vksplat_native_core PRIVATE Vulkan::Vulkan glm::glm Threads::Threads)
     target_compile_definitions(vksplat_native_core PRIVATE ${VKSPLAT_PLATFORM})
@@ -217,6 +218,12 @@ if(VKSPLAT_BUILD_NATIVE_ABI)
         target_compile_definitions(test_native_measured_map_transfer PRIVATE ${VKSPLAT_PLATFORM})
         target_include_directories(test_native_measured_map_transfer PRIVATE src)
         add_test(NAME native_measured_map_transfer_cpu COMMAND test_native_measured_map_transfer)
+        add_executable(test_native_measured_slot_transfer tests/test_native_measured_slot_transfer.cpp
+            $<TARGET_OBJECTS:vksplat_native_core>)
+        target_link_libraries(test_native_measured_slot_transfer PRIVATE Vulkan::Vulkan glm::glm Threads::Threads)
+        target_compile_definitions(test_native_measured_slot_transfer PRIVATE ${VKSPLAT_PLATFORM})
+        target_include_directories(test_native_measured_slot_transfer PRIVATE src)
+        add_test(NAME native_measured_slot_transfer_cpu COMMAND test_native_measured_slot_transfer)
         if(VKSPLAT_C7B_REGISTERED_CHECKPOINT)
             add_test(NAME native_c7b_registered_seed_cpu
                 COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_c7b_registered_seed.py"
