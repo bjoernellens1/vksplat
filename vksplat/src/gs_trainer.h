@@ -632,6 +632,7 @@ public:
     void reset_adc_host_readbacks() { adc_host_mask_readbacks_ = 0; }
     void set_group_state(VulkanGSPipelineBuffers& buffers, int32_t group_id, uint32_t state);
     void set_group_states(VulkanGSPipelineBuffers& buffers, const int32_t* gids, const uint32_t* states, size_t count);
+    void settleLegacyGroupTransfers(const VulkanGSPipelineBuffers& buffers);
     void ago_set_group_render_excluded(VulkanGSPipelineBuffers& buffers, int32_t group_id, bool excluded);
     void set_splat_states_sparse(VulkanGSPipelineBuffers& buffers, const uint32_t* rows, const uint32_t* states, size_t count);
     void set_splat_anchors(VulkanGSPipelineBuffers& buffers, const float* anchors_8, size_t count);

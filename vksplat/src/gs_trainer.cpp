@@ -5305,6 +5305,12 @@ void VulkanGSTrainer::set_group_state(
     set_group_states(buffers, &group_id, &state, 1);
 }
 
+void VulkanGSTrainer::settleLegacyGroupTransfers(const VulkanGSPipelineBuffers& buffers) {
+    DEVICE_GUARD;
+    bufferMemoryBarrier({{buffers.group_ids.deviceBuffer, TRANSFER_WRITE},
+                         {buffers.group_state.deviceBuffer, TRANSFER_WRITE}}, TRANSFER_COMPUTE_SHADER_READ);
+}
+
 void VulkanGSTrainer::ago_set_group_render_excluded(
     VulkanGSPipelineBuffers& buffers,
     int32_t group_id,

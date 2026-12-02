@@ -416,6 +416,40 @@ VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_optimize_measured_v1(
     VkSplatSession *session, const VkSplatMeasuredOptimizeV1 *input, VkSplatMeasuredOptimizeReceiptV1 *out
 );
 
+typedef struct VkSplatMode1ProtectedGroupRowV1 {
+    uint64_t uid;
+    uint32_t state; /* Legacy IMAGINED (1) or LOCKED (2). */
+    uint32_t reserved;
+} VkSplatMode1ProtectedGroupRowV1;
+
+typedef struct VkSplatMode1ProtectedGroupsV1 {
+    uint64_t expected_generation;
+    uint32_t expected_optimizer_step;
+    uint32_t reserved;
+    uint64_t row_count;
+    const VkSplatMode1ProtectedGroupRowV1 *rows;
+} VkSplatMode1ProtectedGroupsV1;
+
+typedef struct VkSplatMode1ProtectedGroupsReceiptV1 {
+    uint64_t map_generation_before;
+    uint64_t map_generation_after;
+    uint64_t row_count;
+    uint64_t queue_submissions;
+    uint32_t optimizer_step;
+    uint32_t freeze_flags;
+    uint32_t device_group_states[4];
+} VkSplatMode1ProtectedGroupsReceiptV1;
+
+/* From the ordinary measured profile, assign unique measured UIDs to fixed
+ * legacy groups 1 and 2. Compare the actual device membership and states before
+ * and after the edit. The historical setters advance generation twice and
+ * retain the current optimizer cursor and per-row permissions.
+ * Outputs stay unchanged on refusal. Release an OPTIMIZER_QUARANTINED owner. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_set_mode1_protected_groups_v1(
+    VkSplatSession *session, const VkSplatMode1ProtectedGroupsV1 *input,
+    VkSplatMode1ProtectedGroupsReceiptV1 *out
+);
+
 typedef struct VkSplatTrainSlotOptimizeV1 {
     uint64_t expected_generation;
     uint64_t train_slot;
@@ -428,8 +462,10 @@ typedef struct VkSplatTrainSlotOptimizeV1 {
  * slot can be repeated or used without an append at that slot. The expected
  * optimizer step is the exact committed global cursor, initially zero and
  * shared with optimize_measured_v1. Success returns the next committed step.
- * Generation, UID order, permissions and append state stay fixed.
- * Input and output spans must be distinct. All errors leave the output
+ * Generation, UID order, permissions and append state stay fixed. Authored
+ * legacy groups use Windowed mode. Permission readbacks are outside the
+ * optimizer work receipt. Input and output spans must be distinct.
+ * All errors leave the output
  * unchanged. Argument, generation, cursor, and known pre-work refusals leave
  * the session usable. OPTIMIZER_QUARANTINED means settlement is unproved
  * or the session was already quarantined; release that session. */
