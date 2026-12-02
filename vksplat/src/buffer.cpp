@@ -298,12 +298,8 @@ void VulkanGSPipeline::drain_shadow_for_cleanup() {
         throw std::logic_error("Release the shadow transfer lease before pipeline cleanup");
     if (!pending_shadow_)
         return;
-    const VkResult result = vkDeviceWaitIdle(device);
-    // Device loss permits destroying resources even though their contents cannot be used.
-    if (result != VK_ERROR_DEVICE_LOST)
-        check_shadow_result(result, "Drain shadow transfer");
-    release_shadow_resources(*pending_shadow_);
-    pending_shadow_.reset();
+    if (!drainFailedSession(/*allow_append_fence=*/false))
+        throw std::runtime_error("Failed to retire the quarantined shadow transfer");
 }
 
 void VulkanGSPipeline::require_live_device() const {
@@ -572,8 +568,15 @@ bool VulkanGSPipeline::drainFailedSession(bool allow_append_fence) noexcept {
     if (device == VK_NULL_HANDLE)
         return true;
     const auto retired = [](VkResult result) { return result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST; };
-    return retired(vkDeviceWaitIdle(device)) || retired(vkQueueWaitIdle(command_queue)) ||
-        (allow_append_fence && append_pending && retired(vkWaitForFences(device, 1, &append_fence, VK_TRUE, UINT64_MAX)));
+    if (retired(vkDeviceWaitIdle(device)) || retired(vkQueueWaitIdle(command_queue))) {
+        if (pending_shadow_) {
+            release_shadow_resources(*pending_shadow_);
+            pending_shadow_.reset();
+        }
+        return true;
+    }
+    return allow_append_fence && !pending_shadow_ && append_pending &&
+        retired(vkWaitForFences(device, 1, &append_fence, VK_TRUE, UINT64_MAX));
 }
 
 

@@ -83,6 +83,10 @@ bool distinctSpans(std::array<ByteSpan, N> spans) {
 constexpr int32_t kFirstSpeculativeGroup = 1000;
 constexpr uint32_t kImaginedGroupState = 1;
 constexpr float kC7bFloorOpacity = 1e-4f;
+constexpr uint32_t kLegacySplatState = UINT32_MAX;
+constexpr uint32_t kMetricVerifiedSplatState = 3;
+constexpr uint32_t kVerifiedAppearanceMask = TrainerConfig::PG_PARAM_OPACITY |
+    TrainerConfig::PG_PARAM_SH_DC | TrainerConfig::PG_PARAM_SH_REST;
 
 bool copy_finite_row_major(const glm::mat4& matrix, float (&output)[16]) {
     for (int r = 0; r < 4; ++r) {
@@ -168,6 +172,7 @@ struct VkSplatSession {
     uint32_t mode1_freeze_flags = 0;
     struct SpeculativeRange { uint64_t first_uid, last_uid; };
     std::vector<SpeculativeRange> speculative_groups;
+    std::vector<uint64_t> suppressed_speculative_uids;
 #ifdef VKSPLAT_C7B_TRANSPORT_FIXTURE
     enum class C7bFixtureState { Unbound, Authorized, Consumed };
     C7bFixtureState c7b_fixture_state = C7bFixtureState::Unbound;
@@ -881,9 +886,37 @@ bool supportsMode1ProtectedOptimizerMap(const VulkanGSPipelineBuffers& map, cons
     return present == flags;
 }
 
+bool checkedMixedWork(const VulkanGSTrainer::WorkEliminationReceipt& before,
+                      const VulkanGSTrainer::WorkEliminationReceipt& after,
+                      uint64_t active_rows, uint64_t live_rows, VkSplatMixedOptimizeReceiptV1& receipt) {
+    if (!before.active_index_dispatch_active || !after.active_index_dispatch_active ||
+        !before.native_per_gaussian_mask_active || !after.native_per_gaussian_mask_active ||
+        before.current_active_splat_count != active_rows || after.current_active_splat_count != active_rows ||
+        after.active_dispatch_steps - before.active_dispatch_steps != 1 ||
+        after.active_dispatch_splats_total - before.active_dispatch_splats_total != active_rows ||
+        after.dense_dispatch_splats_total - before.dense_dispatch_splats_total != live_rows)
+        return false;
+
+    // The device atomics use uint32 counters. Each dispatched row contributes
+    // at most six Adam operations and two gradient operations per step.
+    const auto delta = [](uint64_t current, uint64_t previous) {
+        return static_cast<uint32_t>(current) - static_cast<uint32_t>(previous);
+    };
+    receipt.dispatched_rows = active_rows;
+    receipt.dense_rows = live_rows;
+    receipt.skipped_adam_ops = delta(after.skipped_adam_ops, before.skipped_adam_ops);
+    receipt.executed_adam_ops = delta(after.executed_adam_ops, before.executed_adam_ops);
+    receipt.skipped_grad_ops = delta(after.skipped_grad_ops, before.skipped_grad_ops);
+    receipt.executed_grad_ops = delta(after.executed_grad_ops, before.executed_grad_ops);
+    const auto adam = receipt.skipped_adam_ops + receipt.executed_adam_ops;
+    const auto grad = receipt.skipped_grad_ops + receipt.executed_grad_ops;
+    return adam <= 6 * active_rows && adam == 3 * grad && adam % 6 == 0;
+}
+
 VkSplatSessionStatus settleOptimizer(VkSplatSession& session, const VkSplatMeasuredOptimizeV1& input,
                                     VkSplatMeasuredOptimizeReceiptV1* out, bool general,
-                                    VkSplatTrainSlotDepthOptimizeReceiptV1* depth = nullptr) {
+                                    VkSplatTrainSlotDepthOptimizeReceiptV1* depth = nullptr,
+                                    VkSplatMixedOptimizeReceiptV1* mixed = nullptr, uint32_t active_rows = 0) {
     auto& training = session.training;
     auto& trainer = training.trainer;
     const auto generation = input.expected_generation;
@@ -971,8 +1004,20 @@ VkSplatSessionStatus settleOptimizer(VkSplatSession& session, const VkSplatMeasu
         // Windowed training already owns the step's submission probe.
         VulkanGSPipeline::SubmissionProbe submissions(trainer, !windowed);
         const auto before = PerfTimer::work_counters;
+        VulkanGSTrainer::WorkEliminationReceipt mixed_before{};
+        if (mixed) {
+            if (trainer.get_active_set_generation() != generation)
+                trainer.refreshActiveIndicesFromParamMasks(training.buffers.num_splats);
+            if (!trainer.get_use_active_index_dispatch() || trainer.get_active_splat_count() != active_rows)
+                return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
+            mixed_before = trainer.get_work_elimination_receipt(false, true);
+        }
         const auto loss = training.train_step_sync(static_cast<size_t>(input.train_slot),
                                                    static_cast<int>(input.optimizer_step), true);
+        if (mixed && (!checkedMixedWork(mixed_before, trainer.get_work_elimination_receipt(false, true),
+                                       active_rows, initial_uids.size(), *mixed) ||
+                      trainer.get_next_splat_uid() != initial_next_uid))
+            return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
         const auto after = PerfTimer::work_counters;
         const auto& probe = trainer.perSplatProbeReceipt();
         const uint64_t submission_count = windowed ? training.persplat_probe_submissions_ : submissions.count;
@@ -1144,15 +1189,7 @@ VkSplatSessionStatus vksplat_session_optimize_measured_v1(
 }
 
 namespace {
-VkSplatSessionStatus validateTrainSlotOptimizer(VkSplatSession& session, const VkSplatTrainSlotOptimizeV1& input) {
-    if (session.map_state == VkSplatSession::MapState::Failed)
-        return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
-    const auto protected_flags = session.mode1_freeze_flags;
-    if (session.map_state != VkSplatSession::MapState::Seeded || !session.muted_seed_splats ||
-        !session.speculative_groups.empty() ||
-        (protected_flags && input.backward_mode != VKSPLAT_MEASURED_OPTIMIZER_WINDOWED))
-        return VKSPLAT_SESSION_BAD_STATE;
-
+VkSplatSessionStatus validateTrainSlotInput(VkSplatSession& session, const VkSplatTrainSlotOptimizeV1& input) {
     auto& training = session.training;
     auto& trainer = training.trainer;
     if (trainer.get_map_generation() != input.expected_generation)
@@ -1161,19 +1198,35 @@ VkSplatSessionStatus validateTrainSlotOptimizer(VkSplatSession& session, const V
                                                            input.expected_optimizer_step);
     if (slot_status != VKSPLAT_SESSION_OK)
         return slot_status;
-    const auto& map = training.buffers;
     const auto& frame = trainer.get_train_image(input.train_slot);
     const auto& config = training.config;
     if (!trainer.requiresStrictResults() || trainer.isCommandBatchInProgress() ||
         !config.external_strategy_mode || !config.freeze_skip_backward || config.sparse_tile_quantile != 0.0f ||
         config.ago_param_mask != TrainerConfig::AGO_PARAM_ALL || config.freeze_geometry_after_iter != 0 ||
-        trainer.get_ago_telemetry_enabled() || trainer.get_use_active_index_dispatch() ||
-        trainer.has_per_gaussian_param_masks() || !trainer.get_splat_states().empty() ||
+        trainer.get_ago_telemetry_enabled() ||
         trainer.frame_has_depth_loss(input.train_slot) ||
         frame.camera.w <= 0 || frame.camera.h <= 0 || frame.buffer.deviceBuffer.buffer == VK_NULL_HANDLE ||
         frame.buffer.deviceBuffer.size != 4 * static_cast<size_t>(frame.camera.w) * frame.camera.h)
         return VKSPLAT_SESSION_BAD_STATE;
+    return VKSPLAT_SESSION_OK;
+}
 
+VkSplatSessionStatus validateTrainSlotOptimizer(VkSplatSession& session, const VkSplatTrainSlotOptimizeV1& input) {
+    if (session.map_state == VkSplatSession::MapState::Failed)
+        return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
+    const auto protected_flags = session.mode1_freeze_flags;
+    if (session.map_state != VkSplatSession::MapState::Seeded || !session.muted_seed_splats ||
+        !session.speculative_groups.empty() ||
+        (protected_flags && input.backward_mode != VKSPLAT_MEASURED_OPTIMIZER_WINDOWED))
+        return VKSPLAT_SESSION_BAD_STATE;
+    const auto status = validateTrainSlotInput(session, input);
+    if (status != VKSPLAT_SESSION_OK)
+        return status;
+    const auto& map = session.training.buffers;
+    const auto& trainer = session.training.trainer;
+    if (trainer.get_use_active_index_dispatch() || trainer.has_per_gaussian_param_masks() ||
+        !trainer.get_splat_states().empty())
+        return VKSPLAT_SESSION_BAD_STATE;
     const auto& groups = trainer.get_splat_group_ids();
     if (protected_flags) {
         if (!vksplat::native::MeasuredMapTransfer::settledProfile(trainer) ||
@@ -1184,6 +1237,73 @@ VkSplatSessionStatus validateTrainSlotOptimizer(VkSplatSession& session, const V
         return VKSPLAT_SESSION_BAD_STATE;
     }
     return VKSPLAT_SESSION_OK;
+}
+
+VkSplatSessionStatus validatePackedDepthObjective(VulkanGSTrainer& trainer,
+                                                 const VkSplatTrainSlotDepthOptimizeV1& input) {
+    const auto& frame = trainer.get_train_image(input.step.train_slot);
+    const auto& operand = frame.depth_weight.deviceBuffer;
+    const auto depth_bytes = ((uint64_t{frame.depth_width} * frame.depth_height + 1) / 2) * sizeof(uint32_t);
+    if (!frame.has_depth || frame.depth_format != 1 || !frame.depth_width || !frame.depth_height ||
+        frame.depth_width > kMaxFrameDimension || frame.depth_height > kMaxFrameDimension ||
+        static_cast<uint32_t>(frame.camera.w) > kMaxFrameDimension ||
+        static_cast<uint32_t>(frame.camera.h) > kMaxFrameDimension ||
+        operand.buffer == VK_NULL_HANDLE || operand.size != depth_bytes)
+        return VKSPLAT_SESSION_BAD_STATE;
+
+    const auto inverse_scale = 1.0f / trainer.get_world_to_normalized_scale();
+    const auto pixels = static_cast<float>(frame.camera.w * frame.camera.h);
+    const auto per_pixel_weight = input.depth_weight / pixels;
+    if (!std::isfinite(inverse_scale) || inverse_scale <= 0.0f ||
+        per_pixel_weight <= 0.0f || !std::isfinite(per_pixel_weight * inverse_scale))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    return VKSPLAT_SESSION_OK;
+}
+
+uint32_t checkedMixedActiveRows(const VkSplatSession& session) {
+    const auto& map = session.training.buffers;
+    const auto& trainer = session.training.trainer;
+    const auto live = map.num_splats;
+    const auto& uids = trainer.get_splat_uids();
+    const auto& groups = trainer.get_splat_group_ids();
+    const auto& states = trainer.get_splat_states();
+    const auto& masks = trainer.get_per_gaussian_param_masks_host();
+    if (live <= session.muted_seed_splats || live != uids.size() || live != groups.size() ||
+        live != states.size() || live != masks.size() || live != trainer.get_per_gaussian_param_mask_count() ||
+        map.group_state.size() <= static_cast<size_t>(kMeasuredResidualGroup) ||
+        map.group_state[kMeasuredResidualGroup] != 0u)
+        return 0;
+    if (trainer.get_active_set_generation() == trainer.get_map_generation())
+        return trainer.get_use_active_index_dispatch() ? trainer.get_active_splat_count() : 0u;
+
+    constexpr uint32_t appearance = TrainerConfig::PG_PARAM_OPACITY |
+        TrainerConfig::PG_PARAM_SH_DC | TrainerConfig::PG_PARAM_SH_REST;
+    uint32_t active = 0;
+    for (size_t row = 0; row < live; ++row) {
+        const auto group = groups[row];
+        const auto state = states[row];
+        const auto mask = masks[row];
+        if (row < session.muted_seed_splats) {
+            if (group != -1 || state != UINT32_MAX || mask)
+                return 0;
+        } else if (group == kMeasuredResidualGroup) {
+            if (state != UINT32_MAX || mask != TrainerConfig::PG_PARAM_ALL)
+                return 0;
+        } else {
+            if (group < kFirstSpeculativeGroup || static_cast<size_t>(group) >= map.group_state.size() ||
+                map.group_state[group] != kImaginedGroupState)
+                return 0;
+            const auto group_index = static_cast<size_t>(group - kFirstSpeculativeGroup);
+            if (group_index >= session.speculative_groups.size())
+                return 0;
+            const auto& owned = session.speculative_groups[group_index];
+            if (uids[row] < owned.first_uid || uids[row] > owned.last_uid ||
+                (state == 3u ? !mask || (mask & ~appearance) : (state != UINT32_MAX && state != 0u) || mask))
+                return 0;
+        }
+        active += mask != 0;
+    }
+    return active;
 }
 }  // namespace
 
@@ -1230,23 +1350,9 @@ VkSplatSessionStatus vksplat_session_optimize_train_slot_depth_v1(
     if (status != VKSPLAT_SESSION_OK)
         return status;
 
-    auto& trainer = session->training.trainer;
-    const auto& frame = trainer.get_train_image(step.train_slot);
-    const auto& operand = frame.depth_weight.deviceBuffer;
-    const auto depth_bytes = ((uint64_t{frame.depth_width} * frame.depth_height + 1) / 2) * sizeof(uint32_t);
-    if (!frame.has_depth || frame.depth_format != 1 || !frame.depth_width || !frame.depth_height ||
-        frame.depth_width > kMaxFrameDimension || frame.depth_height > kMaxFrameDimension ||
-        static_cast<uint32_t>(frame.camera.w) > kMaxFrameDimension ||
-        static_cast<uint32_t>(frame.camera.h) > kMaxFrameDimension ||
-        operand.buffer == VK_NULL_HANDLE || operand.size != depth_bytes)
-        return VKSPLAT_SESSION_BAD_STATE;
-
-    const auto inverse_scale = 1.0f / trainer.get_world_to_normalized_scale();
-    const auto pixels = static_cast<float>(frame.camera.w * frame.camera.h);
-    const auto per_pixel_weight = input->depth_weight / pixels;
-    if (!std::isfinite(inverse_scale) || inverse_scale <= 0.0f ||
-        per_pixel_weight <= 0.0f || !std::isfinite(per_pixel_weight * inverse_scale))
-        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    const auto depth_status = validatePackedDepthObjective(session->training.trainer, *input);
+    if (depth_status != VKSPLAT_SESSION_OK)
+        return depth_status;
 
     VkSplatTrainSlotDepthOptimizeReceiptV1 receipt{};
     receipt.applied_depth_weight = input->depth_weight;
@@ -1256,6 +1362,66 @@ VkSplatSessionStatus vksplat_session_optimize_train_slot_depth_v1(
         const VkSplatMeasuredOptimizeV1 operation{step.expected_generation, step.train_slot,
                                                   step.expected_optimizer_step + 1, step.backward_mode};
         const auto settled = settleOptimizer(*session, operation, &receipt.step, true, &receipt);
+        if (settled != VKSPLAT_SESSION_OK)
+            return settled;
+    } catch (const std::invalid_argument&) {
+        return checkedFailure(*session, true, VKSPLAT_SESSION_INVALID_ARGUMENT);
+    }
+    *out = receipt;
+    return VKSPLAT_SESSION_OK;
+}
+
+VkSplatSessionStatus vksplat_session_optimize_mixed_train_slot_v1(
+    VkSplatSession* session, const VkSplatTrainSlotDepthOptimizeV1* input, VkSplatMixedOptimizeReceiptV1* out
+) {
+    if (!session || !aligned(input) || !aligned(out) ||
+        !distinctSpans(std::array{spanOf(input, sizeof(*input)), spanOf(out, sizeof(*out))}))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    const auto& step = input->step;
+    const auto depth_weight = input->depth_weight;
+    const auto huber_delta = input->depth_huber_delta_m;
+    const bool depth = depth_weight > 0.0f && huber_delta > 0.0f;
+    if (!step.expected_generation || step.expected_optimizer_step >= std::numeric_limits<int>::max() - 1 ||
+        step.backward_mode != VKSPLAT_MEASURED_OPTIMIZER_CONCURRENT ||
+        !std::isfinite(depth_weight) || !std::isfinite(huber_delta) ||
+        (!depth && (depth_weight != 0.0f || huber_delta != 0.0f)))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    if (session->map_state == VkSplatSession::MapState::Failed)
+        return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
+    if (session->map_state != VkSplatSession::MapState::Seeded || !session->muted_seed_splats ||
+        session->mode1_freeze_flags || session->speculative_groups.empty())
+        return VKSPLAT_SESSION_BAD_STATE;
+    const auto status = validateTrainSlotInput(*session, step);
+    if (status != VKSPLAT_SESSION_OK)
+        return status;
+
+    const auto live = session->training.buffers.num_splats;
+    if (live > kMaxMeasuredAppendRows)
+        return VKSPLAT_SESSION_CAPACITY_EXCEEDED;
+    const auto active_rows = checkedMixedActiveRows(*session);
+    if (!active_rows || active_rows >= live)
+        return VKSPLAT_SESSION_BAD_STATE;
+    if (depth) {
+        const auto depth_status = validatePackedDepthObjective(session->training.trainer, *input);
+        if (depth_status != VKSPLAT_SESSION_OK)
+            return depth_status;
+    }
+
+    VkSplatMixedOptimizeReceiptV1 receipt{};
+    const VkSplatMeasuredOptimizeV1 operation{step.expected_generation, step.train_slot,
+                                            step.expected_optimizer_step + 1, step.backward_mode};
+    auto* depth_receipt = depth ? &receipt.depth : nullptr;
+    try {
+        // RGB-only inherits the checked zero-weight profile. Packed depth
+        // installs its objective for this step and restores the prior profile.
+        std::optional<vksplat::native::ScopedDepthObjective> objective;
+        if (depth) {
+            objective.emplace(session->training, depth_weight, huber_delta);
+            receipt.depth.applied_depth_weight = depth_weight;
+            receipt.depth.applied_depth_huber_delta_m = huber_delta;
+        }
+        const auto settled = settleOptimizer(*session, operation, &receipt.depth.step, true,
+                                             depth_receipt, &receipt, active_rows);
         if (settled != VKSPLAT_SESSION_OK)
             return settled;
     } catch (const std::invalid_argument&) {
@@ -2084,6 +2250,7 @@ VkSplatSessionStatus vksplat_session_append_speculative_zero_step_v1(
         const auto initial_uids = resident_uids;
         const auto slots = trainer.num_train();
         const std::vector<int32_t> groups(rows, group);
+        const std::vector<uint32_t> masks(trainer.has_per_gaussian_param_masks() ? rows : 0, 0);
         auto tail_states = std::vector<uint32_t>(rows);
         // A proven append must be publishable without allocating after device writes.
         auto& admitted = session->speculative_groups;
@@ -2093,8 +2260,12 @@ VkSplatSessionStatus vksplat_session_append_speculative_zero_step_v1(
         beginSpeculativeWork(*session);
         VulkanGSPipeline::SubmissionProbe submissions(trainer, true);
         const auto live = trainer.append_splats_preserving_optimizer(map, input->xyz_normalized, input->sh,
-            input->rotations_wxyz, input->scales_normalized, input->opacity, groups.data(), rows);
+            input->rotations_wxyz, input->scales_normalized, input->opacity, groups.data(), rows, nullptr,
+            masks.empty() ? nullptr : masks.data());
+        const auto waits_before_append_settlement = PerfTimer::work_counters.fence_waits_total;
         trainer.settleAppendRecording();
+        const bool append_already_signaled =
+            PerfTimer::work_counters.fence_waits_total == waits_before_append_settlement;
         if (live != old_count + rows || trainer.get_map_generation() != generation + 1 ||
             resident_uids.size() != live || !std::equal(initial_uids.begin(), initial_uids.end(), resident_uids.begin()))
             return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
@@ -2119,7 +2290,8 @@ VkSplatSessionStatus vksplat_session_append_speculative_zero_step_v1(
         const auto backward = after.backward_dispatches - before.backward_dispatches;
         if (group_state != kImaginedGroupState ||
             !std::all_of(tail_states.begin(), tail_states.end(), [](uint32_t state) { return state == UINT32_MAX; }) ||
-            !submissions.count || after.fence_waits_total - before.fence_waits_total != submissions.count ||
+            !submissions.count ||
+            after.fence_waits_total - before.fence_waits_total + append_already_signaled != submissions.count ||
             trainer.get_map_generation() != generation + 2 || trainer.get_next_splat_uid() != next_uid + rows ||
             map.num_splats != live || resident_uids.size() != live ||
             trainer.num_train() != slots || session->optimizer.committed_step != input->expected_optimizer_step ||
@@ -2160,14 +2332,147 @@ VkSplatSessionStatus vksplat_session_apply_c7b_v1(
         !distinctSpans(std::array{spanOf(input, sizeof(*input)), spanOf(out, sizeof(*out))}) ||
         !validC7bTarget(input->target) || input->reserved || !reachesC7bFloor(input->expected_opacity_bits))
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    auto& suppressed = session->suppressed_speculative_uids;
+    if (std::binary_search(suppressed.begin(), suppressed.end(), input->target.uid)) {
+        const auto status = speculativeBoundary(*session, input->target.expected_generation,
+                                               input->target.expected_optimizer_step);
+        return status == VKSPLAT_SESSION_OK ? VKSPLAT_SESSION_BAD_STATE : status;
+    }
+    try {
+        if (suppressed.size() == suppressed.capacity())
+            suppressed.reserve(2 * suppressed.size() + 1);
+    } catch (const std::bad_alloc&) {
+        return VKSPLAT_SESSION_OUT_OF_MEMORY;
+    }
     C7bReceipt result;
     const auto status = settleC7b(*session, input->target, input->expected_opacity_bits, result);
-    if (status == VKSPLAT_SESSION_OK)
+    if (status == VKSPLAT_SESSION_OK) {
+        suppressed.insert(std::lower_bound(suppressed.begin(), suppressed.end(), input->target.uid),
+                          input->target.uid);
         *out = {result.map_generation, input->target.uid, result.verification_submissions + result.queue_submissions,
                 result.queue_submissions, 0, result.backward_dispatches, input->target.expected_optimizer_step,
                 input->target.expected_group, result.opacity_before_bits, *result.opacity_bits,
                 result.adam_m_after_bits, result.adam_v_after_bits};
+    }
     return status;
+}
+
+namespace {
+bool validUidPermission(const VkSplatUidPermissionRowV1& row) {
+    return row.uid && row.expected_group >= kFirstSpeculativeGroup && !row.reserved &&
+        (row.expected_state == kLegacySplatState || row.expected_state == 0 ||
+         row.expected_state == kMetricVerifiedSplatState) &&
+        !(row.expected_mask & ~TrainerConfig::PG_PARAM_ALL) &&
+        row.new_state == kMetricVerifiedSplatState && row.new_mask &&
+        !(row.new_mask & ~kVerifiedAppearanceMask);
+}
+
+bool matchesUidPermissions(const std::vector<VulkanGSTrainer::GeometryPermission>& device,
+                           const VkSplatUidPermissionBatchV1& batch, bool after) {
+    for (size_t i = 0; i < device.size(); ++i) {
+        const auto& row = batch.rows[i];
+        if (device[i].group_id != row.expected_group || device[i].group_state != kImaginedGroupState ||
+            device[i].splat_state != (after ? row.new_state : row.expected_state) ||
+            device[i].param_mask != (after ? row.new_mask : row.expected_mask))
+            return false;
+    }
+    return true;
+}
+}  // namespace
+
+VkSplatSessionStatus vksplat_session_set_uid_permissions_v1(
+    VkSplatSession* session, const VkSplatUidPermissionBatchV1* input, VkSplatUidPermissionReceiptV1* out
+) {
+    if (!session || !aligned(input) || !aligned(out) || !aligned(input->rows) || !input->expected_generation ||
+        !input->row_count || input->row_count > kMaxMeasuredAppendRows ||
+        !distinctSpans(std::array{spanOf(input, sizeof(*input)), spanOf(out, sizeof(*out)),
+                                 spanOf(input->rows, input->row_count * sizeof(*input->rows))}) ||
+        !std::all_of(input->rows, input->rows + input->row_count, validUidPermission))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+
+    const auto generation = input->expected_generation;
+    const auto cursor = input->expected_optimizer_step;
+    try {
+        std::vector<uint64_t> uids;
+        uids.reserve(input->row_count);
+        for (size_t i = 0; i < input->row_count; ++i)
+            uids.push_back(input->rows[i].uid);
+        auto unique = uids;
+        std::sort(unique.begin(), unique.end());
+        if (std::adjacent_find(unique.begin(), unique.end()) != unique.end())
+            return VKSPLAT_SESSION_INVALID_ARGUMENT;
+
+        const auto status = speculativeBoundary(*session, generation, cursor);
+        if (status != VKSPLAT_SESSION_OK)
+            return status;
+        if (generation == UINT64_MAX)
+            return VKSPLAT_SESSION_CAPACITY_EXCEEDED;
+
+        auto& trainer = session->training.trainer;
+        auto& map = session->training.buffers;
+        const auto live = map.num_splats;
+        const auto& resident_uids = trainer.get_splat_uids();
+        const auto& groups = trainer.get_splat_group_ids();
+        const auto& states = trainer.get_splat_states_host();
+        const auto& masks = trainer.get_per_gaussian_param_masks_host();
+        const auto mask_count = trainer.get_per_gaussian_param_mask_count();
+        if (!live || input->row_count > live || resident_uids.size() != live || groups.size() != live ||
+            states.size() > live || masks.size() != mask_count || (mask_count && mask_count != live))
+            return VKSPLAT_SESSION_BAD_STATE;
+
+        std::vector<uint32_t> next_states, next_masks;
+        next_states.reserve(input->row_count);
+        next_masks.reserve(input->row_count);
+        const auto& suppressed = session->suppressed_speculative_uids;
+        for (size_t i = 0; i < input->row_count; ++i) {
+            const auto& row = input->rows[i];
+            if (!ownsSpeculativeUid(*session, {generation, row.uid, cursor, row.expected_group}) ||
+                std::binary_search(suppressed.begin(), suppressed.end(), row.uid) || row.uid < resident_uids.front())
+                return VKSPLAT_SESSION_BAD_STATE;
+            const auto index = row.uid - resident_uids.front();
+            if (index >= live || resident_uids[index] != row.uid || groups[index] != row.expected_group ||
+                (index < states.size() ? states[index] : kLegacySplatState) != row.expected_state ||
+                (mask_count ? masks[index] : TrainerConfig::PG_PARAM_ALL) != row.expected_mask)
+                return VKSPLAT_SESSION_BAD_STATE;
+            next_states.push_back(row.new_state);
+            next_masks.push_back(row.new_mask);
+        }
+
+        std::vector<uint32_t> initial_masks;
+        if (!mask_count) {
+            initial_masks.reserve(live);
+            for (const auto group : groups)
+                initial_masks.push_back(group == kMeasuredResidualGroup ? TrainerConfig::PG_PARAM_ALL : 0);
+        }
+        const auto next_uid = trainer.get_next_splat_uid();
+        const auto slots = trainer.num_train();
+        const auto before = PerfTimer::work_counters;
+        beginSpeculativeWork(*session);
+        VulkanGSPipeline::SubmissionProbe submissions(trainer, true);
+        const auto preimage = trainer.read_checked_geometry_permissions(map, uids.data(), uids.size(), true);
+        if (!matchesUidPermissions(preimage, *input, false))
+            return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
+        if (!initial_masks.empty())
+            trainer.set_per_gaussian_param_masks(initial_masks.data(), initial_masks.size());
+        if (trainer.set_splat_states_and_param_masks_by_uid(map, uids.data(), next_states.data(), next_masks.data(),
+                uids.size(), generation) != uids.size() || trainer.get_map_generation() != generation + 1)
+            return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
+        const auto committed = trainer.read_checked_geometry_permissions(map, uids.data(), uids.size());
+        const auto& after = PerfTimer::work_counters;
+        if (!matchesUidPermissions(committed, *input, true) || trainer.get_next_splat_uid() != next_uid ||
+            map.num_splats != live || trainer.num_train() != slots || session->optimizer.committed_step != cursor ||
+            submissions.count <= 2 || after.fence_waits_total - before.fence_waits_total != submissions.count ||
+            before.forward_passes != after.forward_passes || before.backward_dispatches != after.backward_dispatches)
+            return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
+
+        finishSpeculativeWork(*session);
+        *out = {generation, generation + 1, submissions.count, cursor, input->row_count};
+        return VKSPLAT_SESSION_OK;
+    } catch (const std::bad_alloc&) {
+        return checkedFailure(*session, true, VKSPLAT_SESSION_OUT_OF_MEMORY);
+    } catch (...) {
+        return checkedFailure(*session, true, VKSPLAT_SESSION_INTERNAL_ERROR);
+    }
 }
 
 #ifdef VKSPLAT_C7B_TRANSPORT_FIXTURE

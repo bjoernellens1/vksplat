@@ -1381,7 +1381,9 @@ void VulkanGSTrainer::reset_work_elimination_counters() {
     dense_dispatch_splats_total_ = 0u;
 }
 
-VulkanGSTrainer::WorkEliminationReceipt VulkanGSTrainer::get_work_elimination_receipt(bool after_transfer_write) {
+VulkanGSTrainer::WorkEliminationReceipt VulkanGSTrainer::get_work_elimination_receipt(
+    bool after_transfer_write, bool charge_readback
+) {
     WorkEliminationReceipt out{};
     out.native_per_gaussian_mask_active = (per_gaussian_param_mask_count_ > 0u);
     out.active_dispatch_steps = active_dispatch_steps_;
@@ -1393,13 +1395,18 @@ VulkanGSTrainer::WorkEliminationReceipt VulkanGSTrainer::get_work_elimination_re
     if (work_elim_counters_buf_.deviceBuffer.buffer == VK_NULL_HANDLE ||
         work_elim_counters_buf_.deviceSize() < 4u ||
         commandBatchInProgress) {
+        if (charge_readback)
+            throw std::logic_error("Checked optimizer work requires settled resident counter storage");
         return out;
     }
     uint32_t raw[4] = {0u, 0u, 0u, 0u};
     auto& fences = PerfTimer::work_counters.fence_waits_total;
     const uint64_t fences_before = fences;
-    downloadDeviceSlice(work_elim_counters_buf_.deviceBuffer, 0u, raw, 4u * sizeof(uint32_t), after_transfer_write);
-    fences = fences_before;
+    const auto source = charge_readback ? DeviceReadbackSource::TransferAndComputeWrite
+        : (after_transfer_write ? DeviceReadbackSource::TransferWrite : DeviceReadbackSource::NoBarrier);
+    downloadDeviceSlice(work_elim_counters_buf_.deviceBuffer, 0u, raw, sizeof(raw), source);
+    if (!charge_readback)
+        fences = fences_before;
     out.skipped_adam_ops = static_cast<uint64_t>(raw[0]);
     out.executed_adam_ops = static_cast<uint64_t>(raw[1]);
     out.skipped_grad_ops = static_cast<uint64_t>(raw[2]);
@@ -6807,13 +6814,14 @@ VulkanGSTrainer::RemoveUidsResult VulkanGSTrainer::remove_uids(
 }
 
 std::vector<VulkanGSTrainer::GeometryPermission> VulkanGSTrainer::read_checked_geometry_permissions(
-    const VulkanGSPipelineBuffers& buffers, const uint64_t* uids, size_t count
+    const VulkanGSPipelineBuffers& buffers, const uint64_t* uids, size_t count, bool allow_implicit_masks
 ) {
     settled_optimizer_cursor();
     const size_t n = buffers.num_splats;
     if (!uids || !count || count > n || splat_uids.size() != n || splat_group_ids.size() != n)
         throw std::invalid_argument("Geometry permission read requires complete live UID and group tables");
-    if (per_gaussian_param_mask_count_ != n)
+    const bool implicit_masks = allow_implicit_masks && per_gaussian_param_mask_count_ == 0;
+    if (!implicit_masks && per_gaussian_param_mask_count_ != n)
         throw std::invalid_argument("Geometry permission read requires concrete resident parameter masks");
 
     std::unordered_map<uint64_t, size_t> targets;
@@ -6855,7 +6863,8 @@ std::vector<VulkanGSTrainer::GeometryPermission> VulkanGSTrainer::read_checked_g
         copy_word(buffers.group_state.deviceBuffer, static_cast<size_t>(splat_group_ids[row]),
                   offset + offsetof(GeometryPermission, group_state));
         copy_word(buffers.splat_state.deviceBuffer, row, offset + offsetof(GeometryPermission, splat_state));
-        copy_word(per_gaussian_param_masks_buf_.deviceBuffer, row, offset + offsetof(GeometryPermission, param_mask));
+        if (!implicit_masks)
+            copy_word(per_gaussian_param_masks_buf_.deviceBuffer, row, offset + offsetof(GeometryPermission, param_mask));
         if (row < buffers.splat_anchor.deviceSize() / 8) {
             copy_word(buffers.splat_anchor.deviceBuffer, 8 * row + 3,
                       offset + offsetof(GeometryPermission, depth_anchor_weight));
@@ -6873,6 +6882,8 @@ std::vector<VulkanGSTrainer::GeometryPermission> VulkanGSTrainer::read_checked_g
     for (size_t i = 0; i < count; ++i) {
         if (permissions[i].group_id != splat_group_ids[rows[i]])
             throw std::logic_error("Resident geometry permission group disagrees with live UID membership");
+        if (implicit_masks)
+            permissions[i].param_mask = TrainerConfig::PG_PARAM_ALL;
         if (rows[i] >= buffers.splat_anchor.deviceSize() / 8) {
             permissions[i].depth_anchor_weight = 0.0f;
             permissions[i].plane_anchor_weight = 0.0f;

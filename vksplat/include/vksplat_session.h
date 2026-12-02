@@ -580,6 +580,59 @@ VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_optimize_train_slot_dep
     VkSplatTrainSlotDepthOptimizeReceiptV1 *out
 );
 
+typedef struct VkSplatUidPermissionRowV1 {
+    uint64_t uid;
+    int32_t expected_group;
+    uint32_t expected_state, expected_mask, new_state, new_mask, reserved;
+} VkSplatUidPermissionRowV1;
+
+typedef struct VkSplatUidPermissionBatchV1 {
+    uint64_t expected_generation;
+    const VkSplatUidPermissionRowV1 *rows;
+    uint32_t row_count, expected_optimizer_step;
+} VkSplatUidPermissionBatchV1;
+
+typedef struct VkSplatUidPermissionReceiptV1 {
+    uint64_t generation_before, generation_after, queue_submissions;
+    uint32_t optimizer_step, committed_count;
+} VkSplatUidPermissionReceiptV1;
+
+/* Applies a complete batch of caller-authorized, appearance-only transitions
+ * on retained speculative UIDs. Requires the exact current generation, cursor,
+ * owned group, raw state and mask preimages. State 3 is METRIC_VERIFIED and
+ * the allowed nonzero mask is a subset of 0x38 (opacity and SH). A fresh
+ * legacy row uses UINT32_MAX and mask 63 before any explicit masks exist.
+ * The first commit installs the mixed profile: zero masks for the muted seed
+ * and unverified priors, and full masks for measured rows. Later unverified
+ * rows have mask zero. Suppressed UIDs are ineligible. Success advances the
+ * generation once and preserves UIDs, groups and the optimizer cursor.
+ * Input spans and output must not alias. Refusals leave output unchanged.
+ * OPTIMIZER_QUARANTINED means settlement is unproved; release the session. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_set_uid_permissions_v1(
+    VkSplatSession *session, const VkSplatUidPermissionBatchV1 *input,
+    VkSplatUidPermissionReceiptV1 *out
+);
+
+typedef struct VkSplatMixedOptimizeReceiptV1 {
+    VkSplatTrainSlotDepthOptimizeReceiptV1 depth;
+    uint64_t dispatched_rows, dense_rows;
+    uint64_t skipped_adam_ops, executed_adam_ops, skipped_grad_ops, executed_grad_ops;
+} VkSplatMixedOptimizeReceiptV1;
+
+/* Runs one checked mixed-map step on a resident slot after a permission
+ * commit. Concurrent mode (0) supports RGB with both depth settings zero, or
+ * packed depth with both settings positive. Active rows derive from the
+ * settled masks. Receipt rows are the fused dispatch extent. Shader counters
+ * report permission decisions for Adam parameter families and gradient
+ * branches on rows with a nonzero differential. These are counts of logical
+ * work. The nested step reports raster work and charged submissions.
+ * Train slot, generation and cursor use the same contract as the checked
+ * measured optimizer. All refusals leave output unchanged. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_optimize_mixed_train_slot_v1(
+    VkSplatSession *session, const VkSplatTrainSlotDepthOptimizeV1 *input,
+    VkSplatMixedOptimizeReceiptV1 *out
+);
+
 typedef struct VkSplatMeasuredAdamOutputV1 {
     uint64_t splat_count;
     uint64_t sh_values;

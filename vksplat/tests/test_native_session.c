@@ -1,5 +1,7 @@
 #include "vksplat_session.h"
 
+#include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -130,6 +132,98 @@ static int check_speculative_refusals(VkSplatSession *session) {
     return 0;
 }
 
+static int check_uid_permission_refusals(VkSplatSession *session) {
+    _Static_assert(sizeof(VkSplatUidPermissionRowV1) == 32, "Unexpected UID permission row layout");
+    _Static_assert(offsetof(VkSplatUidPermissionRowV1, new_mask) == 24, "Unexpected new mask offset");
+    _Static_assert(sizeof(VkSplatUidPermissionBatchV1) == 24, "Unexpected UID permission batch layout");
+    _Static_assert(sizeof(VkSplatUidPermissionReceiptV1) == 32, "Unexpected UID permission receipt layout");
+    VkSplatUidPermissionRowV1 rows[] = {
+        {17, 1000, UINT32_MAX, 63, 3, 0x38, 0},
+        {19, 1000, 0, 0, 3, 0x10, 0},
+    };
+    VkSplatUidPermissionBatchV1 batch = {1, rows, 2, 0};
+    VkSplatUidPermissionReceiptV1 receipt = {17, 19, 23, 29, 31};
+    const VkSplatUidPermissionReceiptV1 before = receipt;
+    CHECK(vksplat_session_set_uid_permissions_v1(NULL, &batch, &receipt) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_set_uid_permissions_v1(session, NULL, &receipt) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_set_uid_permissions_v1(session, &batch, NULL) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_set_uid_permissions_v1(session, &batch, (void *)&batch) ==
+          VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_set_uid_permissions_v1(session, &batch, (void *)rows) ==
+          VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_set_uid_permissions_v1(session, &batch, &receipt) == VKSPLAT_SESSION_BAD_STATE);
+    batch.expected_generation = 0;
+    CHECK(vksplat_session_set_uid_permissions_v1(session, &batch, &receipt) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    batch.expected_generation = 1;
+    batch.rows = NULL;
+    CHECK(vksplat_session_set_uid_permissions_v1(session, &batch, &receipt) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    batch.rows = rows;
+    batch.row_count = 0;
+    CHECK(vksplat_session_set_uid_permissions_v1(session, &batch, &receipt) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    batch.row_count = 2;
+    rows[1].uid = rows[0].uid;
+    CHECK(vksplat_session_set_uid_permissions_v1(session, &batch, &receipt) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    rows[1].uid = 0;
+    CHECK(vksplat_session_set_uid_permissions_v1(session, &batch, &receipt) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    rows[1].uid = 19;
+    rows[1].expected_state = 4;
+    CHECK(vksplat_session_set_uid_permissions_v1(session, &batch, &receipt) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    rows[1].expected_state = 3;
+    rows[1].expected_mask = 0x08;
+    CHECK(vksplat_session_set_uid_permissions_v1(session, &batch, &receipt) == VKSPLAT_SESSION_BAD_STATE);
+    rows[1].new_state = 4;
+    CHECK(vksplat_session_set_uid_permissions_v1(session, &batch, &receipt) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    rows[1].new_state = 3;
+    rows[1].new_mask = 0;
+    CHECK(vksplat_session_set_uid_permissions_v1(session, &batch, &receipt) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    rows[1].new_mask = 0x09;
+    CHECK(vksplat_session_set_uid_permissions_v1(session, &batch, &receipt) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    rows[1].new_mask = 0x10;
+    rows[1].reserved = 1;
+    CHECK(vksplat_session_set_uid_permissions_v1(session, &batch, &receipt) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(memcmp(&receipt, &before, sizeof(receipt)) == 0);
+    return 0;
+}
+
+static int check_mixed_optimizer_refusals(VkSplatSession *session) {
+    _Static_assert(sizeof(VkSplatMixedOptimizeReceiptV1) == 160, "Unexpected mixed optimizer receipt layout");
+    _Static_assert(offsetof(VkSplatMixedOptimizeReceiptV1, dispatched_rows) ==
+                   sizeof(VkSplatTrainSlotDepthOptimizeReceiptV1), "Unexpected dispatched rows offset");
+    VkSplatTrainSlotDepthOptimizeV1 input = {{1, 0, 0, VKSPLAT_MEASURED_OPTIMIZER_CONCURRENT}, 0, 0};
+    VkSplatMixedOptimizeReceiptV1 receipt;
+    memset(&receipt, 0x5a, sizeof(receipt));
+    unsigned char before[sizeof(receipt)];
+    memcpy(before, &receipt, sizeof(receipt));
+    CHECK(vksplat_session_optimize_mixed_train_slot_v1(NULL, &input, &receipt) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_optimize_mixed_train_slot_v1(session, NULL, &receipt) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_optimize_mixed_train_slot_v1(session, &input, NULL) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_optimize_mixed_train_slot_v1(session, &input, (void *)&input) ==
+          VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_optimize_mixed_train_slot_v1(session, &input, &receipt) == VKSPLAT_SESSION_BAD_STATE);
+    input.depth_weight = 0.1f;
+    CHECK(vksplat_session_optimize_mixed_train_slot_v1(session, &input, &receipt) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    input.depth_huber_delta_m = 0.01f;
+    CHECK(vksplat_session_optimize_mixed_train_slot_v1(session, &input, &receipt) == VKSPLAT_SESSION_BAD_STATE);
+    input.step.expected_generation = 0;
+    CHECK(vksplat_session_optimize_mixed_train_slot_v1(session, &input, &receipt) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    input.step.expected_generation = 1;
+    input.step.backward_mode = VKSPLAT_MEASURED_OPTIMIZER_STREAMING_WINDOWED;
+    CHECK(vksplat_session_optimize_mixed_train_slot_v1(session, &input, &receipt) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    input.step.backward_mode = VKSPLAT_MEASURED_OPTIMIZER_CONCURRENT;
+    input.step.expected_optimizer_step = UINT32_MAX;
+    CHECK(vksplat_session_optimize_mixed_train_slot_v1(session, &input, &receipt) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    input.step.expected_optimizer_step = 0;
+    input.depth_weight = INFINITY;
+    CHECK(vksplat_session_optimize_mixed_train_slot_v1(session, &input, &receipt) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    input.depth_weight = 0.1f;
+    input.depth_huber_delta_m = NAN;
+    CHECK(vksplat_session_optimize_mixed_train_slot_v1(session, &input, &receipt) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    input.depth_huber_delta_m = -0.01f;
+    CHECK(vksplat_session_optimize_mixed_train_slot_v1(session, &input, &receipt) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(memcmp(before, &receipt, sizeof(receipt)) == 0);
+    return 0;
+}
+
 int main(void) {
     VkSplatSession *first = NULL;
     VkSplatSession *second = NULL;
@@ -255,6 +349,8 @@ int main(void) {
     CHECK(vksplat_session_read_speculative_adam_at_boundary_v1(first, 1, 0, &overlap) == VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(xyz[0] == 1 && sh_first[0] == 2 && sh_second[0] == 3 && rotation[0] == 4 && scales_opacity[0] == 5);
     CHECK(check_speculative_refusals(first) == 0);
+    CHECK(check_uid_permission_refusals(first) == 0);
+    CHECK(check_mixed_optimizer_refusals(first) == 0);
     vksplat_session_destroy(first);
     generation = 99;
     CHECK(vksplat_session_get_map_generation(second, &generation) == VKSPLAT_SESSION_OK);

@@ -320,7 +320,8 @@ public:
     bool has_per_gaussian_param_masks() const { return per_gaussian_param_mask_count_ > 0u; }
     size_t get_per_gaussian_param_mask_count() const { return per_gaussian_param_mask_count_; }
     const std::vector<uint32_t>& get_per_gaussian_param_masks_host() const { return per_gaussian_param_masks_host_; }
-    WorkEliminationReceipt get_work_elimination_receipt(bool after_transfer_write = false);
+    WorkEliminationReceipt get_work_elimination_receipt(bool after_transfer_write = false,
+                                                       bool charge_readback = false);
     int get_ago_last_step() const { return ago_last_step_; }
     void set_ago_last_step(int step) { ago_last_step_ = step; }
 
@@ -812,7 +813,8 @@ public:
         float plane_anchor_weight;
     };
     std::vector<GeometryPermission> read_checked_geometry_permissions(
-        const VulkanGSPipelineBuffers& buffers, const uint64_t* uids, size_t count);
+        const VulkanGSPipelineBuffers& buffers, const uint64_t* uids, size_t count,
+        bool allow_implicit_masks = false);
     enum class TransactionFault { Disabled, BeforeSubmit, AfterFence, BeforePublication, Unconfirmed };
     // `before_publish` runs with all buffers checked and the live revision still installed.
     // It may commit paired host state or throw to discard the shadow, but must not call the trainer.
