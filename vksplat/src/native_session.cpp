@@ -85,6 +85,7 @@ struct VkSplatSession {
     uint64_t last_measured_append_slot = UINT64_MAX;
 
     ~VkSplatSession() {
+        trainer.discardCommandBatch();
         if (map) {
             trainer.waitIdle();
             trainer.cleanupBuffers(*map);

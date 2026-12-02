@@ -142,7 +142,15 @@ endif()
 
 if(VKSPLAT_BUILD_NATIVE_ABI)
     find_package(Threads REQUIRED)
-    add_library(vksplat_native_session SHARED ${SOURCES} ${HEADERS} src/native_session.cpp)
+    add_library(vksplat_native_core OBJECT ${SOURCES} ${HEADERS})
+    target_link_libraries(vksplat_native_core PRIVATE Vulkan::Vulkan glm::glm Threads::Threads)
+    target_compile_definitions(vksplat_native_core PRIVATE ${VKSPLAT_PLATFORM})
+    set_target_properties(vksplat_native_core PROPERTIES
+        POSITION_INDEPENDENT_CODE TRUE
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN TRUE
+    )
+    add_library(vksplat_native_session SHARED $<TARGET_OBJECTS:vksplat_native_core> src/native_session.cpp)
     target_link_libraries(vksplat_native_session PRIVATE Vulkan::Vulkan glm::glm Threads::Threads)
     target_compile_definitions(vksplat_native_session PRIVATE VKSPLAT_SESSION_BUILD ${VKSPLAT_PLATFORM})
     target_include_directories(vksplat_native_session PUBLIC
@@ -174,6 +182,12 @@ if(VKSPLAT_BUILD_NATIVE_ABI)
         set_tests_properties(native_device_init_no_icd PROPERTIES
             ENVIRONMENT "VK_DRIVER_FILES=/dev/null;VK_ICD_FILENAMES=/dev/null")
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            add_executable(test_native_command_discard tests/test_native_command_discard.cpp
+                $<TARGET_OBJECTS:vksplat_native_core>)
+            target_link_libraries(test_native_command_discard PRIVATE Vulkan::Vulkan glm::glm Threads::Threads)
+            target_compile_definitions(test_native_command_discard PRIVATE ${VKSPLAT_PLATFORM})
+            target_include_directories(test_native_command_discard PRIVATE src)
+            add_test(NAME native_command_discard_cpu COMMAND test_native_command_discard)
             add_executable(test_native_device_rollback tests/test_native_device_init.c tests/mock_device_init_failure.c)
             target_link_libraries(test_native_device_rollback PRIVATE vksplat_native_session Vulkan::Vulkan)
             target_compile_definitions(test_native_device_rollback PRIVATE VKSPLAT_TEST_MOCK_VULKAN)

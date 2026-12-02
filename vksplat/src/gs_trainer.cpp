@@ -87,8 +87,7 @@ VulkanGSTrainer::VulkanGSTrainer()
 }
 
 VulkanGSTrainer::~VulkanGSTrainer() {
-    if (commandBatchInProgress)
-        endCommandBatch(false);
+    closeCommandBatchForTeardown();
     cleanup();
 }
 
