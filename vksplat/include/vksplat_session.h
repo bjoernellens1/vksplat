@@ -244,6 +244,7 @@ VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_read_measured_map_v1(
 enum {
     VKSPLAT_MEASURED_OPTIMIZER_CONCURRENT = 0,
     VKSPLAT_MEASURED_OPTIMIZER_WINDOWED = 1,
+    VKSPLAT_MEASURED_OPTIMIZER_EXTENDED_WINDOWED = 2,
 };
 
 typedef struct VkSplatMeasuredOptimizeV1 {
@@ -269,9 +270,10 @@ typedef struct VkSplatMeasuredOptimizeReceiptV1 {
 
 /* Runs one explicit synchronous RGB optimization step on the latest measured
  * append. Steps start at 1 and advance only after success, with at most one
- * step per appended slot. Windowed mode requires a completed deterministic
- * backward receipt. A failure during native work quarantines the session and
- * leaves the output unchanged. */
+ * step per appended slot. Both windowed modes require a completed deterministic
+ * backward receipt. Extended windowed mode uses the bounded 960x720 schedule
+ * without legacy group freeze. A failure during native work quarantines the
+ * session and leaves the output unchanged. */
 VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_optimize_measured_v1(
     VkSplatSession *session, const VkSplatMeasuredOptimizeV1 *input, VkSplatMeasuredOptimizeReceiptV1 *out
 );

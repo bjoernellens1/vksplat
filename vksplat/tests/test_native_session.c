@@ -27,7 +27,10 @@ int main(void) {
           VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(vksplat_session_optimize_measured_v1(first, &optimization, &optimizer_receipt) ==
           VKSPLAT_SESSION_BAD_STATE);
-    optimization.backward_mode = 255;
+    optimization.backward_mode = VKSPLAT_MEASURED_OPTIMIZER_EXTENDED_WINDOWED;
+    CHECK(vksplat_session_optimize_measured_v1(first, &optimization, &optimizer_receipt) ==
+          VKSPLAT_SESSION_BAD_STATE);
+    optimization.backward_mode = 3;
     CHECK(vksplat_session_optimize_measured_v1(first, &optimization, &optimizer_receipt) ==
           VKSPLAT_SESSION_INVALID_ARGUMENT);
     optimization.backward_mode = VKSPLAT_MEASURED_OPTIMIZER_CONCURRENT;

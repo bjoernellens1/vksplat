@@ -615,7 +615,7 @@ VkSplatSessionStatus vksplat_session_optimize_measured_v1(
 ) {
     if (!session || !aligned(input) || !aligned(out) || input->expected_generation == 0 ||
         input->optimizer_step == 0 || input->optimizer_step >= std::numeric_limits<int>::max() ||
-        input->backward_mode > VKSPLAT_MEASURED_OPTIMIZER_WINDOWED)
+        input->backward_mode > VKSPLAT_MEASURED_OPTIMIZER_EXTENDED_WINDOWED)
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
     if (session->map_state != VkSplatSession::MapState::Seeded || !session->bootstrap_muted)
         return VKSPLAT_SESSION_BAD_STATE;
@@ -632,7 +632,10 @@ VkSplatSessionStatus vksplat_session_optimize_measured_v1(
         input->optimizer_step != session->last_optimizer_step + 1)
         return VKSPLAT_SESSION_BAD_STATE;
 
-    const bool windowed = input->backward_mode == VKSPLAT_MEASURED_OPTIMIZER_WINDOWED;
+    const bool windowed = input->backward_mode != VKSPLAT_MEASURED_OPTIMIZER_CONCURRENT;
+    const bool extended = input->backward_mode == VKSPLAT_MEASURED_OPTIMIZER_EXTENDED_WINDOWED;
+    const auto ordered_mode = extended ? VulkanGSTraining::PerSplatProbeMode::ExtendedWindowed
+                                       : VulkanGSTraining::PerSplatProbeMode::Windowed;
     try {
         trainer.forceBackwardImpl(1);
     } catch (const std::invalid_argument &) {
@@ -650,11 +653,10 @@ VkSplatSessionStatus vksplat_session_optimize_measured_v1(
         session->map_state = VkSplatSession::MapState::Failed;
         // An append fence cannot prove earlier compute work has retired.
         session->requires_full_queue_drain = true;
-        training.persplat_probe_mode_ = windowed ? VulkanGSTraining::PerSplatProbeMode::Windowed
-                                                : VulkanGSTraining::PerSplatProbeMode::Off;
-        training.persplat_probe_max_windows_ = windowed ? DeterministicBackward::kMaxWindows : 0;
+        training.persplat_probe_mode_ = windowed ? ordered_mode : VulkanGSTraining::PerSplatProbeMode::Off;
+        training.persplat_probe_max_windows_ = windowed ? DeterministicBackward::windowLimit(extended) : 0;
         training.persplat_probe_scratch_budget_ = windowed ? DeterministicBackward::kMaxWindowScratchBytes : 0;
-        training.persplat_probe_allow_legacy_group_freeze_ = windowed;
+        training.persplat_probe_allow_legacy_group_freeze_ = windowed && !extended;
 
         // Windowed training already owns the step's submission probe.
         VulkanGSPipeline::SubmissionProbe submissions(trainer, !windowed);
