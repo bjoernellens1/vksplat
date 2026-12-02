@@ -197,6 +197,9 @@ public:
 
     void load_colmap_dataset(const TrainerConfig &config, VulkanGSPipelineBuffers& buffers,
                              size_t expected_bootstrap_splats = 0);
+    void replace_gaussian_parameters(
+        VulkanGSPipelineBuffers& buffers, const float* xyz, const float* rotations,
+        const float* scales, const float* opacity, const float* sh, size_t mcmc_capacity = 0);
 
     size_t num_train() const { return dataset_train.size(); }
     size_t num_val() const { return dataset_val.size(); }
@@ -309,7 +312,7 @@ public:
     bool has_per_gaussian_param_masks() const { return per_gaussian_param_mask_count_ > 0u; }
     size_t get_per_gaussian_param_mask_count() const { return per_gaussian_param_mask_count_; }
     const std::vector<uint32_t>& get_per_gaussian_param_masks_host() const { return per_gaussian_param_masks_host_; }
-    WorkEliminationReceipt get_work_elimination_receipt();
+    WorkEliminationReceipt get_work_elimination_receipt(bool after_transfer_write = false);
     int get_ago_last_step() const { return ago_last_step_; }
     void set_ago_last_step(int step) { ago_last_step_ = step; }
 

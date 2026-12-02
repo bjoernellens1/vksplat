@@ -2755,27 +2755,12 @@ public:
             (size_t)opacity_buf.shape[0] != buffers.num_splats
         ) throw std::runtime_error("All input arrays must have the same number of elements N");
 
-        // Prepare inputs
-        buffers.xyz_ws.assign((float*)(xyz_buf.ptr), (float*)(xyz_buf.ptr) + xyz_buf.size);
-        buffers.rotations.assign((float*)(rot_buf.ptr), (float*)(rot_buf.ptr) + rot_buf.size);
-        buffers.assignScalesOpacs(buffers.scales_opacs, buffers.num_splats,
-            (float*)(scale_buf.ptr), (float*)(opacity_buf.ptr));
-        buffers.sh_coeffs.assign((float*)(sh_buf.ptr), (float*)(sh_buf.ptr) + sh_buf.size);
-
-        buffers.reorderSH(buffers.sh_coeffs);
-
-        if (config.strategy == TrainerConfig::Strategy::MCMC) {
-            const size_t alloc_cap = std::max(buffers.num_splats, config.mcmc_alloc_cap());
-            trainer.resizeDeviceBuffer(buffers.xyz_ws, 3 * alloc_cap);
-            trainer.resizeDeviceBuffer(buffers.sh_coeffs, 12 * 4 * alloc_cap);
-            trainer.resizeDeviceBuffer(buffers.rotations, 4 * alloc_cap);
-            trainer.resizeDeviceBuffer(buffers.scales_opacs, 4 * alloc_cap);
-        }
-        trainer.copyToDevice(buffers.xyz_ws);
-        trainer.copyToDevice(buffers.sh_coeffs);
-        trainer.copyToDevice(buffers.rotations);
-        trainer.copyToDevice(buffers.scales_opacs);
-        trainer.bumpMapGeneration();
+        const size_t mcmc_capacity = config.strategy == TrainerConfig::Strategy::MCMC
+            ? std::max(buffers.num_splats, config.mcmc_alloc_cap()) : 0;
+        trainer.replace_gaussian_parameters(buffers,
+            static_cast<const float*>(xyz_buf.ptr), static_cast<const float*>(rot_buf.ptr),
+            static_cast<const float*>(scale_buf.ptr), static_cast<const float*>(opacity_buf.ptr),
+            static_cast<const float*>(sh_buf.ptr), mcmc_capacity);
     }
 
     void set_pixel_state(

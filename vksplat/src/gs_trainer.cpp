@@ -1336,7 +1336,7 @@ void VulkanGSTrainer::reset_work_elimination_counters() {
     dense_dispatch_splats_total_ = 0u;
 }
 
-VulkanGSTrainer::WorkEliminationReceipt VulkanGSTrainer::get_work_elimination_receipt() {
+VulkanGSTrainer::WorkEliminationReceipt VulkanGSTrainer::get_work_elimination_receipt(bool after_transfer_write) {
     WorkEliminationReceipt out{};
     out.native_per_gaussian_mask_active = (per_gaussian_param_mask_count_ > 0u);
     out.active_dispatch_steps = active_dispatch_steps_;
@@ -1353,7 +1353,7 @@ VulkanGSTrainer::WorkEliminationReceipt VulkanGSTrainer::get_work_elimination_re
     uint32_t raw[4] = {0u, 0u, 0u, 0u};
     auto& fences = PerfTimer::work_counters.fence_waits_total;
     const uint64_t fences_before = fences;
-    downloadDeviceSlice(work_elim_counters_buf_.deviceBuffer, 0u, raw, 4u * sizeof(uint32_t));
+    downloadDeviceSlice(work_elim_counters_buf_.deviceBuffer, 0u, raw, 4u * sizeof(uint32_t), after_transfer_write);
     fences = fences_before;
     out.skipped_adam_ops = static_cast<uint64_t>(raw[0]);
     out.executed_adam_ops = static_cast<uint64_t>(raw[1]);
@@ -6250,6 +6250,30 @@ std::vector<int32_t> VulkanGSTrainer::compact_retracted(VulkanGSPipelineBuffers&
     buffers.num_splats = new_n;
     bumpMapGeneration();
     return index_map;
+}
+
+void VulkanGSTrainer::replace_gaussian_parameters(
+    VulkanGSPipelineBuffers& buffers, const float* xyz, const float* rotations,
+    const float* scales, const float* opacity, const float* sh, size_t mcmc_capacity
+) {
+    const size_t count = buffers.num_splats;
+    buffers.xyz_ws.assign(xyz, xyz + 3 * count);
+    buffers.rotations.assign(rotations, rotations + 4 * count);
+    buffers.assignScalesOpacs(buffers.scales_opacs, count, scales, opacity);
+    buffers.sh_coeffs.assign(sh, sh + 48 * count);
+    buffers.reorderSH(buffers.sh_coeffs);
+
+    if (mcmc_capacity != 0) {
+        resizeDeviceBuffer(buffers.xyz_ws, 3 * mcmc_capacity);
+        resizeDeviceBuffer(buffers.sh_coeffs, 48 * mcmc_capacity);
+        resizeDeviceBuffer(buffers.rotations, 4 * mcmc_capacity);
+        resizeDeviceBuffer(buffers.scales_opacs, 4 * mcmc_capacity);
+    }
+    copyToDevice(buffers.xyz_ws);
+    copyToDevice(buffers.sh_coeffs);
+    copyToDevice(buffers.rotations);
+    copyToDevice(buffers.scales_opacs);
+    bumpMapGeneration();
 }
 
 // Reserved-capacity append. The logical splat count (buffers.num_splats, uniforms, dispatch sizes) is

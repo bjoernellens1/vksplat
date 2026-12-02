@@ -75,6 +75,7 @@ struct VkSplatSession {
     std::unique_ptr<VulkanGSPipelineBuffers> map;
     enum class MapState { Empty, Seeded, Failed };
     MapState map_state = MapState::Empty;
+    bool bootstrap_muted = false;
     double last_frame_timestamp_s = -std::numeric_limits<double>::infinity();
     uint64_t last_measured_append_slot = UINT64_MAX;
 
@@ -271,6 +272,69 @@ VkSplatSessionStatus vksplat_session_bootstrap_colmap_v1(
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
     } catch (const std::runtime_error &) {
         return VKSPLAT_SESSION_BOOTSTRAP_ERROR;
+    } catch (...) {
+        return VKSPLAT_SESSION_INTERNAL_ERROR;
+    }
+}
+
+VkSplatSessionStatus vksplat_session_mute_bootstrap_v1(
+    VkSplatSession *session, uint64_t expected_generation, uint32_t expected_seed_splats,
+    VkSplatStreamingBootstrapReceiptV1 *out
+) {
+    if (!session || !out || expected_generation == 0 || expected_generation == UINT64_MAX ||
+        expected_seed_splats < 4 || expected_seed_splats > 4096)
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    if (session->map_state != VkSplatSession::MapState::Seeded)
+        return VKSPLAT_SESSION_BAD_STATE;
+    auto& trainer = session->trainer;
+    if (trainer.get_map_generation() != expected_generation)
+        return VKSPLAT_SESSION_STALE_GENERATION;
+    auto& map = *session->map;
+    const auto& uids = trainer.get_splat_uids();
+    const auto& groups = trainer.get_splat_group_ids();
+    if (session->bootstrap_muted || trainer.num_train() != 0 || map.num_splats != expected_seed_splats ||
+        uids.size() != expected_seed_splats || trainer.get_next_splat_uid() != uint64_t{expected_seed_splats} + 1)
+        return VKSPLAT_SESSION_BAD_STATE;
+    for (size_t i = 0; i < uids.size(); ++i) {
+        if (uids[i] != i + 1)
+            return VKSPLAT_SESSION_BAD_STATE;
+    }
+
+    const size_t count = expected_seed_splats;
+    try {
+        const auto original_uids = uids;
+        const auto original_groups = groups;
+        const std::vector<float> xyz(3 * count, 0.0f);
+        std::vector<float> rotations(4 * count, 0.0f);
+        const std::vector<float> scales(3 * count, 1e-4f);
+        const std::vector<float> opacity(count, 0.0f);
+        const std::vector<float> sh(48 * count, 0.0f);
+        for (size_t i = 0; i < count; ++i)
+            rotations[4 * i] = 1.0f;
+
+        session->map_state = VkSplatSession::MapState::Failed;
+        VulkanGSPipeline::SubmissionProbe submissions(trainer, true);
+        const uint64_t before_waits = PerfTimer::work_counters.fence_waits_total;
+        trainer.replace_gaussian_parameters(map, xyz.data(), rotations.data(), scales.data(), opacity.data(), sh.data());
+        const uint64_t after = trainer.get_map_generation();
+        const uint64_t settled_uploads = submissions.count;
+        if (after != expected_generation + 1 || settled_uploads != 4 ||
+            PerfTimer::work_counters.fence_waits_total - before_waits != settled_uploads ||
+            uids != original_uids || groups != original_groups || map.num_splats != count)
+            return VKSPLAT_SESSION_INTERNAL_ERROR;
+
+        trainer.reset_work_elimination_counters();
+        const auto work = trainer.get_work_elimination_receipt(true);
+        if (work.skipped_adam_ops || work.executed_adam_ops || work.skipped_grad_ops || work.executed_grad_ops)
+            return VKSPLAT_SESSION_INTERNAL_ERROR;
+        session->bootstrap_muted = true;
+        session->map_state = VkSplatSession::MapState::Seeded;
+        *out = {expected_generation, after, uids.front(), uids.back(), settled_uploads, expected_seed_splats};
+        return VKSPLAT_SESSION_OK;
+    } catch (const std::bad_alloc &) {
+        return VKSPLAT_SESSION_OUT_OF_MEMORY;
+    } catch (const std::runtime_error &) {
+        return VKSPLAT_SESSION_VULKAN_ERROR;
     } catch (...) {
         return VKSPLAT_SESSION_INTERNAL_ERROR;
     }

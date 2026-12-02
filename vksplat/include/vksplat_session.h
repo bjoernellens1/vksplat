@@ -120,6 +120,24 @@ VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_bootstrap_colmap_v1(
     VkSplatColmapBootstrapReceiptV1 *out
 );
 
+typedef struct VkSplatStreamingBootstrapReceiptV1 {
+    uint64_t map_generation_before;
+    uint64_t map_generation_after;
+    uint64_t first_uid;
+    uint64_t last_uid;
+    uint64_t settled_uploads;
+    uint32_t seed_splats;
+} VkSplatStreamingBootstrapReceiptV1;
+
+/* Applies the incumbent incremental mapper's zero-opacity parameter reset to
+ * all bootstrap rows before any RGB-D admission. UIDs, group assignments and
+ * optimizer state are preserved. May be called only once. Failure leaves out
+ * unchanged and quarantines the session if native work began. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_mute_bootstrap_v1(
+    VkSplatSession *session, uint64_t expected_generation, uint32_t expected_seed_splats,
+    VkSplatStreamingBootstrapReceiptV1 *out
+);
+
 typedef struct VkSplatRgbdFrameV1 {
     const char *source_id;
     uint32_t source_id_bytes;
