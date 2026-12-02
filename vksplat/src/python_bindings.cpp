@@ -1252,10 +1252,8 @@ public:
         snap["splat_uids"] = get_splat_uids();
         snap["next_splat_uid"] = trainer.get_next_splat_uid();
         const auto& masks = trainer.get_per_gaussian_param_masks_host();
-        auto mask_array = py::array_t<uint32_t>(masks.size());
-        if (!masks.empty())
-            std::copy(masks.begin(), masks.end(), mask_array.mutable_data());
-        snap["per_gaussian_param_masks"] = std::move(mask_array);
+        snap["per_gaussian_param_masks"] = py::array_t<uint32_t>(
+            {static_cast<py::ssize_t>(masks.size())}, {sizeof(uint32_t)}, masks.data());
         if (!trainer.get_splat_states().empty()) {
             snap["splat_states"] = get_splat_states();
         }
