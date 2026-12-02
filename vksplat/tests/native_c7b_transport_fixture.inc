@@ -144,7 +144,7 @@ VkSplatSessionStatus vksplat_session_seed_c7b_transport_fixture_v1(
     auto& training = session->training;
     auto& trainer = training.trainer;
     if (session->map_state != MapState::Seeded || session->c7b_fixture_state != FixtureState::Unbound ||
-        !session->bootstrap_muted || session->last_optimizer_step || trainer.num_train() ||
+        !session->muted_seed_splats || session->optimizer.committed_step || trainer.num_train() ||
         trainer.isCommandBatchInProgress() ||
         trainer.get_map_generation() != kC7bBasisGeneration || !hasSequentialUids(training, kC7bSeedRows) ||
         trainer.get_next_splat_uid() != kC7bSeedRows + 1)
@@ -197,7 +197,7 @@ VkSplatSessionStatus vksplat_session_apply_c7b_transport_fixture_v1(
     auto& trainer = training.trainer;
     if (input->expected_generation != trainer.get_map_generation())
         return VKSPLAT_SESSION_STALE_GENERATION;
-    if (session->c7b_fixture_state != FixtureState::Authorized || session->last_optimizer_step ||
+    if (session->c7b_fixture_state != FixtureState::Authorized || session->optimizer.committed_step ||
         trainer.num_train() || trainer.isCommandBatchInProgress() ||
         input->expected_generation != kC7bFixtureGeneration ||
         input->target_uid != kC7bTargetUid || input->expected_opacity_bits != c7bFloatBits(kC7bOpacity) ||
@@ -259,7 +259,7 @@ VkSplatSessionStatus vksplat_session_read_c7b_transport_fixture_adam_v1(
     if (!session || !expected_generation || !validAdamOutput(output))
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
     if (session->map_state != MapState::Seeded || session->c7b_fixture_state == FixtureState::Unbound ||
-        session->last_optimizer_step)
+        session->optimizer.committed_step)
         return VKSPLAT_SESSION_BAD_STATE;
     if (expected_generation != session->training.trainer.get_map_generation())
         return VKSPLAT_SESSION_STALE_GENERATION;

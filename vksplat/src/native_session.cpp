@@ -1,6 +1,7 @@
 #include "vksplat_session.h"
 
 #include "gs_training.h"
+#include "native_optimizer_cursor.h"
 #include "perf_timer.h"
 
 #include <algorithm>
@@ -22,7 +23,6 @@ std::atomic_bool vulkan_session_active{false};
 
 constexpr uint32_t kMaxFrameDimension = 4096;
 constexpr uint64_t kMaxMeasuredAppendRows = 1u << 20;
-constexpr int32_t kMeasuredResidualGroup = 3;
 
 template<typename T>
 bool aligned(const T* values) {
@@ -101,11 +101,10 @@ struct VkSplatSession {
     VkSplatDeviceInfoV1 device_info{};
     enum class MapState { Empty, Seeded, Failed };
     MapState map_state = MapState::Empty;
-    bool bootstrap_muted = false;
+    size_t muted_seed_splats = 0;
     double last_frame_timestamp_s = -std::numeric_limits<double>::infinity();
     uint64_t last_measured_append_slot = UINT64_MAX;
-    uint64_t last_optimized_slot = UINT64_MAX;
-    uint32_t last_optimizer_step = 0;
+    NativeOptimizerCursor optimizer;
     bool requires_full_queue_drain = false;
 #ifdef VKSPLAT_C7B_TRANSPORT_FIXTURE
     enum class C7bFixtureState { Unbound, Authorized, Consumed };
@@ -327,7 +326,7 @@ VkSplatSessionStatus vksplat_session_mute_bootstrap_v1(
     auto& map = session->training.buffers;
     const auto& uids = trainer.get_splat_uids();
     const auto& groups = trainer.get_splat_group_ids();
-    if (session->bootstrap_muted || trainer.num_train() != 0 || map.num_splats != expected_seed_splats ||
+    if (session->muted_seed_splats || trainer.num_train() != 0 || map.num_splats != expected_seed_splats ||
         uids.size() != expected_seed_splats || trainer.get_next_splat_uid() != uint64_t{expected_seed_splats} + 1)
         return VKSPLAT_SESSION_BAD_STATE;
     for (size_t i = 0; i < uids.size(); ++i) {
@@ -362,7 +361,7 @@ VkSplatSessionStatus vksplat_session_mute_bootstrap_v1(
         const auto work = trainer.get_work_elimination_receipt(true);
         if (work.skipped_adam_ops || work.executed_adam_ops || work.skipped_grad_ops || work.executed_grad_ops)
             return VKSPLAT_SESSION_INTERNAL_ERROR;
-        session->bootstrap_muted = true;
+        session->muted_seed_splats = count;
         session->map_state = VkSplatSession::MapState::Seeded;
         *out = {expected_generation, after, uids.front(), uids.back(), settled_uploads, expected_seed_splats};
         return VKSPLAT_SESSION_OK;
@@ -610,31 +609,20 @@ VkSplatSessionStatus vksplat_session_read_measured_map_v1(
     }
 }
 
-VkSplatSessionStatus vksplat_session_optimize_measured_v1(
-    VkSplatSession *session, const VkSplatMeasuredOptimizeV1 *input, VkSplatMeasuredOptimizeReceiptV1 *out
-) {
-    if (!session || !aligned(input) || !aligned(out) || input->expected_generation == 0 ||
-        input->optimizer_step == 0 || input->optimizer_step >= std::numeric_limits<int>::max() ||
-        input->backward_mode > VKSPLAT_MEASURED_OPTIMIZER_STREAMING_WINDOWED)
-        return VKSPLAT_SESSION_INVALID_ARGUMENT;
-    if (session->map_state != VkSplatSession::MapState::Seeded || !session->bootstrap_muted)
-        return VKSPLAT_SESSION_BAD_STATE;
+namespace {
+VkSplatSessionStatus checkedFailure(const VkSplatSession& session, bool general, VkSplatSessionStatus failure) {
+    return general && session.map_state == VkSplatSession::MapState::Failed
+        ? VKSPLAT_SESSION_OPTIMIZER_QUARANTINED : failure;
+}
 
-    auto& training = session->training;
+VkSplatSessionStatus settleOptimizer(VkSplatSession& session, const VkSplatMeasuredOptimizeV1& input,
+                                    VkSplatMeasuredOptimizeReceiptV1* out, bool general) {
+    auto& training = session.training;
     auto& trainer = training.trainer;
-    const uint64_t generation = trainer.get_map_generation();
-    if (generation != input->expected_generation)
-        return VKSPLAT_SESSION_STALE_GENERATION;
-    const size_t train_slots = trainer.num_train();
-    if (!train_slots || input->train_slot != train_slots - 1 ||
-        input->train_slot != session->last_measured_append_slot ||
-        input->train_slot == session->last_optimized_slot ||
-        input->optimizer_step != session->last_optimizer_step + 1)
-        return VKSPLAT_SESSION_BAD_STATE;
-
+    const auto generation = input.expected_generation;
     using Mode = VulkanGSTraining::PerSplatProbeMode;
     Mode mode = Mode::Off;
-    switch (input->backward_mode) {
+    switch (input.backward_mode) {
         case VKSPLAT_MEASURED_OPTIMIZER_CONCURRENT:
             break;
         case VKSPLAT_MEASURED_OPTIMIZER_WINDOWED:
@@ -644,7 +632,7 @@ VkSplatSessionStatus vksplat_session_optimize_measured_v1(
             mode = Mode::ExtendedWindowed;
             break;
         case VKSPLAT_MEASURED_OPTIMIZER_STREAMING_WINDOWED: {
-            const auto& camera = trainer.get_train_image(input->train_slot).camera;
+            const auto& camera = trainer.get_train_image(input.train_slot).camera;
             if (camera.w != DeterministicBackward::kExtendedWidth || camera.h != DeterministicBackward::kExtendedHeight)
                 return VKSPLAT_SESSION_INVALID_ARGUMENT;
             if (training.buffers.num_splats > DeterministicBackward::kMaxRows)
@@ -654,6 +642,17 @@ VkSplatSessionStatus vksplat_session_optimize_measured_v1(
         }
     }
     const bool windowed = mode != Mode::Off;
+    const auto expected_tiles = general ? trainer.train_tile_count(input.train_slot) : 0;
+    if (general && windowed) {
+        const auto& camera = trainer.get_train_image(input.train_slot).camera;
+        if (mode == Mode::ExtendedWindowed &&
+            (camera.w != DeterministicBackward::kExtendedWidth || camera.h != DeterministicBackward::kExtendedHeight))
+            return VKSPLAT_SESSION_INVALID_ARGUMENT;
+        const auto row_limit = mode == Mode::ExtendedWindowed ? DeterministicBackward::kMaxExtendedRows
+                                                               : DeterministicBackward::kMaxRows;
+        if (expected_tiles > DeterministicBackward::kMaxTiles || training.buffers.num_splats > row_limit)
+            return VKSPLAT_SESSION_CAPACITY_EXCEEDED;
+    }
     try {
         trainer.forceBackwardImpl(1);
     } catch (const std::invalid_argument &) {
@@ -663,14 +662,15 @@ VkSplatSessionStatus vksplat_session_optimize_measured_v1(
     }
     try {
         const auto initial_uids = trainer.get_splat_uids();
+        const auto initial_groups = general ? trainer.get_splat_group_ids() : std::vector<int32_t>{};
         if (initial_uids.empty() || initial_uids.size() != training.buffers.num_splats)
             return VKSPLAT_SESSION_INTERNAL_ERROR;
 
         // The native operation owns its synchronous batch. Once recording
         // starts, only a fully settled, checked result can make the map usable.
-        session->map_state = VkSplatSession::MapState::Failed;
+        session.map_state = VkSplatSession::MapState::Failed;
         // An append fence cannot prove earlier compute work has retired.
-        session->requires_full_queue_drain = true;
+        session.requires_full_queue_drain = true;
         training.persplat_probe_mode_ = mode;
         training.persplat_probe_max_windows_ = windowed
             ? DeterministicBackward::windowLimit(training.persplatProbeWindowLayout()) : 0;
@@ -680,37 +680,109 @@ VkSplatSessionStatus vksplat_session_optimize_measured_v1(
         // Windowed training already owns the step's submission probe.
         VulkanGSPipeline::SubmissionProbe submissions(trainer, !windowed);
         const auto before = PerfTimer::work_counters;
-        const auto loss = training.train_step_sync(static_cast<size_t>(input->train_slot),
-                                                   static_cast<int>(input->optimizer_step), true);
+        const auto loss = training.train_step_sync(static_cast<size_t>(input.train_slot),
+                                                   static_cast<int>(input.optimizer_step), true);
         const auto after = PerfTimer::work_counters;
         const auto& probe = trainer.perSplatProbeReceipt();
         const uint64_t submission_count = windowed ? training.persplat_probe_submissions_ : submissions.count;
+        const auto backward_dispatches = after.backward_dispatches - before.backward_dispatches;
+        const auto backward_tiles = after.backward_tiles_dispatched - before.backward_tiles_dispatched;
         if (!submission_count || !std::isfinite(loss) || trainer.get_map_generation() != generation ||
             trainer.get_splat_uids() != initial_uids || training.buffers.num_splats != initial_uids.size() ||
             after.forward_passes - before.forward_passes != 1 ||
-            after.backward_dispatches == before.backward_dispatches || !after.tile_intersections_last ||
+            !backward_dispatches || !after.tile_intersections_last ||
             (windowed && (!training.persplat_probe_completed_ || probe.fallback ||
                           std::strcmp(probe.status, "deterministic") != 0)))
-            return VKSPLAT_SESSION_VULKAN_ERROR;
+            return general ? VKSPLAT_SESSION_OPTIMIZER_QUARANTINED : VKSPLAT_SESSION_VULKAN_ERROR;
+        if (general && (trainer.get_splat_group_ids() != initial_groups ||
+            after.fence_waits_total - before.fence_waits_total != submission_count ||
+            backward_tiles != expected_tiles || trainer.get_ago_last_step() != static_cast<int>(input.optimizer_step) + 1 ||
+            (windowed && (probe.window_count != backward_dispatches ||
+                          training.persplat_probe_generation_ != generation ||
+                          training.persplat_probe_slot_ != input.train_slot))))
+            return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
 
-        *out = {input->train_slot, generation, initial_uids.size(), submission_count,
-                after.forward_passes - before.forward_passes, after.backward_dispatches - before.backward_dispatches,
-                after.backward_tiles_dispatched - before.backward_tiles_dispatched, after.tile_intersections_last,
-                input->optimizer_step, input->backward_mode, loss};
-        session->last_optimized_slot = input->train_slot;
-        session->last_optimizer_step = input->optimizer_step;
-        session->requires_full_queue_drain = false;
-        session->map_state = VkSplatSession::MapState::Seeded;
+        *out = {input.train_slot, generation, initial_uids.size(), submission_count,
+                after.forward_passes - before.forward_passes, backward_dispatches, backward_tiles,
+                after.tile_intersections_last,
+                input.optimizer_step, input.backward_mode, loss};
+        session.optimizer.commit(input.train_slot, session.last_measured_append_slot);
+        session.requires_full_queue_drain = false;
+        session.map_state = VkSplatSession::MapState::Seeded;
         return VKSPLAT_SESSION_OK;
     } catch (const DeterministicBackward::CapacityError &) {
-        return VKSPLAT_SESSION_CAPACITY_EXCEEDED;
+        return checkedFailure(session, general, VKSPLAT_SESSION_CAPACITY_EXCEEDED);
     } catch (const std::bad_alloc &) {
-        return VKSPLAT_SESSION_OUT_OF_MEMORY;
+        return checkedFailure(session, general, VKSPLAT_SESSION_OUT_OF_MEMORY);
     } catch (const std::runtime_error &) {
-        return VKSPLAT_SESSION_VULKAN_ERROR;
+        return checkedFailure(session, general, VKSPLAT_SESSION_VULKAN_ERROR);
     } catch (...) {
-        return VKSPLAT_SESSION_INTERNAL_ERROR;
+        return checkedFailure(session, general, VKSPLAT_SESSION_INTERNAL_ERROR);
     }
+}
+}  // namespace
+
+VkSplatSessionStatus vksplat_session_optimize_measured_v1(
+    VkSplatSession *session, const VkSplatMeasuredOptimizeV1 *input, VkSplatMeasuredOptimizeReceiptV1 *out
+) {
+    if (!session || !aligned(input) || !aligned(out) || input->expected_generation == 0 ||
+        input->optimizer_step == 0 || input->optimizer_step >= std::numeric_limits<int>::max() ||
+        input->backward_mode > VKSPLAT_MEASURED_OPTIMIZER_STREAMING_WINDOWED)
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    if (session->map_state != VkSplatSession::MapState::Seeded || !session->muted_seed_splats)
+        return VKSPLAT_SESSION_BAD_STATE;
+    auto& trainer = session->training.trainer;
+    if (trainer.get_map_generation() != input->expected_generation)
+        return VKSPLAT_SESSION_STALE_GENERATION;
+    if (!session->optimizer.accepts_legacy(input->train_slot, trainer.num_train(),
+                                          session->last_measured_append_slot, input->optimizer_step))
+        return VKSPLAT_SESSION_BAD_STATE;
+    return settleOptimizer(*session, *input, out, false);
+}
+
+VkSplatSessionStatus vksplat_session_optimize_train_slot_v1(
+    VkSplatSession *session, const VkSplatTrainSlotOptimizeV1 *input, VkSplatMeasuredOptimizeReceiptV1 *out
+) {
+    if (!session || !aligned(input) || !aligned(out))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    const auto in_begin = reinterpret_cast<uintptr_t>(input);
+    const auto out_begin = reinterpret_cast<uintptr_t>(out);
+    if (in_begin > UINTPTR_MAX - sizeof(*input) || out_begin > UINTPTR_MAX - sizeof(*out) ||
+        (in_begin < out_begin + sizeof(*out) && out_begin < in_begin + sizeof(*input)) ||
+        input->expected_generation == 0 || input->expected_optimizer_step >= std::numeric_limits<int>::max() - 1 ||
+        input->backward_mode > VKSPLAT_MEASURED_OPTIMIZER_STREAMING_WINDOWED)
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    if (session->map_state == VkSplatSession::MapState::Failed)
+        return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
+    if (session->map_state != VkSplatSession::MapState::Seeded || !session->muted_seed_splats)
+        return VKSPLAT_SESSION_BAD_STATE;
+
+    auto& training = session->training;
+    auto& trainer = training.trainer;
+    if (trainer.get_map_generation() != input->expected_generation)
+        return VKSPLAT_SESSION_STALE_GENERATION;
+    const auto slot_status = session->optimizer.check_slot(input->train_slot, trainer.num_train(),
+                                                           input->expected_optimizer_step);
+    if (slot_status != VKSPLAT_SESSION_OK)
+        return slot_status;
+    const auto& map = training.buffers;
+    const auto& frame = trainer.get_train_image(input->train_slot);
+    const auto& config = training.config;
+    if (!trainer.requiresStrictResults() || trainer.isCommandBatchInProgress() ||
+        !config.external_strategy_mode || !config.freeze_skip_backward || config.sparse_tile_quantile != 0.0f ||
+        config.ago_param_mask != TrainerConfig::AGO_PARAM_ALL || config.freeze_geometry_after_iter != 0 ||
+        trainer.get_ago_telemetry_enabled() || trainer.get_use_active_index_dispatch() ||
+        trainer.has_per_gaussian_param_masks() || !trainer.get_splat_states().empty() ||
+        trainer.frame_has_depth_loss(input->train_slot) ||
+        std::any_of(map.group_state.begin(), map.group_state.end(), [](uint32_t state) { return state != 0; }) ||
+        !isMeasuredOptimizerMap(trainer.get_splat_group_ids(), session->muted_seed_splats, map.num_splats) ||
+        frame.camera.w <= 0 || frame.camera.h <= 0 || frame.buffer.deviceBuffer.buffer == VK_NULL_HANDLE ||
+        frame.buffer.deviceBuffer.size != 4 * static_cast<size_t>(frame.camera.w) * frame.camera.h)
+        return VKSPLAT_SESSION_BAD_STATE;
+
+    const VkSplatMeasuredOptimizeV1 operation{input->expected_generation, input->train_slot,
+                                               input->expected_optimizer_step + 1, input->backward_mode};
+    return settleOptimizer(*session, operation, out, true);
 }
 
 namespace {
@@ -775,11 +847,11 @@ VkSplatSessionStatus vksplat_session_read_measured_adam_v1(
     if (!session || !expected_generation || !validAdamOutput(output))
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
     if (session->map_state != VkSplatSession::MapState::Seeded ||
-        !session->last_optimizer_step || train_slot != session->last_optimized_slot)
+        !session->optimizer.committed_step || train_slot != session->optimizer.last_optimized_slot)
         return VKSPLAT_SESSION_BAD_STATE;
     if (session->training.trainer.get_map_generation() != expected_generation)
         return VKSPLAT_SESSION_STALE_GENERATION;
-    if (train_slot != session->last_measured_append_slot)
+    if (train_slot != session->last_measured_append_slot || train_slot != session->optimizer.last_optimized_append_slot)
         return VKSPLAT_SESSION_BAD_STATE;
     return readAdamSnapshot(session, output);
 }

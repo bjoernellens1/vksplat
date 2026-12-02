@@ -40,6 +40,16 @@ int main(void) {
     optimization.optimizer_step = 0;
     CHECK(vksplat_session_optimize_measured_v1(first, &optimization, &optimizer_receipt) ==
           VKSPLAT_SESSION_INVALID_ARGUMENT);
+    VkSplatTrainSlotOptimizeV1 train_slot = {1, 0, 0, VKSPLAT_MEASURED_OPTIMIZER_WINDOWED};
+    CHECK(vksplat_session_optimize_train_slot_v1(NULL, &train_slot, &optimizer_receipt) ==
+          VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_optimize_train_slot_v1(first, &train_slot, &optimizer_receipt) ==
+          VKSPLAT_SESSION_BAD_STATE);
+    CHECK(vksplat_session_optimize_train_slot_v1(first, &train_slot,
+             (VkSplatMeasuredOptimizeReceiptV1 *)&train_slot) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    train_slot.expected_optimizer_step = UINT32_MAX;
+    CHECK(vksplat_session_optimize_train_slot_v1(first, &train_slot, &optimizer_receipt) ==
+          VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(optimizer_receipt.queue_submissions == 99);
     VkSplatMeasuredRenderV1 render = {1, 0, 1, 1};
     float rgb[3] = {1}, expected[1] = {2}, first_depth[1] = {3}, alpha[1] = {4};

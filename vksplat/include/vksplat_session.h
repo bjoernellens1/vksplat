@@ -31,6 +31,8 @@ enum {
     VKSPLAT_SESSION_STALE_GENERATION = 7,
     VKSPLAT_SESSION_BOOTSTRAP_ERROR = 8,
     VKSPLAT_SESSION_CAPACITY_EXCEEDED = 9,
+    VKSPLAT_SESSION_OPTIMIZER_QUARANTINED = 10,
+    VKSPLAT_SESSION_STALE_OPTIMIZER_CURSOR = 11,
 };
 
 VKSPLAT_SESSION_API uint32_t vksplat_session_abi_version(void);
@@ -320,6 +322,27 @@ typedef struct VkSplatMeasuredOptimizeReceiptV1 {
  * leaves the output unchanged. */
 VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_optimize_measured_v1(
     VkSplatSession *session, const VkSplatMeasuredOptimizeV1 *input, VkSplatMeasuredOptimizeReceiptV1 *out
+);
+
+typedef struct VkSplatTrainSlotOptimizeV1 {
+    uint64_t expected_generation;
+    uint64_t train_slot;
+    uint32_t expected_optimizer_step;
+    uint32_t backward_mode;
+} VkSplatTrainSlotOptimizeV1;
+
+/* Runs one checked RGB optimizer step on any registered resident train slot.
+ * Requires a muted bootstrap and resident measured residuals. The selected
+ * slot can be repeated or used without an append at that slot. The expected
+ * optimizer step is the exact committed global cursor, initially zero and
+ * shared with optimize_measured_v1. Success returns the next committed step.
+ * Generation, UID order, permissions and append state stay fixed.
+ * Input and output spans must be distinct. All errors leave the output
+ * unchanged. Argument, generation, cursor, and known pre-work refusals leave
+ * the session usable. OPTIMIZER_QUARANTINED means settlement is unproved
+ * or the session was already quarantined; release that session. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_optimize_train_slot_v1(
+    VkSplatSession *session, const VkSplatTrainSlotOptimizeV1 *input, VkSplatMeasuredOptimizeReceiptV1 *out
 );
 
 typedef struct VkSplatMeasuredAdamOutputV1 {

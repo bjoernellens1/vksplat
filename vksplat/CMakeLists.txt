@@ -207,6 +207,9 @@ if(VKSPLAT_BUILD_NATIVE_ABI)
     if(BUILD_TESTING)
         add_executable(test_deterministic_backward_plan tests/test_deterministic_backward_plan.cpp)
         add_test(NAME deterministic_backward_plan_cpu COMMAND test_deterministic_backward_plan)
+        add_executable(test_native_optimizer_cursor tests/test_native_optimizer_cursor.cpp)
+        target_include_directories(test_native_optimizer_cursor PRIVATE include)
+        add_test(NAME native_optimizer_cursor_cpu COMMAND test_native_optimizer_cursor)
         if(VKSPLAT_C7B_REGISTERED_CHECKPOINT)
             add_test(NAME native_c7b_registered_seed_cpu
                 COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_c7b_registered_seed.py"
