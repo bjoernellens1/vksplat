@@ -23,6 +23,22 @@ constexpr size_t kMaxWindowScratchBytes = 872448;
 constexpr size_t kRadix = 256;
 constexpr size_t kRadixPartition = 4096;
 
+// Only legacy IMAGINED and LOCKED groups are in the opt-in RGB scope.
+inline bool supportsLegacyGroupFreeze(uint32_t flags, bool allowed,
+                                     const std::vector<uint32_t>& group_states) {
+    if (flags == 0)
+        return true;
+    if (!allowed || (flags & ~3u) != 0)
+        return false;
+    uint32_t expected = 0;
+    for (uint32_t state : group_states) {
+        if (state > 2u)
+            return false;
+        expected |= state;
+    }
+    return flags == expected;
+}
+
 struct Plan {
     const char* fallback;
     uint32_t ordinal_bits = 0;

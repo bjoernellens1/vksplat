@@ -55,6 +55,7 @@ public:
     PerSplatProbeMode persplat_probe_mode_ = PerSplatProbeMode::Off;
     size_t persplat_probe_max_windows_ = 0;
     size_t persplat_probe_scratch_budget_ = 0;
+    bool persplat_probe_allow_legacy_group_freeze_ = false;
     bool persplat_probe_completed_ = false;
     int persplat_probe_step_ = 0;
     uint64_t persplat_probe_generation_ = 0;
@@ -766,11 +767,13 @@ public:
         trainer.replayRasterizeBackwardInTileOrder(uniforms, buffers, reverse);
     }
     void set_persplat_backward_probe(const std::string& mode, size_t max_windows,
-                                    size_t scratch_budget_bytes) {
+                                    size_t scratch_budget_bytes, bool allow_legacy_group_freeze) {
         std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         std::lock_guard<std::mutex> async_lock(async_opt_mutex_);
         if (async_opt_running_ || trainer.isCommandBatchInProgress())
             throw std::runtime_error("PerSplat probe requires an inactive asynchronous optimizer and command batch");
+        if (allow_legacy_group_freeze && mode != "windowed")
+            throw std::invalid_argument("legacy group freeze requires windowed PerSplat");
         const bool extended = mode == "windowed_extended";
         const bool windowed = mode == "windowed" || extended;
         if (windowed) {
@@ -788,6 +791,7 @@ public:
             throw std::invalid_argument("PerSplat probe mode must be off, legacy or deterministic, windowed, or windowed_extended");
         persplat_probe_max_windows_ = windowed ? max_windows : 0;
         persplat_probe_scratch_budget_ = windowed ? scratch_budget_bytes : 0;
+        persplat_probe_allow_legacy_group_freeze_ = allow_legacy_group_freeze;
         persplat_probe_completed_ = false;
     }
     py::dict get_persplat_backward_probe_receipt() {
@@ -836,6 +840,8 @@ public:
         out["layout_host_bytes"] = receipt.layout_host_bytes;
         out["step_fence_waits"] = persplat_probe_fence_waits_;
         out["step_queue_submissions"] = persplat_probe_submissions_;
+        if (persplat_probe_allow_legacy_group_freeze_)
+            out["legacy_group_freeze_flags"] = receipt.freeze_flags;
         if (receipt.extended_windows) {
             out["window_mode"] = "windowed_extended";
             out["layout_readback_slices"] = receipt.layout_readback_slices;
@@ -862,8 +868,10 @@ public:
             static_cast<size_t>(uniforms.grid_width) * uniforms.grid_height != expected_tiles ||
             buffers.num_splats != receipt.rows || persplat_probe_generation_ != expected_map_generation ||
             trainer.get_map_generation() != expected_map_generation ||
-            !config.external_strategy_mode || uniforms.use_tile_list != 0 || uniforms.depth_loss_scale != 0.0f ||
-            uniforms.ago_telemetry_enabled != 0 || uniforms.render_exclude_flags != 0 || uniforms.freeze_flags != 0)
+            uniforms.freeze_flags != receipt.freeze_flags ||
+            (receipt.freeze_flags != 0 && !config.freeze_skip_backward) ||
+            !trainer.supportsPerSplatProbeControls(uniforms, buffers, config.external_strategy_mode,
+                                                  persplat_probe_allow_legacy_group_freeze_))
             throw std::runtime_error("PerSplat probe oracle no longer matches the completed deterministic raster");
     }
     py::array_t<float> snapshot_persplat_probe_partials(int expected_step, size_t expected_slot,
@@ -949,7 +957,12 @@ public:
     void reset_rayguard_evidence_gpu() {
         trainer.reset_rayguard_evidence_gpu();
     }
-    void set_freeze_skip_backward(bool enabled) { config.freeze_skip_backward = enabled; }
+    void set_freeze_skip_backward(bool enabled) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        if (persplat_probe_allow_legacy_group_freeze_ && config.freeze_skip_backward != enabled)
+            persplat_probe_completed_ = false;
+        config.freeze_skip_backward = enabled;
+    }
     void set_async_frame_upload(bool enabled) { trainer.waitUploads(); trainer.async_frame_upload = enabled; }
     void force_backward_variant(int impl) { trainer.forceBackwardImpl(impl); }
     std::vector<int> backward_variants() { return trainer.backwardImplCandidates(); }
@@ -2880,10 +2893,13 @@ public:
         set_freeze_flags();
         try {
             if (probe) {
+                if (persplat_probe_allow_legacy_group_freeze_)
+                    persplat_probe_generation_ = trainer.get_map_generation();
                 trainer.executePerSplatBackwardProbe(uniforms, buffers, current_train_depth_buf,
                     persplat_probe_mode_ != PerSplatProbeMode::Legacy, config.external_strategy_mode,
                     persplat_probe_max_windows_, persplat_probe_scratch_budget_,
-                    persplat_probe_mode_ == PerSplatProbeMode::ExtendedWindowed);
+                    persplat_probe_mode_ == PerSplatProbeMode::ExtendedWindowed,
+                    persplat_probe_allow_legacy_group_freeze_);
             } else {
                 trainer.executeRasterizeBackward(uniforms, buffers, current_train_depth_buf);
             }
@@ -3136,7 +3152,8 @@ public:
         if (probe) {
             persplat_probe_step_ = step;
             persplat_probe_slot_ = train_idx;
-            persplat_probe_generation_ = trainer.get_map_generation();
+            if (!persplat_probe_allow_legacy_group_freeze_)
+                persplat_probe_generation_ = trainer.get_map_generation();
             persplat_probe_forward_passes_ = PerfTimer::work_counters.forward_passes;
             persplat_probe_fence_waits_ = PerfTimer::work_counters.fence_waits_total - fences_before;
             persplat_probe_submissions_ = submissions.count;
@@ -5060,9 +5077,10 @@ PYBIND11_MODULE(vksplat, m) {
              py::arg("expected_intersections"), py::arg("expected_tiles"),
              py::arg("expected_map_generation"), py::arg("reverse"))
         .def("set_persplat_backward_probe", &VkSplat::set_persplat_backward_probe,
-             "L0 only: off, legacy, deterministic, or windowed PerSplat. Budgets apply to windowed mode.",
+             "L0 only: opt in to ordered PerSplat. Group freeze is optional in bounded windowed mode.",
              py::arg("mode"), py::arg("max_windows") = DeterministicBackward::kMaxWindows,
-             py::arg("scratch_budget_bytes") = DeterministicBackward::kMaxWindowScratchBytes)
+             py::arg("scratch_budget_bytes") = DeterministicBackward::kMaxWindowScratchBytes,
+             py::kw_only(), py::arg("allow_legacy_group_freeze") = false)
         .def("get_persplat_backward_probe_receipt", &VkSplat::get_persplat_backward_probe_receipt,
              "Receipt from the last completed probe step, including explicit fallback and auxiliary work.")
         .def("snapshot_persplat_probe_partials", &VkSplat::snapshot_persplat_probe_partials,

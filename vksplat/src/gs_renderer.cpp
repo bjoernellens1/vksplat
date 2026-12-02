@@ -743,11 +743,32 @@ DeterministicBackward::WindowPlan VulkanGSRenderer::validateExtendedWindowLayout
     return partition;
 }
 
+bool VulkanGSRenderer::supportsPerSplatProbeControls(const VulkanGSRendererUniforms& uniforms,
+                                                       const VulkanGSPipelineBuffers& buffers,
+                                                       bool external_strategy, bool allow_legacy_group_freeze) const {
+    if (!external_strategy || gate_active || uniforms.use_tile_list != 0 || uniforms.depth_loss_scale != 0 ||
+        uniforms.ago_telemetry_enabled != 0 || uniforms.render_exclude_flags != 0 ||
+        !DeterministicBackward::supportsLegacyGroupFreeze(uniforms.freeze_flags, allow_legacy_group_freeze,
+                                                         buffers.group_state))
+        return false;
+    if (uniforms.freeze_flags == 0)
+        return true;
+    // set_freeze_flags makes these same incumbent tables resident before backward.
+    return buffers.group_state.deviceBuffer.buffer != VK_NULL_HANDLE &&
+        buffers.group_ids.deviceBuffer.buffer != VK_NULL_HANDLE &&
+        buffers.splat_state.deviceBuffer.buffer != VK_NULL_HANDLE &&
+        buffers.group_ids.deviceSize() >= buffers.num_splats &&
+        buffers.splat_state.deviceSize() >= buffers.num_splats &&
+        uniforms.num_groups == buffers.group_state.deviceSize() &&
+        uniforms.num_groups >= buffers.group_state.size();
+}
+
 void VulkanGSRenderer::executePerSplatBackwardProbe(const VulkanGSRendererUniforms& uniforms,
                                                   VulkanGSPipelineBuffers& buffers,
                                                   const _VulkanBuffer* depth,
                                                   bool deterministic, bool external_strategy,
-                                                  size_t max_windows, size_t scratch_budget, bool extended_windows) {
+                                                  size_t max_windows, size_t scratch_budget, bool extended_windows,
+                                                  bool allow_legacy_group_freeze) {
     DEVICE_GUARD;
     using namespace DeterministicBackward;
     auto& receipt = persplat_probe_receipt_;
@@ -757,6 +778,7 @@ void VulkanGSRenderer::executePerSplatBackwardProbe(const VulkanGSRendererUnifor
     receipt.rows = buffers.num_splats;
     receipt.scratch_budget = scratch_budget;
     receipt.extended_windows = extended_windows;
+    receipt.freeze_flags = uniforms.freeze_flags;
     const bool permit_windows = max_windows != 0;
     const auto plan = DeterministicBackward::plan(
         permit_windows ? std::min<size_t>(receipt.intersections, kMaxIntersections) : receipt.intersections,
@@ -781,10 +803,7 @@ void VulkanGSRenderer::executePerSplatBackwardProbe(const VulkanGSRendererUnifor
         return it->second;
     };
     WindowPlan partition{nullptr, {}};
-    const bool eligible = external_strategy && !gate_active && uniforms.use_tile_list == 0 &&
-        uniforms.depth_loss_scale == 0 && uniforms.ago_telemetry_enabled == 0 &&
-        uniforms.render_exclude_flags == 0 && uniforms.freeze_flags == 0;
-    if (!eligible) {
+    if (!supportsPerSplatProbeControls(uniforms, buffers, external_strategy, allow_legacy_group_freeze)) {
         receipt.fallback = "unsupported_raster_controls";
     } else if (receipt.intersections == 0) {
         receipt.fallback = "empty_raster";
