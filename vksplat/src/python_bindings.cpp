@@ -338,6 +338,18 @@ public:
     py::array_t<int32_t> get_device_group_ids() {
         return buffer_to_array<int32_t, int32_t>(buffers.group_ids);
     }
+    py::array_t<int32_t> read_device_group_tail_checked(size_t first_row, uint64_t expected_generation) {
+        std::vector<int32_t> groups;
+        {
+            py::gil_scoped_release release;
+            std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+            std::lock_guard<std::mutex> async_lock(async_opt_mutex_);
+            if (async_opt_running_ || async_opt_in_flight_)
+                throw std::runtime_error("Checked group readback requires an idle optimizer");
+            groups = trainer.read_device_group_tail_checked(buffers, first_row, expected_generation);
+        }
+        return py::array_t<int32_t>(groups.size(), groups.data());
+    }
     py::array_t<uint32_t> get_device_group_state() {
         return buffer_to_array<uint32_t, uint32_t>(buffers.group_state);
     }
@@ -4620,6 +4632,9 @@ PYBIND11_MODULE(vksplat, m) {
              "Number of ADC host mask readback trim events triggered by global effective_cap")
         .def("write_ply", &VkSplat::write_ply, "Save PLY file", py::call_guard<py::gil_scoped_release>())
         .def("get_device_group_ids", &VkSplat::get_device_group_ids, "Read the device-resident per-splat group ids")
+        .def("read_device_group_tail_checked", &VkSplat::read_device_group_tail_checked,
+            py::arg("first_row"), py::arg("expected_generation"),
+            "Read the device-resident group tail for the current map generation")
         .def("get_device_group_state", &VkSplat::get_device_group_state, "Read the device-resident group state table")
         .def("get_splat_capacity", &VkSplat::get_splat_capacity, "Allocated capacity (elements) of per-splat buffers")
         .def("get_splat_group_ids", &VkSplat::get_splat_group_ids, "Get per-splat planar group IDs after Morton permutation")

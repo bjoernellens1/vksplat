@@ -5939,6 +5939,42 @@ VulkanGSTrainer::CheckedC7bReceipt VulkanGSTrainer::checked_c7b_opacity_by_uid(
     }
 }
 
+std::vector<int32_t> VulkanGSTrainer::read_device_group_tail_checked(
+    const VulkanGSPipelineBuffers& buffers, size_t first_row, uint64_t expected_generation
+) {
+    if (device == VK_NULL_HANDLE || isCommandBatchInProgress())
+        throw std::runtime_error("Checked group readback requires an initialized, idle device owner");
+    if (!expected_generation || expected_generation != map_generation_)
+        throw std::invalid_argument("Checked group readback generation is stale");
+    const size_t count = buffers.num_splats;
+    if (first_row >= count || splat_uids.size() != count ||
+        buffers.group_ids.deviceBuffer.buffer == VK_NULL_HANDLE || buffers.group_ids.deviceSize() < count)
+        throw std::invalid_argument("Checked group readback range does not match the live map");
+
+    std::vector<int32_t> groups(count - first_row);
+    const bool prior_strict = strict_initialization_;
+    strict_initialization_ = true;
+    try {
+        if (append_pending)
+            waitAppendFence(true);
+        downloadDeviceSlice(buffers.group_ids.deviceBuffer, first_row * sizeof(int32_t),
+                            groups.data(), groups.size() * sizeof(int32_t),
+                            DeviceReadbackSource::TransferAndComputeWrite);
+        if (map_generation_ != expected_generation)
+            throw std::runtime_error("Checked group readback generation changed");
+    } catch (...) {
+        discardCommandBatch();
+        strict_initialization_ = prior_strict;
+        if (!drainFailedSession(/*allow_append_fence=*/false)) {
+            commandBatchStateUnknown_ = true;
+            throw std::runtime_error("Checked group readback work could not be retired safely");
+        }
+        throw;
+    }
+    strict_initialization_ = prior_strict;
+    return groups;
+}
+
 void VulkanGSTrainer::reset_rayguard_evidence_gpu() {
     rayguard_uids_.clear();
 }

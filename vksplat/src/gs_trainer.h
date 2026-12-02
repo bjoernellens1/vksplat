@@ -696,6 +696,8 @@ public:
     CheckedC7bReceipt checked_c7b_opacity_by_uid(
         VulkanGSPipelineBuffers& buffers, uint64_t uid, uint64_t expected_generation,
         int32_t expected_group, std::optional<uint32_t> expected_opacity_bits);
+    std::vector<int32_t> read_device_group_tail_checked(
+        const VulkanGSPipelineBuffers& buffers, size_t first_row, uint64_t expected_generation);
     // GPU-resident incremental RayGuard: syncs per-splat evidence by persistent `splat_uids`,
     // uploads only the HxW float32 depth map, projects all N splats on GPU (with inline 3x3
     // depth-edge veto, 5-point footprint protection, baseline + angular parallax), applies

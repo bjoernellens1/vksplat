@@ -29,6 +29,53 @@ def test_checked_c7b_refuses_missing_and_stale_uids_without_a_device():
         assert result["queue_submissions"] == result["backward_dispatches"] == 0
 
 
+def test_checked_group_tail_refuses_uninitialized_map():
+    sys.path.insert(0, str(sc.ROOT))
+    try:
+        import vksplat
+    finally:
+        sys.path.pop(0)
+
+    owner = vksplat.VkSplat()
+    with pytest.raises(vksplat.RuntimeError, match="device"):
+        owner.read_device_group_tail_checked(0, owner.get_map_generation())
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(os.environ.get("RUN_GPU_TESTS") != "1", reason="requires leased Vulkan")
+def test_checked_group_tail_reads_only_current_resident_appended_rows(tmp_path):
+    ds = sc.build_dataset(tmp_path / "ds", n_points=256, w=64, h=48)
+    owner = sc.new_trainer(ds, tmp_path / "out")
+    import vksplat
+
+    try:
+        rng = np.random.default_rng(7)
+        first = len(owner.get_splat_uids())
+        before_generation = owner.get_map_generation()
+        owner.append_splats_preserving_optimizer(*sc.make_batch(rng, 3, 1008))
+        owner.append_splats_preserving_optimizer(*sc.make_batch(rng, 2, 3))
+        generation = owner.get_map_generation()
+        uids = owner.get_splat_uids().copy()
+
+        with pytest.raises(ValueError, match="generation"):
+            owner.read_device_group_tail_checked(first, before_generation)
+        with pytest.raises(ValueError, match="range"):
+            owner.read_device_group_tail_checked(len(uids), generation)
+        owner.start_async_opt_worker()
+        try:
+            with pytest.raises(vksplat.RuntimeError, match="optimizer"):
+                owner.read_device_group_tail_checked(first, generation)
+        finally:
+            owner.stop_async_opt_worker()
+        groups = owner.read_device_group_tail_checked(first, generation)
+        np.testing.assert_array_equal(groups, np.array([1008, 1008, 1008, 3, 3], dtype=np.int32))
+        assert groups.dtype == np.int32 and groups.flags.owndata
+        assert owner.get_map_generation() == generation
+        np.testing.assert_array_equal(owner.get_splat_uids(), uids)
+    finally:
+        owner.cleanup()
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(os.environ.get("RUN_GPU_TESTS") != "1", reason="requires leased Vulkan")
 def test_checked_c7b_rechecks_resident_role_before_edit(tmp_path):

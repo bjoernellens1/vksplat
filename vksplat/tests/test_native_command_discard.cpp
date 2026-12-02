@@ -13,6 +13,9 @@ unsigned begins = 0;
 unsigned submits = 0;
 unsigned discards = 0;
 bool fail_reset = false;
+bool fail_readback_map = false;
+bool fail_fence_wait = false;
+bool fail_fence_reset = false;
 VkPipelineStageFlags readback_src_stage = 0;
 VkPipelineStageFlags readback_dst_stage = 0;
 VkBufferMemoryBarrier readback_barrier{};
@@ -24,6 +27,7 @@ unsigned host_barriers_before_map = 0;
 unsigned readback_barriers = 0;
 unsigned barriers_before_copy = 0;
 unsigned copies = 0;
+VkBufferCopy last_copy{};
 unsigned failed_allocations = 0;
 unsigned invalid_scratch_buffer_calls = 0;
 uint32_t staged_word = 0x12345678;
@@ -38,7 +42,12 @@ public:
         this->stager.allocSize = sizeof(staged_word);
     }
 
-    ~TestPipeline() { this->stager.buffer = VK_NULL_HANDLE; }
+    void useMockDevice() { this->device = VkDevice(uintptr_t{1}); }
+
+    ~TestPipeline() {
+        this->stager.buffer = VK_NULL_HANDLE;
+        this->device = VK_NULL_HANDLE;
+    }
 
 private:
     VulkanGSPipeline::DeviceRequirement getDeviceRequirement() override { return {}; }
@@ -65,12 +74,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue, uint32_t, const
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkWaitForFences(VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t) {
-    return VK_SUCCESS;
+    return fail_fence_wait ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkQueueWaitIdle(VkQueue) { return VK_SUCCESS; }
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkDeviceWaitIdle(VkDevice) { return VK_SUCCESS; }
 
-extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetFences(VkDevice, uint32_t, const VkFence*) { return VK_SUCCESS; }
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetFences(VkDevice, uint32_t, const VkFence*) {
+    return fail_fence_reset ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS;
+}
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResetQueryPool(VkCommandBuffer, VkQueryPool, uint32_t, uint32_t) {}
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
@@ -92,16 +104,20 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer(
-    VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy*
+    VkCommandBuffer, VkBuffer, VkBuffer, uint32_t region_count, const VkBufferCopy* regions
 ) {
     ++copies;
     barriers_before_copy = readback_barriers;
+    if (region_count == 1)
+        last_copy = regions[0];
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(
     VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags, void** mapped
 ) {
     host_barriers_before_map = staging_host_barriers;
+    if (fail_readback_map)
+        return VK_ERROR_MEMORY_MAP_FAILED;
     *mapped = &staged_word;
     return VK_SUCCESS;
 }
@@ -247,6 +263,67 @@ int testStrictOrderedFallback() {
     return 0;
 }
 
+int testGroupTailChecksReadbackWithoutChangingLegacyMode() {
+    TestPipeline<VulkanGSTrainer> trainer(false);
+    trainer.useMockDevice();
+    trainer.useMockStaging();
+    VulkanGSPipelineBuffers buffers{};
+    buffers.num_splats = 2;
+    buffers.group_ids.deviceBuffer.buffer = VkBuffer(uintptr_t{2});
+    buffers.group_ids.deviceBuffer.size = 2 * sizeof(int32_t);
+    trainer.set_splat_uids_vec({11, 22}, 23);
+    const uint64_t generation = trainer.get_map_generation();
+    const unsigned before_bad_generation = copies;
+    try {
+        trainer.read_device_group_tail_checked(buffers, 1, generation + 1);
+        CHECK(false && "A stale readback generation must refuse");
+    } catch (const std::invalid_argument&) {
+        CHECK(copies == before_bad_generation);
+    }
+
+    fail_readback_map = true;
+    try {
+        trainer.read_device_group_tail_checked(buffers, 1, generation);
+        CHECK(false && "A Vulkan mapping failure must not return a group");
+    } catch (const std::runtime_error& error) {
+        CHECK(std::string_view(error.what()) == "Failed to map staging buffer for readback");
+    }
+    fail_readback_map = false;
+    CHECK(!trainer.requiresStrictResults() && !trainer.isCommandBatchInProgress());
+    const auto groups = trainer.read_device_group_tail_checked(buffers, 1, generation);
+    CHECK(groups.size() == 1 && groups[0] == 0x12345678);
+    CHECK(last_copy.srcOffset == sizeof(int32_t) && last_copy.dstOffset == 0 && last_copy.size == sizeof(int32_t));
+    CHECK(!trainer.requiresStrictResults() && trainer.get_map_generation() == generation);
+    return 0;
+}
+
+int testGroupTailRetiresCommandBatchAfterFenceFault(bool& injected_fault, const char* message) {
+    TestPipeline<VulkanGSTrainer> trainer(false);
+    trainer.useMockDevice();
+    trainer.useMockStaging();
+    VulkanGSPipelineBuffers buffers{};
+    buffers.num_splats = 1;
+    buffers.group_ids.deviceBuffer.buffer = VkBuffer(uintptr_t{2});
+    buffers.group_ids.deviceBuffer.size = sizeof(int32_t);
+    trainer.set_splat_uids_vec({11}, 12);
+    injected_fault = true;
+    try {
+        trainer.read_device_group_tail_checked(buffers, 0, trainer.get_map_generation());
+        CHECK(false && "A fence failure must not return a group");
+    } catch (const std::runtime_error& error) {
+        CHECK(std::string_view(error.what()) == message);
+    }
+    injected_fault = false;
+    const unsigned before_retry = begins;
+    try {
+        trainer.beginCommandBatch();
+        CHECK(false && "A prior unknown fence state must block command reuse");
+    } catch (const std::runtime_error&) {
+        CHECK(begins == before_retry && !trainer.isCommandBatchInProgress());
+    }
+    return 0;
+}
+
 int main() {
     TestPipeline<VulkanGSPipeline> pipeline;
     try {
@@ -330,5 +407,8 @@ int main() {
     readback.downloadDeviceSlice(source, 0, &result, sizeof(result));
     CHECK(barriers_before_copy == 2);
     CHECK(testStrictTrainingFaults() == 0);
-    return testStrictOrderedFallback();
+    CHECK(testStrictOrderedFallback() == 0);
+    CHECK(testGroupTailChecksReadbackWithoutChangingLegacyMode() == 0);
+    CHECK(testGroupTailRetiresCommandBatchAfterFenceFault(fail_fence_wait, "Failed to wait for batch fence") == 0);
+    return testGroupTailRetiresCommandBatchAfterFenceFault(fail_fence_reset, "Failed to reset fence");
 }

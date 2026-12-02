@@ -215,7 +215,7 @@ void VulkanGSPipeline::initialize(int device_id, bool strict) {
     createQueryPools();
 
     commandBatchInProgress = false;
-    discardedCommandResetFailed_ = false;
+    commandBatchStateUnknown_ = false;
 }
 
 
@@ -875,8 +875,8 @@ void VulkanGSPipeline::checkCommandBatchResult(VkResult result, const char* mess
 }
 
 void VulkanGSPipeline::beginCommandBatch() {
-    if (discardedCommandResetFailed_)
-        throw std::runtime_error("Command buffer unavailable after discarding a recording");
+    if (commandBatchStateUnknown_)
+        throw std::runtime_error("Command batch unavailable after an unsettled Vulkan operation");
     if (commandBatchInProgress)
         _THROW_ERROR("Command batch already in progress");
     PerfTimer::hostToc();
@@ -916,7 +916,7 @@ void VulkanGSPipeline::discardCommandBatch() noexcept {
     gate_active = false;
     timestamp_scheduling_only = false;
     PerfTimer::discardIncompleteBatch();
-    discardedCommandResetFailed_ = vkResetCommandBuffer(command_buffer, 0) != VK_SUCCESS;
+    commandBatchStateUnknown_ = vkResetCommandBuffer(command_buffer, 0) != VK_SUCCESS;
 }
 
 void VulkanGSPipeline::closeCommandBatchForTeardown() {
@@ -974,6 +974,12 @@ void VulkanGSPipeline::endCommandBatch(bool use_fence) {
     if (submission_capture_active_ && !submission_query_recorded_)
         ++submission_capture_.dropped_submissions;
 
+    const auto checkCompletion = [&](VkResult result, const char* message) {
+        // A queue drain cannot establish that the shared fence was reset.
+        if (result != VK_SUCCESS && checksCommandBatchResults())
+            commandBatchStateUnknown_ = true;
+        checkCommandBatchResult(result, message);
+    };
     VkResult completion = VK_SUCCESS;
     if (use_fence) {
         PerfTimer::work_counters.fence_waits_total++;
@@ -996,12 +1002,12 @@ void VulkanGSPipeline::endCommandBatch(bool use_fence) {
 #endif
         {
             completion = vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
-            checkCommandBatchResult(completion, "Failed to wait for batch fence");
+            checkCompletion(completion, "Failed to wait for batch fence");
         }
-        checkCommandBatchResult(vkResetFences(device, 1, &fence), "Failed to reset fence");
+        checkCompletion(vkResetFences(device, 1, &fence), "Failed to reset fence");
     } else {
         completion = vkQueueWaitIdle(command_queue);
-        checkCommandBatchResult(completion, "Failed to drain batch queue");
+        checkCompletion(completion, "Failed to drain batch queue");
     }
 
     if (submission_query_recorded_) {

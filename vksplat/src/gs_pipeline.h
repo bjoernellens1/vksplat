@@ -218,7 +218,7 @@ protected:
     void closeCommandBatchForTeardown();
 
     bool commandBatchInProgress = false;
-    bool discardedCommandResetFailed_ = false;
+    bool commandBatchStateUnknown_ = false;
     uint32_t timestampNumWritten = 0;
     uint32_t timestampStackDepth = 0;
     std::vector<std::function<void(const std::vector<std::pair<size_t, double>>&)>> timerCallbacks;
