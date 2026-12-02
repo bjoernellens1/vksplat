@@ -1227,7 +1227,7 @@ VkSplatSessionStatus vksplat_session_validate_checkpoint_v1(
     }
 }
 
-VkSplatSessionStatus vksplat_session_restore_checkpoint_v1(
+VkSplatSessionStatus vksplat_session_restore_checkpoint_v2(
     VkSplatSession* candidate, uint64_t native_bytes, VkSplatCheckpointReadAtV1 read_at,
     VkSplatCheckpointVerifySlotV1 verify_slot, void* context,
     const VkSplatMeasuredCheckpointInfoV1* expected, VkSplatMeasuredCheckpointInfoV1* out
