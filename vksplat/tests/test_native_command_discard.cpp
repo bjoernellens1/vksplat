@@ -1,4 +1,4 @@
-#include "gs_trainer.h"
+#include "gs_training.h"
 
 #include <cstdio>
 #include <stdexcept>
@@ -18,6 +18,8 @@ VkPipelineStageFlags readback_dst_stage = 0;
 VkBufferMemoryBarrier readback_barrier{};
 unsigned readback_barriers = 0;
 unsigned barriers_before_copy = 0;
+unsigned copies = 0;
+unsigned failed_allocations = 0;
 uint32_t staged_word = 0x12345678;
 
 template<class Pipeline>
@@ -81,6 +83,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer(
     VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy*
 ) {
+    ++copies;
     barriers_before_copy = readback_barriers;
 }
 
@@ -92,6 +95,84 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkUnmapMemory(VkDevice, VkDeviceMemory) {}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceExtensionProperties(
+    const char*, uint32_t* count, VkExtensionProperties*
+) {
+    *count = 0;
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(
+    const VkInstanceCreateInfo*, const VkAllocationCallbacks*, VkInstance*
+) {
+    return VK_ERROR_INITIALIZATION_FAILED;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateBuffer(
+    VkDevice, const VkBufferCreateInfo*, const VkAllocationCallbacks*, VkBuffer*
+) {
+    ++failed_allocations;
+    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWriteTimestamp(
+    VkCommandBuffer, VkPipelineStageFlagBits, VkQueryPool, uint32_t
+) {}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice, VkPhysicalDeviceProperties* out) {
+    out->limits.timestampPeriod = 1.0f;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(
+    VkDevice, VkQueryPool, uint32_t, uint32_t count, size_t, void* out, VkDeviceSize, VkQueryResultFlags
+) {
+    auto* times = static_cast<uint64_t*>(out);
+    for (uint32_t i = 0; i < count; ++i)
+        times[i] = i;
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdFillBuffer(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, uint32_t) {}
+
+int testStrictTrainingFaults() {
+    VulkanGSTraining owner{};
+    try {
+        owner.trainer.initialize({}, 0, true);
+        CHECK(false && "Mock initialization must fail");
+    } catch (const std::runtime_error& original) {
+        CHECK(std::string_view(original.what()) == "Failed to create instance");
+    }
+
+    owner.buffers.num_splats = 1;
+    try {
+        owner.projection_forward();
+        CHECK(false && "Checked projection must propagate its allocation error");
+    } catch (const std::runtime_error& original) {
+        CHECK(std::string_view(original.what()) == "Failed to create buffer");
+    }
+    CHECK(failed_allocations == 1 && !owner.trainer.isCommandBatchInProgress());
+
+    // Use a camera-only slot because the injected failure precedes any image use.
+    const float pose[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const uint8_t unused_pixel = 0;
+    owner.trainer.async_frame_upload = false;
+    CHECK(owner.trainer.append_train_image_from_memory("mock", &unused_pixel, 0, 0, 1, 1, 0, 0, pose) == 0);
+    owner.isect_capacity_forced = true;
+    const unsigned before_submits = submits;
+    const unsigned before_discards = discards;
+    const unsigned before_copies = copies;
+    bool rejected_unfinished_gate = false;
+    try {
+        owner.train_steps_gated({0}, 0, 0, 1);
+    } catch (const std::runtime_error& original) {
+        rejected_unfinished_gate = std::string_view(original.what()) == "Cannot submit an unfinished checked gated batch";
+    }
+    CHECK(submits == before_submits && discards == before_discards + 1 && copies == before_copies);
+    CHECK(rejected_unfinished_gate);
+    CHECK(failed_allocations == 1 && !owner.trainer.gateActive() && !owner.trainer.isCommandBatchInProgress());
+    return 0;
+}
 
 int main() {
     TestPipeline<VulkanGSPipeline> pipeline;
@@ -167,5 +248,5 @@ int main() {
     barriers_before_copy = 0;
     readback.downloadDeviceSlice(source, 0, &result, sizeof(result));
     CHECK(barriers_before_copy == 2);
-    return 0;
+    return testStrictTrainingFaults();
 }

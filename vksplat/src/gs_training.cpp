@@ -12,6 +12,15 @@
 #undef min
 #endif
 
+namespace {
+void handleTrainingError(const VulkanGSTrainer& trainer, [[maybe_unused]] const std::runtime_error& error,
+                         [[maybe_unused]] const char* stage) {
+    if (trainer.requiresStrictResults())
+        throw;
+    _THROW_ERROR(std::string(error.what()) + ". trainer." + stage + " failed");
+}
+}  // namespace
+
 void VulkanGSTraining::projection_forward(bool profile_counters) {
     uniforms.num_splats = (uint32_t)buffers.num_splats;
     set_render_exclude_flags(profile_counters);
@@ -20,7 +29,7 @@ void VulkanGSTraining::projection_forward(bool profile_counters) {
             config.mcmc_alloc_cap() : 0;
         trainer.executeProjectionForward(uniforms, buffers, alloc_reserve);
     } catch (const std::runtime_error& err) {
-        _THROW_ERROR(std::string(err.what()) + ". trainer.executeProjectionForward failed");
+        handleTrainingError(trainer, err, "executeProjectionForward");
     }
 }
 
@@ -31,7 +40,7 @@ void VulkanGSTraining::process_tiles() {
     try {
         trainer.executeCalculateIndexBufferOffset(buffers);
     } catch (const std::runtime_error& err) {
-        _THROW_ERROR(std::string(err.what()) + ". trainer.executeCalculateIndexBufferOffset failed");
+        handleTrainingError(trainer, err, "executeCalculateIndexBufferOffset");
     }
     if (buffers.num_indices == 0)
         return;
@@ -40,21 +49,21 @@ void VulkanGSTraining::process_tiles() {
     try {
         trainer.executeGenerateKeys(uniforms, buffers);
     } catch (const std::runtime_error& err) {
-        _THROW_ERROR(std::string(err.what()) + ". trainer.executeGenerateKeys failed");
+        handleTrainingError(trainer, err, "executeGenerateKeys");
     }
 
     // sorting
     try {
         trainer.executeSort(uniforms, buffers, -1);
     } catch (const std::runtime_error& err) {
-        _THROW_ERROR(std::string(err.what()) + ". trainer.executeSort failed");
+        handleTrainingError(trainer, err, "executeSort");
     }
 
     // compute tile ranges
     try {
         trainer.executeComputeTileRanges(uniforms, buffers);
     } catch (const std::runtime_error& err) {
-        _THROW_ERROR(std::string(err.what()) + ". trainer.executeComputeTileRanges failed");
+        handleTrainingError(trainer, err, "executeComputeTileRanges");
     }
 
 }
@@ -67,7 +76,7 @@ void VulkanGSTraining::rasterize_forward() {
             trainer.executeRasterizeForward(uniforms, buffers);
         }
     } catch (const std::runtime_error& err) {
-        _THROW_ERROR(std::string(err.what()) + ". trainer.executeRasterizeForward failed");
+        handleTrainingError(trainer, err, "executeRasterizeForward");
     }
 }
 
@@ -86,7 +95,7 @@ void VulkanGSTraining::rasterize_backward(bool probe) {
             trainer.executeRasterizeBackward(uniforms, buffers, current_train_depth_buf);
         }
     } catch (const std::runtime_error& err) {
-        _THROW_ERROR(std::string(err.what()) + ". trainer.executeRasterizeBackward failed");
+        handleTrainingError(trainer, err, "executeRasterizeBackward");
     }
 }
 
@@ -112,7 +121,7 @@ void VulkanGSTraining::backward_optimize(int step, bool profile, bool probe) {
     try {
         trainer.executeFusedProjectionBackwardOptimizerStep(config, uniforms, buffers, step+1);
     } catch (const std::runtime_error& err) {
-        _THROW_ERROR(std::string(err.what()) + ". trainer.executeFusedProjectionBackwardOptimizerStep failed");
+        handleTrainingError(trainer, err, "executeFusedProjectionBackwardOptimizerStep");
     }
     if (profile) {
         trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_OptEnd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
@@ -126,7 +135,7 @@ void VulkanGSTraining::compute_pixel_loss_grad(size_t train_idx, int step) {
     try {
         trainer.executeComputeSSIMGradient(config, uniforms, buffers, train_idx, step);
     } catch (const std::runtime_error& err) {
-        _THROW_ERROR(std::string(err.what()) + ". trainer.executeComputeSSIMGradient failed");
+        handleTrainingError(trainer, err, "executeComputeSSIMGradient");
     }
 }
 
@@ -138,14 +147,14 @@ void VulkanGSTraining::post_backward_step(int step) {
         try {
             trainer.executeDefaultPostBackward(config, uniforms, buffers, step);
         } catch (const std::runtime_error& err) {
-            _THROW_ERROR(std::string(err.what()) + ". trainer.executeDefaultPostBackward failed");
+            handleTrainingError(trainer, err, "executeDefaultPostBackward");
         }
     }
     else if (config.strategy == TrainerConfig::Strategy::MCMC) {
         try {
             trainer.executeMCMCPostBackward(config, uniforms, buffers, step);
         } catch (const std::runtime_error& err) {
-            _THROW_ERROR(std::string(err.what()) + ". trainer.executeMCMCPostBackward failed");
+            handleTrainingError(trainer, err, "executeMCMCPostBackward");
         }
     }
 }
@@ -269,7 +278,7 @@ float VulkanGSTraining::train_step_sync(size_t train_idx, int step, bool measure
         try {
             trainer.executeCalculateIndexBufferOffset(buffers);
         } catch (const std::runtime_error& err) {
-            _THROW_ERROR(std::string(err.what()) + ". trainer.executeCalculateIndexBufferOffset failed");
+            handleTrainingError(trainer, err, "executeCalculateIndexBufferOffset");
         }
         if (profile) {
             trainer.resetAgoTimestamps(VulkanGSTrainer::kStageQ_TileStart, 8u);
@@ -279,17 +288,17 @@ float VulkanGSTraining::train_step_sync(size_t train_idx, int step, bool measure
             try {
                 trainer.executeGenerateKeys(uniforms, buffers);
             } catch (const std::runtime_error& err) {
-                _THROW_ERROR(std::string(err.what()) + ". trainer.executeGenerateKeys failed");
+                handleTrainingError(trainer, err, "executeGenerateKeys");
             }
             try {
                 trainer.executeSort(uniforms, buffers, -1);
             } catch (const std::runtime_error& err) {
-                _THROW_ERROR(std::string(err.what()) + ". trainer.executeSort failed");
+                handleTrainingError(trainer, err, "executeSort");
             }
             try {
                 trainer.executeComputeTileRanges(uniforms, buffers);
             } catch (const std::runtime_error& err) {
-                _THROW_ERROR(std::string(err.what()) + ". trainer.executeComputeTileRanges failed");
+                handleTrainingError(trainer, err, "executeComputeTileRanges");
             }
         }
         if (profile) {
@@ -373,6 +382,8 @@ float VulkanGSTraining::train_steps_gated(
     size_t count,
     bool measure_loss
 ) {
+    if (trainer.requiresStrictResults() && trainer.isCommandBatchInProgress())
+        throw std::runtime_error("Checked gated training requires its own command batch");
     size_t done = 0;
     for (int attempt = 0; done < count; ++attempt) {
         if (attempt > 16)
@@ -394,7 +405,8 @@ float VulkanGSTraining::train_steps_gated(
                         measure_loss && (j + 1 == remaining)
                     );
             } catch (...) {
-                trainer.gateEndBatch();
+                if (!trainer.requiresStrictResults())
+                    trainer.gateEndBatch();
                 throw;
             }
             trainer.gateEndBatch();

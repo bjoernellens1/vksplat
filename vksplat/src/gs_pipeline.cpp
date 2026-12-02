@@ -913,6 +913,8 @@ void VulkanGSPipeline::discardCommandBatch() noexcept {
     submission_query_recorded_ = false;
     timestampNumWritten = 0;
     timestampStackDepth = 0;
+    gate_active = false;
+    timestamp_scheduling_only = false;
     PerfTimer::discardIncompleteBatch();
     discardedCommandResetFailed_ = vkResetCommandBuffer(command_buffer, 0) != VK_SUCCESS;
 }
@@ -929,6 +931,10 @@ void VulkanGSPipeline::closeCommandBatchForTeardown() {
 void VulkanGSPipeline::endCommandBatch(bool use_fence) {
     if (!commandBatchInProgress)
         _THROW_ERROR("No command batch in progress");
+    if (requiresStrictResults() && gate_active) {
+        discardCommandBatch();
+        throw std::runtime_error("Cannot submit an unfinished checked gated batch");
+    }
 
     try {
         if (timestampNumWritten > 0) {
