@@ -31,8 +31,8 @@ struct MeasuredTrainSlotTransfer {
     static MeasuredTrainSlotState capture(VulkanGSTrainer& trainer, size_t slot);
 
     // Only the unpublished seed candidate may restore an exact next slot.
-    // The owner discards that candidate after any attempted transfer failure.
-    static void upload(VulkanGSTrainer& candidate, const MeasuredTrainSlotState& state);
+    // Returns checked successful submissions. The owner discards that candidate on failure.
+    static uint64_t upload(VulkanGSTrainer& candidate, const MeasuredTrainSlotState& state);
 };
 
 }  // namespace vksplat::native

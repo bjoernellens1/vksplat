@@ -1,11 +1,39 @@
 #undef NDEBUG
 
-// Exercise the installed entry point with a private host-only ownership fixture.
-#include "../src/native_session.cpp"
-
+// Exercise the native entry points with a private host-only ownership fixture.
 #include <cassert>
 
+namespace {
+void checkCheckpointRestoreWork() {
+    PerfTimer::WorkCounters before{};
+    before.fence_waits_total = 25;
+    before.forward_passes = 3;
+    before.backward_dispatches = 9;
+    auto after = before;
+    after.fence_waits_total += 15;
+    const auto work = checkpointRestoreWork(before, after, 15);
+    assert(work.queue_submissions == 15 && work.fence_waits == 15);
+    assert(work.forward_passes == 0 && work.backward_dispatches == 0);
+
+    const auto expectRefusal = [&](PerfTimer::WorkCounters result, uint64_t submissions) {
+        try {
+            checkpointRestoreWork(before, result, submissions);
+            assert(false);
+        } catch (const std::runtime_error&) {}
+    };
+    expectRefusal(before, 0);
+    expectRefusal(after, 14);
+    auto extra_work = after;
+    ++extra_work.forward_passes;
+    expectRefusal(extra_work, 15);
+    extra_work = after;
+    ++extra_work.backward_dispatches;
+    expectRefusal(extra_work, 15);
+}
+}  // namespace
+
 int main() {
+    checkCheckpointRestoreWork();
     VkSplatSession session;
     uint64_t train = 17, validation = 19;
     assert(vksplat_session_get_live_slots_v1(&session, &train, &validation) == VKSPLAT_SESSION_BAD_STATE);

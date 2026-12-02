@@ -459,6 +459,25 @@ VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_restore_checkpoint_v2(
     const VkSplatMeasuredCheckpointInfoV1 *expected, VkSplatMeasuredCheckpointInfoV1 *out
 );
 
+typedef struct VkSplatMeasuredCheckpointWorkV1 {
+    uint64_t queue_submissions;
+    uint64_t fence_waits;
+    uint64_t forward_passes;
+    uint64_t backward_dispatches;
+} VkSplatMeasuredCheckpointWorkV1;
+
+/* Checked restore with a settled work receipt. Queue submissions count
+ * checked transfers. Fence and render counters cover the transfer and
+ * publication interval, excluding seed initialization and host preflight.
+ * Unexpected forward/backward work quarantines the candidate. Both disjoint
+ * outputs are required and remain unchanged on failure. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_restore_checkpoint_v3(
+    VkSplatSession *candidate, uint64_t native_bytes, VkSplatCheckpointReadAtV1 read_at,
+    VkSplatCheckpointVerifySlotV1 verify_slot, void* context,
+    const VkSplatMeasuredCheckpointInfoV1 *expected, VkSplatMeasuredCheckpointInfoV1 *out,
+    VkSplatMeasuredCheckpointWorkV1 *work
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -120,7 +120,7 @@ MeasuredTrainSlotState MeasuredTrainSlotTransfer::capture(VulkanGSTrainer& train
     return state;
 }
 
-void MeasuredTrainSlotTransfer::upload(VulkanGSTrainer& candidate, const MeasuredTrainSlotState& state) {
+uint64_t MeasuredTrainSlotTransfer::upload(VulkanGSTrainer& candidate, const MeasuredTrainSlotState& state) {
     if (!validMeasuredTrainSlotState(state) || !MeasuredMapTransfer::settledProfile(candidate) ||
         candidate.ago_last_step_ != 0 || candidate.dataset_val.size() != 1 ||
         state.slot != candidate.dataset_train.size())
@@ -173,6 +173,7 @@ void MeasuredTrainSlotTransfer::upload(VulkanGSTrainer& candidate, const Measure
             candidate.dataset_val.size() != 1)
             throw std::runtime_error("Measured checkpoint camera ownership changed during transfer");
         candidate.dataset_train.push_back(std::move(image));
+        return submissions->count;
     } catch (...) {
         // A failed fence or submit can leave ownership uncertain. This candidate
         // must retire the local buffers only after the outer checked drain.

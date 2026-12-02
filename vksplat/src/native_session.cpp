@@ -1244,10 +1244,23 @@ VkSplatSessionStatus vksplat_session_validate_checkpoint_v1(
     }
 }
 
-VkSplatSessionStatus vksplat_session_restore_checkpoint_v2(
+namespace {
+VkSplatMeasuredCheckpointWorkV1 checkpointRestoreWork(const PerfTimer::WorkCounters& before,
+                                                  const PerfTimer::WorkCounters& after,
+                                                  uint64_t submissions) {
+    VkSplatMeasuredCheckpointWorkV1 work{submissions, after.fence_waits_total - before.fence_waits_total,
+        after.forward_passes - before.forward_passes, after.backward_dispatches - before.backward_dispatches};
+    if (!work.queue_submissions || work.fence_waits != work.queue_submissions || work.forward_passes ||
+        work.backward_dispatches)
+        throw std::runtime_error("Unexpected work during measured checkpoint restore");
+    return work;
+}
+
+VkSplatSessionStatus restoreCheckpoint(
     VkSplatSession* candidate, uint64_t native_bytes, VkSplatCheckpointReadAtV1 read_at,
     VkSplatCheckpointVerifySlotV1 verify_slot, void* context,
-    const VkSplatMeasuredCheckpointInfoV1* expected, VkSplatMeasuredCheckpointInfoV1* out
+    const VkSplatMeasuredCheckpointInfoV1* expected, VkSplatMeasuredCheckpointInfoV1* out,
+    VkSplatMeasuredCheckpointWorkV1* work
 ) {
     if (!candidate || !native_bytes || !read_at || !verify_slot || !aligned(expected) || !aligned(out))
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
@@ -1283,11 +1296,15 @@ VkSplatSessionStatus vksplat_session_restore_checkpoint_v2(
 
         candidate->map_state = VkSplatSession::MapState::Failed;
         candidate->requires_full_queue_drain = true;
+        const auto before = PerfTimer::work_counters;
+        uint64_t restore_submissions = 0;
         for (size_t slot = 0; slot < info.train_slots; ++slot)
-            MeasuredTrainSlotTransfer::upload(trainer, readCheckpointSlot(reader, slot, max_buffer_bytes));
+            restore_submissions += MeasuredTrainSlotTransfer::upload(trainer,
+                readCheckpointSlot(reader, slot, max_buffer_bytes));
         if (reader.remaining() != 0)
             throw std::runtime_error("Native checkpoint changed between preflight and transfer");
-        MeasuredMapTransfer::upload(trainer, training.buffers, candidate->muted_seed_splats, prefix.map);
+        restore_submissions += MeasuredMapTransfer::upload(trainer, training.buffers,
+            candidate->muted_seed_splats, prefix.map);
         candidate->last_measured_append_slot = info.last_append_slot;
         candidate->optimizer.committed_step = info.optimizer_step;
         candidate->optimizer.last_optimized_slot = info.last_optimized_slot;
@@ -1298,6 +1315,8 @@ VkSplatSessionStatus vksplat_session_restore_checkpoint_v2(
         const auto settled = residentCheckpointInfo(*candidate);
         if (std::memcmp(&settled, &info, sizeof(info)) != 0)
             throw std::runtime_error("Measured checkpoint settled boundary differs");
+        if (work)
+            *work = checkpointRestoreWork(before, PerfTimer::work_counters, restore_submissions);
         *out = settled;
         candidate->requires_full_queue_drain = false;
         candidate->map_state = VkSplatSession::MapState::Seeded;
@@ -1315,6 +1334,37 @@ VkSplatSessionStatus vksplat_session_restore_checkpoint_v2(
     }
 }
 
+}  // namespace
+
+VkSplatSessionStatus vksplat_session_restore_checkpoint_v2(
+    VkSplatSession* candidate, uint64_t native_bytes, VkSplatCheckpointReadAtV1 read_at,
+    VkSplatCheckpointVerifySlotV1 verify_slot, void* context,
+    const VkSplatMeasuredCheckpointInfoV1* expected, VkSplatMeasuredCheckpointInfoV1* out
+) {
+    return restoreCheckpoint(candidate, native_bytes, read_at, verify_slot, context, expected, out, nullptr);
+}
+
+VkSplatSessionStatus vksplat_session_restore_checkpoint_v3(
+    VkSplatSession* candidate, uint64_t native_bytes, VkSplatCheckpointReadAtV1 read_at,
+    VkSplatCheckpointVerifySlotV1 verify_slot, void* context,
+    const VkSplatMeasuredCheckpointInfoV1* expected, VkSplatMeasuredCheckpointInfoV1* out,
+    VkSplatMeasuredCheckpointWorkV1* work
+) {
+    if (!aligned(out) || !aligned(work))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    const auto info_address = reinterpret_cast<uintptr_t>(out);
+    const auto work_address = reinterpret_cast<uintptr_t>(work);
+    const bool overlaps = work_address >= info_address ? work_address - info_address < sizeof(*out)
+        : info_address - work_address < sizeof(*work);
+    if (overlaps)
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    return restoreCheckpoint(candidate, native_bytes, read_at, verify_slot, context, expected, out, work);
+}
+
 #ifdef VKSPLAT_C7B_TRANSPORT_FIXTURE
 #include "native_c7b_transport_fixture.inc"
+#endif
+
+#ifdef VKSPLAT_NATIVE_SESSION_CPU_TEST
+#include "native_live_slots_fixture.inc"
 #endif

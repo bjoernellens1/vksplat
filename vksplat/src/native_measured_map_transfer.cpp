@@ -130,7 +130,7 @@ MeasuredMapState MeasuredMapTransfer::capture(VulkanGSTrainer& trainer, const Vu
     return state;
 }
 
-void MeasuredMapTransfer::upload(VulkanGSTrainer& candidate, VulkanGSPipelineBuffers& buffers,
+uint64_t MeasuredMapTransfer::upload(VulkanGSTrainer& candidate, VulkanGSPipelineBuffers& buffers,
                                  size_t expected_muted_seed_splats, const MeasuredMapState& state) {
     if (!validMeasuredMapState(state) || state.muted_seed_splats != expected_muted_seed_splats ||
         !settledProfile(candidate) || candidate.ago_last_step_ || buffers.num_splats != expected_muted_seed_splats ||
@@ -190,6 +190,7 @@ void MeasuredMapTransfer::upload(VulkanGSTrainer& candidate, VulkanGSPipelineBuf
     candidate.ago_last_step_ = state.applied_adam_step;
     candidate.invalidateActiveIndexDispatch();
     candidate.invalidateAllComputeDescriptors();
+    return submissions->count;
 }
 
 }  // namespace vksplat::native

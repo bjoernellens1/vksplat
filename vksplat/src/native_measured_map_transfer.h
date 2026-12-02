@@ -36,8 +36,8 @@ struct MeasuredMapTransfer {
                                     size_t muted_seed_splats);
 
     // Caller owns the unpublished candidate and discards it on a transfer failure.
-    // The device is restored before the trainer's map identity is published.
-    static void upload(VulkanGSTrainer& candidate, VulkanGSPipelineBuffers& buffers,
+    // Returns checked successful submissions after publishing the trainer's map identity.
+    static uint64_t upload(VulkanGSTrainer& candidate, VulkanGSPipelineBuffers& buffers,
                        size_t expected_muted_seed_splats, const MeasuredMapState& state);
     static bool settledProfile(const VulkanGSTrainer& trainer);
 };

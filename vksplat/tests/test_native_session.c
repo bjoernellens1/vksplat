@@ -37,6 +37,9 @@ static int check_checkpoint_refusal(VkSplatSession *session) {
     unsigned char before[sizeof(output)];
     memcpy(before, &output, sizeof(output));
     const VkSplatMeasuredCheckpointInfoV1 expected = {0};
+    _Static_assert(sizeof(VkSplatMeasuredCheckpointWorkV1) == 32, "Unexpected checkpoint work C layout");
+    VkSplatMeasuredCheckpointWorkV1 work = {17, 19, 23, 29};
+    const VkSplatMeasuredCheckpointWorkV1 work_before = work;
     unsigned calls = 0;
     CHECK(vksplat_session_checkpoint_info_v1(NULL, 1, 1, &output) == VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(vksplat_session_checkpoint_info_v1(session, 0, 1, &output) == VKSPLAT_SESSION_INVALID_ARGUMENT);
@@ -60,7 +63,13 @@ static int check_checkpoint_refusal(VkSplatSession *session) {
                                                NULL, &output) == VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(vksplat_session_restore_checkpoint_v2(session, 1, checkpoint_read, checkpoint_verify_slot, &calls,
                                                &expected, &output) == VKSPLAT_SESSION_BAD_STATE);
-    CHECK(calls == 0);
+    CHECK(vksplat_session_restore_checkpoint_v3(session, 1, checkpoint_read, checkpoint_verify_slot, &calls,
+                                               &expected, &output, NULL) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_restore_checkpoint_v3(session, 1, checkpoint_read, checkpoint_verify_slot, &calls,
+                                               &expected, &output, (void*)&output) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_restore_checkpoint_v3(session, 1, checkpoint_read, checkpoint_verify_slot, &calls,
+                                               &expected, &output, &work) == VKSPLAT_SESSION_BAD_STATE);
+    CHECK(calls == 0 && memcmp(&work, &work_before, sizeof(work)) == 0);
     CHECK(vksplat_session_validate_checkpoint_v1(1, checkpoint_read, checkpoint_verify_slot, &calls, &output) ==
           VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(calls == 0 && memcmp(before, &output, sizeof(output)) == 0);
