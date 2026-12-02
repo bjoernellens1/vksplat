@@ -9,6 +9,7 @@
 #include <random>
 #include <atomic>
 #include <limits>
+#include <optional>
 #include <unordered_map>
 
 
@@ -682,6 +683,19 @@ public:
         float min_opacity = 1e-4f,
         bool reset_moments = true,
         bool respect_protected_states = true);
+    struct CheckedC7bReceipt : DecayByUidReceipt {
+        std::optional<uint32_t> opacity_bits;
+        uint32_t opacity_before_bits = 0;
+        uint32_t adam_m_after_bits = 0;
+        uint32_t adam_v_after_bits = 0;
+        uint64_t queue_submissions = 0;
+        uint64_t backward_dispatches = 0;
+    };
+    // The caller owns causal authorization and serializes the queue. An omitted
+    // preimage only reads the settled opacity. This check is not a neighbor policy.
+    CheckedC7bReceipt checked_c7b_opacity_by_uid(
+        VulkanGSPipelineBuffers& buffers, uint64_t uid, uint64_t expected_generation,
+        int32_t expected_group, std::optional<uint32_t> expected_opacity_bits);
     // GPU-resident incremental RayGuard: syncs per-splat evidence by persistent `splat_uids`,
     // uploads only the HxW float32 depth map, projects all N splats on GPU (with inline 3x3
     // depth-edge veto, 5-point footprint protection, baseline + angular parallax), applies
@@ -1011,6 +1025,9 @@ private:
         _ComputePipeline update_buffer_sh = _ComputePipeline(2);
     } pipeline_morton_sort;
 
+    void dispatchOpacityDecayRows(VulkanGSPipelineBuffers& buffers, const uint32_t* rows, size_t count,
+                                 float delta_logit, float min_opacity, bool reset_moments,
+                                 bool respect_protected_states);
     void barrierAllGaussParams(VulkanGSPipelineBuffers& buffers);
     std::unordered_map<int32_t, uint32_t> saved_group_state_before_exclude_;
 

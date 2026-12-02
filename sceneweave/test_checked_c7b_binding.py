@@ -1,0 +1,85 @@
+"""Checked singleton C7b handoff to the incumbent production trainer."""
+
+import os
+import sys
+
+import numpy as np
+import pytest
+
+import append_scenario as sc
+
+
+def test_checked_c7b_refuses_missing_and_stale_uids_without_a_device():
+    sys.path.insert(0, str(sc.ROOT))
+    try:
+        import vksplat
+    finally:
+        sys.path.pop(0)
+
+    owner = vksplat.VkSplat()
+    generation = owner.get_map_generation()
+    for expected in (0, generation, generation + 1):
+        assert owner.read_c7b_opacity_bits_by_uid(43, expected, 1008) is None
+        result = owner.checked_c7b_decay_opacity_by_uid(43, expected, 1008, 0x3F333333)
+        assert result["proposed"] == result["missing_uids"] == 1
+        assert result["applied"] == result["skipped_protected"] == 0
+        assert result["rejected_stale_generation"] is (expected != generation)
+        assert result["map_generation"] == generation
+        assert result["committed_uids"] == []
+        assert result["queue_submissions"] == result["backward_dispatches"] == 0
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(os.environ.get("RUN_GPU_TESTS") != "1", reason="requires leased Vulkan")
+@pytest.mark.parametrize("opacity", [0.70, 0.99])
+def test_checked_c7b_changes_only_the_authorized_device_opacity(tmp_path, opacity):
+    ds = sc.build_dataset(tmp_path / "ds", n_points=256, w=64, h=48)
+    owner = sc.new_trainer(ds, tmp_path / "out")
+    try:
+        group = 1008
+        batch = sc.make_batch(np.random.default_rng(7), 2, group)
+        batch[4].fill(opacity)
+        owner.append_splats_preserving_optimizer(*batch)
+        uids = owner.get_splat_uids()
+        row = len(uids) - 2
+        uid = int(uids[row])
+        generation = owner.get_map_generation()
+        old = int(np.float32(opacity).view(np.uint32))
+        assert owner.read_c7b_opacity_bits_by_uid(uid, generation, group) is None
+        normal = owner.checked_c7b_decay_opacity_by_uid(uid, generation, group, old)
+        assert normal["skipped_protected"] == 1 and normal["queue_submissions"] == 0
+        owner.set_group_state(group, 1)
+        snap = owner.snapshot_optimizer_state()
+        moments = snap["g_scales_opacs"].reshape(-1, 8)
+        moments[row, [3, 7]] = [0.1, 0.2]
+        owner.restore_optimizer_state(snap)
+        generation = owner.get_map_generation()
+        assert owner.read_c7b_opacity_bits_by_uid(uid, generation, group + 1) is None
+        assert owner.read_c7b_opacity_bits_by_uid(uid, generation, group) == old
+        wrong = owner.checked_c7b_decay_opacity_by_uid(uid, generation, group, old + 1)
+        assert wrong["applied"] == wrong["queue_submissions"] == 0
+        result = owner.checked_c7b_decay_opacity_by_uid(uid, generation, group, old)
+        assert result["applied"] == 1 and result["committed_uids"] == [uid]
+        assert result["map_generation"] == generation
+        assert result["queue_submissions"] > 0 and result["backward_dispatches"] == 0
+        assert result["adam_m_after_bits"] == result["adam_v_after_bits"] == 0
+        assert result["opacity_before_bits"] == old
+        observed = np.uint32(result["opacity_after_bits"]).view(np.float32)
+        initial = float(np.float32(opacity))
+        expected = 1.0 / (1.0 + np.exp(12.0 - np.log(initial / (1.0 - initial))))
+        if opacity == 0.70:
+            assert result["opacity_after_bits"] == int(np.float32(1e-4).view(np.uint32))
+        else:
+            assert observed > np.float32(1e-4)
+            assert observed == pytest.approx(expected, rel=5e-6, abs=0)
+        retry = owner.checked_c7b_decay_opacity_by_uid(uid, generation, group, old)
+        assert retry["applied"] == retry["queue_submissions"] == 0
+
+        after = owner.snapshot_optimizer_state()
+        snap["scales_opacs"][row, 3] = observed
+        moments[row, [3, 7]] = 0.0
+        for key in ("splat_uids", "splat_group_ids", "xyz_ws", "sh_coeffs", "rotations", "scales_opacs",
+                    "g_xyz_ws", "g_sh_coeffs_1", "g_sh_coeffs_2", "g_rotations", "g_scales_opacs"):
+            assert after[key].tobytes() == snap[key].tobytes(), key
+    finally:
+        owner.cleanup()

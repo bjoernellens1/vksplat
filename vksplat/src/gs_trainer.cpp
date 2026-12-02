@@ -5687,13 +5687,22 @@ VulkanGSTrainer::DecayOpacityStats VulkanGSTrainer::decay_opacities_sparse(
 
     ensureGroupBuffersOnDevice(buffers, buffers.num_splats);
     resizeAndCopyDeviceBuffer(buffers.g_scales_opacs, 2 * 4 * buffers.num_splats, true);
-    resizeDeviceBuffer(group_op_rows, eligible_rows.size());
-    uploadDeviceSlice(group_op_rows.deviceBuffer, 0, eligible_rows.data(), eligible_rows.size() * sizeof(uint32_t));
+    dispatchOpacityDecayRows(buffers, eligible_rows.data(), eligible_rows.size(), delta_logit, min_opacity,
+                             reset_moments, respect_protected_states);
+    return stats;
+}
+
+void VulkanGSTrainer::dispatchOpacityDecayRows(
+    VulkanGSPipelineBuffers& buffers, const uint32_t* rows, size_t count,
+    float delta_logit, float min_opacity, bool reset_moments, bool respect_protected_states
+) {
+    resizeDeviceBuffer(group_op_rows, count);
+    uploadDeviceSlice(group_op_rows.deviceBuffer, 0, rows, count * sizeof(uint32_t));
 
     {
         DEVICE_GUARD;
         Uniform32_t uniforms[6];
-        uniforms[0].u = static_cast<uint32_t>(eligible_rows.size());
+        uniforms[0].u = static_cast<uint32_t>(count);
         uniforms[1].f = delta_logit;
         uniforms[2].f = min_opacity;
         uniforms[3].u = reset_moments ? 1u : 0u;
@@ -5708,7 +5717,7 @@ VulkanGSTrainer::DecayOpacityStats VulkanGSTrainer::decay_opacities_sparse(
             { buffers.splat_state.deviceBuffer, TRANSFER_COMPUTE_SHADER_READ_WRITE },
         }, COMPUTE_SHADER_READ_WRITE);
         executeCompute(
-            {{eligible_rows.size(), 64}},
+            {{count, 64}},
             &uniforms, sizeof(uniforms),
             pipeline_mcmc.decay_opacity_rows,
             {
@@ -5725,7 +5734,6 @@ VulkanGSTrainer::DecayOpacityStats VulkanGSTrainer::decay_opacities_sparse(
             { buffers.g_scales_opacs.deviceBuffer, COMPUTE_SHADER_WRITE },
         }, COMPUTE_SHADER_READ_WRITE);
     }
-    return stats;
 }
 
 VulkanGSTrainer::DecayByUidReceipt VulkanGSTrainer::decay_opacities_by_uid(
@@ -5790,6 +5798,135 @@ VulkanGSTrainer::DecayByUidReceipt VulkanGSTrainer::decay_opacities_by_uid(
         rc.map_generation = map_generation_;
     }
     return rc;
+}
+
+VulkanGSTrainer::CheckedC7bReceipt VulkanGSTrainer::checked_c7b_opacity_by_uid(
+    VulkanGSPipelineBuffers& buffers, uint64_t uid, uint64_t expected_generation,
+    int32_t expected_group, std::optional<uint32_t> expected_opacity_bits
+) {
+    constexpr float delta_logit = 12.0f;
+    constexpr float floor = 1e-4f;
+    constexpr double relative_tolerance = 5e-6;
+    CheckedC7bReceipt receipt;
+    receipt.proposed = 1;
+    receipt.map_generation = map_generation_;
+    if (!expected_generation || expected_generation != map_generation_) {
+        receipt.rejected_stale_generation = true;
+        receipt.missing_uids = 1;
+        return receipt;
+    }
+    if (!uid || device == VK_NULL_HANDLE || splat_uids.size() != buffers.num_splats) {
+        receipt.missing_uids = 1;
+        return receipt;
+    }
+    const auto found = std::find(splat_uids.begin(), splat_uids.end(), uid);
+    if (found == splat_uids.end()) {
+        receipt.missing_uids = 1;
+        return receipt;
+    }
+    receipt.skipped_protected = 1;
+    if (isCommandBatchInProgress() || expected_group < 0 ||
+        std::find(found + 1, splat_uids.end(), uid) != splat_uids.end())
+        return receipt;
+    const size_t row = static_cast<size_t>(found - splat_uids.begin());
+    const size_t group = static_cast<size_t>(expected_group);
+    const auto covers = [](const auto& buffer, size_t count) {
+        return buffer.deviceBuffer.buffer != VK_NULL_HANDLE && buffer.deviceSize() >= count;
+    };
+    if (row > std::numeric_limits<uint32_t>::max() || !covers(buffers.group_ids, row + 1) ||
+        !covers(buffers.group_state, group + 1) || !covers(buffers.scales_opacs, 4 * (row + 1)))
+        return receipt;
+    if (expected_opacity_bits &&
+        (!covers(buffers.splat_state, row + 1) || !covers(buffers.g_scales_opacs, 8 * (row + 1))))
+        return receipt;
+
+    const auto bits = [](float value) {
+        uint32_t raw;
+        std::memcpy(&raw, &value, sizeof(raw));
+        return raw;
+    };
+    const auto read = [&](const auto& buffer, size_t index, auto& data) {
+        downloadDeviceSlice(buffer.deviceBuffer, index * sizeof(uint32_t), &data, sizeof(data),
+                            DeviceReadbackSource::TransferAndComputeWrite);
+    };
+    // Python initializes the trainer in legacy mode. Require checked dispatch,
+    // allocation and host readback for this operation without changing training.
+    struct RestoreChecks {
+        bool& flag;
+        bool original;
+        ~RestoreChecks() { flag = original; }
+    } restore{strict_initialization_, strict_initialization_};
+    strict_initialization_ = true;
+    try {
+        if (append_pending)
+            waitAppendFence(true);
+        int32_t device_group = -1;
+        read(buffers.group_ids, row, device_group);
+        if (device_group != expected_group)
+            return receipt;
+        uint32_t group_state = 0;
+        read(buffers.group_state, group, group_state);
+        if (group_state != 1u) // IMAGINED
+            return receipt;
+
+        std::array<float, 4> before{};
+        read(buffers.scales_opacs, 4 * row, before);
+        const float opacity = before[3];
+        if (!std::isfinite(opacity) || opacity <= floor)
+            return receipt;
+        const uint32_t before_bits = bits(opacity);
+        if (!expected_opacity_bits) {
+            receipt.opacity_bits = before_bits;
+            receipt.skipped_protected = 0;
+            return receipt;
+        }
+        if (*expected_opacity_bits != before_bits)
+            return receipt;
+
+        std::array<float, 8> moments{};
+        read(buffers.g_scales_opacs, 8 * row, moments);
+        const uint32_t index = static_cast<uint32_t>(row);
+        const uint64_t backwards_before = PerfTimer::work_counters.backward_dispatches;
+        {
+            SubmissionProbe submissions(*this, true);
+            dispatchOpacityDecayRows(buffers, &index, 1, delta_logit, floor, true, false);
+            receipt.queue_submissions = submissions.count;
+        }
+        std::array<float, 4> after{};
+        std::array<float, 8> moments_after{};
+        read(buffers.scales_opacs, 4 * row, after);
+        read(buffers.g_scales_opacs, 8 * row, moments_after);
+        receipt.backward_dispatches = PerfTimer::work_counters.backward_dispatches - backwards_before;
+
+        // The shader clamps p and the logit. Read the actual bits because the
+        // portable log/exp approximation can differ from host libm.
+        const double p = std::clamp(opacity, 1e-7f, 1.0f - 1e-7f);
+        const double logit = std::clamp(std::log(p / (1.0 - p)) - delta_logit, -20.0, 20.0);
+        const double decayed = 1.0 / (1.0 + std::exp(-logit));
+        const double expected = std::max<double>(decayed, floor);
+        const bool valid_opacity = decayed < floor * (1.0 - relative_tolerance)
+            ? bits(after[3]) == bits(floor)
+            : std::abs(after[3] - expected) <= relative_tolerance * expected;
+        moments[3] = moments[7] = 0.0f;
+        if (!receipt.queue_submissions || receipt.backward_dispatches || map_generation_ != expected_generation ||
+            !std::isfinite(after[3]) || after[3] >= opacity || after[3] < floor || !valid_opacity ||
+            std::memcmp(before.data(), after.data(), 3 * sizeof(float)) != 0 ||
+            std::memcmp(moments.data(), moments_after.data(), sizeof(moments)) != 0)
+            throw std::runtime_error("C7b targeted opacity and Adam settlement could not be verified");
+
+        receipt.opacity_before_bits = before_bits;
+        receipt.opacity_bits = bits(after[3]);
+        receipt.adam_m_after_bits = bits(moments_after[3]);
+        receipt.adam_v_after_bits = bits(moments_after[7]);
+        receipt.applied = 1;
+        receipt.skipped_protected = 0;
+        return receipt;
+    } catch (...) {
+        discardCommandBatch();
+        if (!drainFailedSession(/*allow_append_fence=*/false))
+            throw std::runtime_error("C7b Vulkan work could not be retired safely");
+        throw;
+    }
 }
 
 void VulkanGSTrainer::reset_rayguard_evidence_gpu() {

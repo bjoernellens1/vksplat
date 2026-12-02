@@ -672,6 +672,50 @@ public:
         d["map_generation"] = rc.map_generation;
         return d;
     }
+    VulkanGSTrainer::CheckedC7bReceipt c7b_opacity_request(
+        uint64_t uid, uint64_t expected_generation, int32_t expected_group,
+        std::optional<uint32_t> expected_opacity_bits
+    ) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        std::lock_guard<std::mutex> async_lock(async_opt_mutex_);
+        if (async_opt_running_ || async_opt_in_flight_) {
+            VulkanGSTrainer::CheckedC7bReceipt refusal;
+            refusal.proposed = refusal.skipped_protected = 1;
+            refusal.map_generation = trainer.get_map_generation();
+            return refusal;
+        }
+        return trainer.checked_c7b_opacity_by_uid(buffers, uid, expected_generation, expected_group,
+                                                 expected_opacity_bits);
+    }
+    std::optional<uint32_t> read_c7b_opacity_bits_by_uid(
+        uint64_t uid, uint64_t expected_generation, int32_t expected_group
+    ) {
+        return c7b_opacity_request(uid, expected_generation, expected_group, std::nullopt).opacity_bits;
+    }
+    py::dict checked_c7b_decay_opacity_by_uid(
+        uint64_t uid, uint64_t expected_generation, int32_t expected_group, uint32_t expected_opacity_bits
+    ) {
+        const auto result = c7b_opacity_request(uid, expected_generation, expected_group, expected_opacity_bits);
+        py::dict receipt;
+        receipt["proposed"] = result.proposed;
+        receipt["applied"] = result.applied;
+        receipt["missing_uids"] = result.missing_uids;
+        receipt["skipped_protected"] = result.skipped_protected;
+        receipt["rejected_stale_generation"] = result.rejected_stale_generation;
+        receipt["map_generation"] = result.map_generation;
+        receipt["queue_submissions"] = result.queue_submissions;
+        receipt["backward_dispatches"] = result.backward_dispatches;
+        py::list committed;
+        if (result.applied) {
+            committed.append(uid);
+            receipt["opacity_before_bits"] = result.opacity_before_bits;
+            receipt["opacity_after_bits"] = *result.opacity_bits;
+            receipt["adam_m_after_bits"] = result.adam_m_after_bits;
+            receipt["adam_v_after_bits"] = result.adam_v_after_bits;
+        }
+        receipt["committed_uids"] = committed;
+        return receipt;
+    }
     py::array_t<uint64_t> get_splat_uids() {
         const auto& uids = trainer.get_splat_uids();
         return py::array_t<uint64_t>({uids.size()}, {sizeof(uint64_t)}, uids.data());
@@ -4607,6 +4651,12 @@ PYBIND11_MODULE(vksplat, m) {
              py::arg("uids"), py::arg("expected_map_generation"),
              py::arg("delta_logit") = 2.5f, py::arg("min_opacity") = 1e-4f,
              py::arg("reset_moments") = true, py::arg("respect_protected_states") = true)
+        .def("read_c7b_opacity_bits_by_uid", &VkSplat::read_c7b_opacity_bits_by_uid,
+             "Read settled opacity bits for one UID in the exact IMAGINED group and generation",
+             py::arg("uid"), py::arg("expected_generation"), py::arg("expected_group"))
+        .def("checked_c7b_decay_opacity_by_uid", &VkSplat::checked_c7b_decay_opacity_by_uid,
+             "Apply fixed C7b decay to one caller-authorized UID and verify its device opacity and Adam lanes",
+             py::arg("uid"), py::arg("expected_generation"), py::arg("expected_group"), py::arg("expected_opacity_bits"))
         .def("supports_imagined_protection", [](VkSplat&) { return true; }, "True when the optimizer and MCMC kernels keep IMAGINED (state 1) group geometry/opacity frozen")
         .def("set_sparse_backward", &VkSplat::set_sparse_backward,
              "Sparse tile backward: quantile in [0,1) (0 = dense), halo tiles, every full_every-th step dense",
