@@ -4,6 +4,27 @@
 #include <cassert>
 
 namespace {
+void checkMode1ProtectedGroupPlanning() {
+    const std::vector<uint64_t> uids{1, 2, 3, 4};
+    const std::vector<int32_t> current{-1, 3, 3, 3};
+    VkSplatMode1ProtectedGroupRowV1 rows[]{{3, 2, 0}, {2, 1, 0}};
+    auto plan = planMode1ProtectedGroups(rows, 2, uids, current);
+    assert(plan && plan->groups == (std::vector<int32_t>{-1, 1, 2, 3}));
+    assert(plan->states == (std::array<uint32_t, 4>{0, 1, 2, 0}));
+    plan = planMode1ProtectedGroups(rows, 1, uids, current);
+    assert(plan && plan->states == (std::array<uint32_t, 4>{0, 0, 2, 0}));
+    rows[1].uid = 3;
+    assert(!planMode1ProtectedGroups(rows, 2, uids, current));
+    rows[1].uid = 5;
+    assert(!planMode1ProtectedGroups(rows, 2, uids, current));
+    rows[1].uid = 1;
+    assert(!planMode1ProtectedGroups(rows, 2, uids, current));
+    rows[1] = {2, 3, 0};
+    assert(!planMode1ProtectedGroups(rows, 2, uids, current));
+    rows[1] = {2, 1, 1};
+    assert(!planMode1ProtectedGroups(rows, 2, uids, current));
+}
+
 void checkCheckpointRestoreWork() {
     PerfTimer::WorkCounters before{};
     before.fence_waits_total = 25;
@@ -33,6 +54,7 @@ void checkCheckpointRestoreWork() {
 }  // namespace
 
 int main() {
+    checkMode1ProtectedGroupPlanning();
     checkCheckpointRestoreWork();
     VkSplatSession session;
     uint64_t train = 17, validation = 19;
@@ -57,7 +79,34 @@ int main() {
     assert(vksplat_session_get_device_info_v1(&session, &initial) == VKSPLAT_SESSION_OK);
     assert(initial.train_slots == 0 && initial.validation_slots == 0);
 
+    const VkSplatMode1ProtectedGroupRowV1 row{2, 1, 0};
+    VkSplatMode1ProtectedGroupsV1 protection{2, 0, 0, 1, &row};
+    VkSplatMode1ProtectedGroupsReceiptV1 receipt{};
+    receipt.map_generation_after = 99;
+    session.muted_seed_splats = 1;
+    assert(vksplat_session_set_mode1_protected_groups_v1(&session, &protection, &receipt) ==
+           VKSPLAT_SESSION_STALE_GENERATION);
+    protection.expected_generation = 1;
+    protection.expected_optimizer_step = 1;
+    assert(vksplat_session_set_mode1_protected_groups_v1(&session, &protection, &receipt) ==
+           VKSPLAT_SESSION_STALE_OPTIMIZER_CURSOR);
+    assert(receipt.map_generation_after == 99 && session.training.trainer.get_map_generation() == 1);
+
+    session.mode1_protected_groups = true;
+    VkSplatMeasuredCheckpointInfoV1 checkpoint{};
+    checkpoint.map_generation = 99;
+    assert(vksplat_session_checkpoint_info_v1(&session, 1, 1, &checkpoint) == VKSPLAT_SESSION_BAD_STATE);
+    assert(checkpoint.map_generation == 99);
+    const VkSplatTrainSlotOptimizeV1 streaming{1, 0, 0, VKSPLAT_MEASURED_OPTIMIZER_STREAMING_WINDOWED};
+    VkSplatMeasuredOptimizeReceiptV1 optimization{};
+    optimization.queue_submissions = 99;
+    assert(vksplat_session_optimize_train_slot_v1(&session, &streaming, &optimization) == VKSPLAT_SESSION_BAD_STATE);
+    assert(optimization.queue_submissions == 99);
+
     session.map_state = VkSplatSession::MapState::Failed;
+    assert(vksplat_session_set_mode1_protected_groups_v1(&session, &protection, &receipt) ==
+           VKSPLAT_SESSION_OPTIMIZER_QUARANTINED);
+    assert(receipt.map_generation_after == 99);
     assert(vksplat_session_get_live_slots_v1(&session, &train, &validation) == VKSPLAT_SESSION_BAD_STATE);
     assert(train == 2 && validation == 1);
     session.map_state = VkSplatSession::MapState::Empty;
