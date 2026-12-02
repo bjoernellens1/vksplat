@@ -1,0 +1,54 @@
+{
+  "run_id": "phase33_checked_mixed_c_abi_250fc6f_host",
+  "status": "SCOPED_C_ABI_HOST_PASS",
+  "evidence_type": "device-disabled provider build, ABI retention, request layout and refusal tests",
+  "research_goals": [
+    "RG2",
+    "RG4",
+    "RG6"
+  ],
+  "source_commit": "250fc6f40376284fe71233c6bbf768770f45d612",
+  "tested_tree": "a5739e4f9aa53fff4712049b3d71269a40ff4efc",
+  "baseline": "599174ef26b03f87088b2df99a6cbd9dc3c61265",
+  "build_type": "Release",
+  "abi_version": 1,
+  "old_c_exports_retained": 38,
+  "new_c_exports": [
+    "vksplat_session_optimize_mixed_train_slot_v1",
+    "vksplat_session_set_uid_permissions_v1"
+  ],
+  "exact_public_cpython_binding_names": 213,
+  "native_python_linkage": false,
+  "binary_sha256": {
+    "libvksplat_native_session.so.1": "6f9e030b9bfe06b1110cb47c97b04d057df9cf029259b4b37f824048f517cfca",
+    "vksplat.cpython-313-x86_64-linux-gnu.so": "02b37718be941389a2d8e6d0a03729805e981b966a97e5b02528a8f13e0623b0"
+  },
+  "shader_manifest_sha256": "7293eb765f480a8e5461593b6013719c1e7ba1ecf5fb6a7ce2813f4c72e092f4",
+  "ctest": {
+    "passed": 16,
+    "failed": 0,
+    "icd": "/dev/null"
+  },
+  "python_mask_alignment": {
+    "passed": 1,
+    "failed": 0
+  },
+  "final_incremental_build_wall_seconds": 10.26,
+  "raw_log_sha256": {
+    "final-build.log": "eaaec1ad5475037fc4f83d1756490e0a5c6cc86d71d685fdec2e3b569537f9a7",
+    "ctest.log": "936e2978518ee9f7056e2077bd39df7029d550608865e71aeff2873df2d7536d",
+    "python-host-tests.log": "99a24796443a1d07f66a424f8116a06a2079063af758e7d3c87801c191ad2ecd"
+  },
+  "retention": [
+    "measured_streaming_core",
+    "structural_gaussian_insertion",
+    "native_uid_transactions",
+    "native_parameter_isolation",
+    "native_parameter_work_elimination",
+    "predictive_ago"
+  ],
+  "prediction_path": "checked native C transport for appearance-only retained UID reuse and concurrent mixed RGB or packed depth",
+  "comparator": "prior combined provider 599174e interfaces and existing device-disabled measured profile checks",
+  "radeon_ordinary_mixed_runtime": "NOT_EVALUATED",
+  "decision": "Transfer the exact host-verified provider to SceneWeave. Require the shared ordinary Rust Radeon witness before R3 acceptance or payback evaluation."
+}

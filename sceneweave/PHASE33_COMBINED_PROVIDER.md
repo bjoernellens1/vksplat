@@ -23,3 +23,11 @@ The predictive C ABI supports speculative append, committed opacity suppression 
 ## Radeon qualification
 
 The [exclusive device receipt](phase33_combined_provider_device.json) records 20 passing checked geometry and C7b controls on Radeon 8060S, with zero Vulkan validation findings. Both process guards found zero competing workloads. This qualifies the checked CPython paths on the pinned build. The mixed native C ABI remains to be exercised by the ordinary Rust runtime.
+
+## Checked mixed-map C ABI
+
+The [mixed-provider host receipt](phase33_mixed_provider_host.json) pins the additive `vksplat_session_set_uid_permissions_v1` and `vksplat_session_optimize_mixed_train_slot_v1` functions. Use the same build recipe with a separate output directory to retain the previously qualified combined build.
+
+The permission transaction requires the current map generation, optimizer cursor and resident UID, group, state and mask preimages. It publishes only settled appearance-only updates on retained speculative UIDs. It excludes previously suppressed UIDs. Mixed concurrent RGB and packed-depth optimization use resident permissions and actual active-index dispatch. The receipt reports dense and dispatched fused rows, parameter-family decisions, raster work and charged submissions. A fused row reduction can include masked seed rows and does not by itself establish prediction payback. The measured-only entrypoints still require their measured profiles.
+
+The shared ordinary Rust Radeon witness is the next R3 gate. It must exercise later evidence, verified retained UIDs, protected-state integrity, correction and completed native AGO work with a pinned SceneWeave consumer and this exact provider.
