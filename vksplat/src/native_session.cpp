@@ -1294,13 +1294,50 @@ bool validCursorAdamOutput(const VkSplatMeasuredAdamOutputV1* output) {
     return true;
 }
 
+enum class AdamSnapshotBoundary { Legacy, Optimizer, Speculative };
+
+bool matchesSpeculativeRows(const VkSplatSession& session, const std::vector<uint64_t>& uids,
+                            const std::vector<int32_t>& groups) {
+    const auto& ranges = session.speculative_groups;
+    const auto seed_rows = session.muted_seed_splats;
+    if (ranges.empty() || !seed_rows || seed_rows >= uids.size() || groups.size() != uids.size())
+        return false;
+    uint64_t previous_last = seed_rows;
+    for (const auto& range : ranges) {
+        if (range.first_uid <= previous_last || range.last_uid < range.first_uid || range.last_uid > uids.size())
+            return false;
+        previous_last = range.last_uid;
+    }
+    size_t index = 0;
+    for (size_t row = 0; row < uids.size(); ++row) {
+        const auto uid = uids[row];
+        if (uid != row + 1)
+            return false;
+        int32_t expected_group = row < seed_rows ? -1 : kMeasuredResidualGroup;
+        if (index < ranges.size() && uid >= ranges[index].first_uid) {
+            expected_group = kFirstSpeculativeGroup + static_cast<int32_t>(index);
+            if (uid == ranges[index].last_uid)
+                ++index;
+        }
+        if (groups[row] != expected_group)
+            return false;
+    }
+    return index == ranges.size();
+}
+
 VkSplatSessionStatus readAdamSnapshot(VkSplatSession *session, const VkSplatMeasuredAdamOutputV1 *output,
-                                     bool checked_boundary = false) {
+                                     AdamSnapshotBoundary boundary = AdamSnapshotBoundary::Legacy) {
     auto& trainer = session->training.trainer;
     const auto& map = session->training.buffers;
     const size_t count = output->splat_count;
     const size_t sh_values = 48 * _CEIL_ROUND(count, SH_REORDER_SIZE);
     if (count != map.num_splats || output->sh_values != sh_values)
+        return VKSPLAT_SESSION_BAD_STATE;
+    const bool checked_boundary = boundary != AdamSnapshotBoundary::Legacy;
+    const bool speculative = boundary == AdamSnapshotBoundary::Speculative;
+    if (speculative && (map.group_ids.deviceSize() != count || map.group_ids.deviceBuffer.buffer == VK_NULL_HANDLE ||
+        trainer.get_splat_uids().size() != count ||
+        !matchesSpeculativeRows(*session, trainer.get_splat_uids(), trainer.get_splat_group_ids())))
         return VKSPLAT_SESSION_BAD_STATE;
 
     struct Span {
@@ -1322,27 +1359,38 @@ VkSplatSessionStatus readAdamSnapshot(VkSplatSession *session, const VkSplatMeas
             ? VKSPLAT_SESSION_OPTIMIZER_QUARANTINED : status;
     };
     try {
+        std::vector<int32_t> device_groups(speculative ? count : 0);
         std::array<std::vector<float>, spans.size()> snapshots;
         for (size_t i = 0; i < spans.size(); ++i) {
             const auto& buffer = spans[i].buffer;
             if (buffer.deviceSize() != spans[i].values ||
                 (checked_boundary && buffer.deviceBuffer.buffer == VK_NULL_HANDLE))
-                return VKSPLAT_SESSION_INTERNAL_ERROR;
+                return speculative ? VKSPLAT_SESSION_BAD_STATE : VKSPLAT_SESSION_INTERNAL_ERROR;
             snapshots[i].resize(spans[i].values);
         }
         session->map_state = VkSplatSession::MapState::Failed;
         session->requires_full_queue_drain = true;
         VulkanGSPipeline::SubmissionProbe submissions(trainer, checked_boundary);
-        const auto fences = PerfTimer::work_counters.fence_waits_total;
+        const auto before = PerfTimer::work_counters;
         for (size_t i = 0; i < spans.size(); ++i) {
             trainer.downloadDeviceSlice(spans[i].buffer.deviceBuffer, 0, snapshots[i].data(),
                 spans[i].values * sizeof(float), VulkanGSPipeline::DeviceReadbackSource::TransferAndComputeWrite);
         }
+        if (speculative) {
+            trainer.downloadDeviceSlice(map.group_ids.deviceBuffer, 0, device_groups.data(),
+                count * sizeof(int32_t), VulkanGSPipeline::DeviceReadbackSource::TransferAndComputeWrite);
+            const auto& after = PerfTimer::work_counters;
+            if (trainer.get_map_generation() != generation || session->optimizer.committed_step != optimizer_step ||
+                after.forward_passes != before.forward_passes || after.backward_dispatches != before.backward_dispatches ||
+                !matchesSpeculativeRows(*session, trainer.get_splat_uids(), device_groups))
+                return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
+        }
         if (checked_boundary) {
-            const auto boundary = session->optimizer.check_snapshot(generation, trainer.get_map_generation(),
-                                                                    optimizer_step);
-            if (submissions.count != spans.size() || PerfTimer::work_counters.fence_waits_total - fences != spans.size() ||
-                boundary != VKSPLAT_SESSION_OK || map.num_splats != count || trainer.get_splat_uids().size() != count)
+            const auto transfers = spans.size() + (speculative ? 1 : 0);
+            if (submissions.count != transfers || PerfTimer::work_counters.fence_waits_total - before.fence_waits_total != transfers ||
+                map.num_splats != count || trainer.get_splat_uids().size() != count ||
+                (!speculative && session->optimizer.check_snapshot(generation, trainer.get_map_generation(),
+                    optimizer_step) != VKSPLAT_SESSION_OK))
                 return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
         }
         for (size_t i = 0; i < spans.size(); ++i)
@@ -1394,7 +1442,7 @@ VkSplatSessionStatus vksplat_session_read_adam_at_cursor_v1(
         return status;
     if (trainer.get_splat_uids().size() != session->training.buffers.num_splats)
         return VKSPLAT_SESSION_BAD_STATE;
-    return readAdamSnapshot(session, output, true);
+    return readAdamSnapshot(session, output, AdamSnapshotBoundary::Optimizer);
 }
 
 namespace {
@@ -1980,6 +2028,18 @@ VkSplatSessionStatus settleC7b(VkSplatSession& session, const VkSplatC7bTargetV1
     }
 }
 }  // namespace
+
+VkSplatSessionStatus vksplat_session_read_speculative_adam_at_boundary_v1(
+    VkSplatSession* session, uint64_t expected_generation, uint32_t expected_optimizer_step,
+    const VkSplatMeasuredAdamOutputV1* output
+) {
+    if (!session || !expected_generation || !validCursorAdamOutput(output))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    const auto status = speculativeBoundary(*session, expected_generation, expected_optimizer_step);
+    if (status != VKSPLAT_SESSION_OK)
+        return status;
+    return readAdamSnapshot(session, output, AdamSnapshotBoundary::Speculative);
+}
 
 VkSplatSessionStatus vksplat_session_append_speculative_zero_step_v1(
     VkSplatSession* session, const VkSplatSpeculativeAppendV1* input,

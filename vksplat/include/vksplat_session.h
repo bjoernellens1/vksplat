@@ -612,6 +612,17 @@ VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_read_adam_at_cursor_v1(
     const VkSplatMeasuredAdamOutputV1 *output
 );
 
+/* Diagnostic raw Adam readback for a settled map with checked speculative
+ * rows. Uses the current generation and cursor, including cursor zero, and
+ * verifies resident group membership against the session's UID ownership.
+ * Only synchronous transfer readbacks are recorded. The layout and disjoint
+ * span rules are those of read_adam_at_cursor_v1. All destination arrays
+ * remain untouched on failure. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_read_speculative_adam_at_boundary_v1(
+    VkSplatSession *session, uint64_t expected_generation, uint32_t expected_optimizer_step,
+    const VkSplatMeasuredAdamOutputV1 *output
+);
+
 typedef int32_t (*VkSplatCheckpointReadAtV1)(void* context, uint64_t offset, uint8_t* output, uint64_t byte_count);
 typedef int32_t (*VkSplatCheckpointWriteV1)(void* context, const uint8_t* input, uint64_t byte_count);
 typedef int32_t (*VkSplatCheckpointVerifySlotV1)(void* context, uint64_t train_slot,

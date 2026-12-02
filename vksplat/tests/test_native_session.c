@@ -250,6 +250,9 @@ int main(void) {
     overlap = adam;
     overlap.xyz = (float *)(void *)&overlap;
     CHECK(vksplat_session_read_adam_at_cursor_v1(first, 1, 1, &overlap) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_read_speculative_adam_at_boundary_v1(first, 1, 0, &adam) == VKSPLAT_SESSION_BAD_STATE);
+    CHECK(vksplat_session_read_speculative_adam_at_boundary_v1(first, 0, 0, &adam) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_read_speculative_adam_at_boundary_v1(first, 1, 0, &overlap) == VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(xyz[0] == 1 && sh_first[0] == 2 && sh_second[0] == 3 && rotation[0] == 4 && scales_opacity[0] == 5);
     CHECK(check_speculative_refusals(first) == 0);
     vksplat_session_destroy(first);

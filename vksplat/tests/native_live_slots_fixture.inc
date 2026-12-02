@@ -43,6 +43,21 @@ void checkMode1ProtectedOptimizerMap() {
 
 void checkSpeculativeBoundaries(VkSplatSession& session) {
     const auto generation = session.training.trainer.get_map_generation();
+    float adam_xyz[6]{1}, adam_sh_first[1536]{2}, adam_sh_second[1536]{3};
+    float adam_rotations[8]{4}, adam_scales_opacity[8]{5};
+    const VkSplatMeasuredAdamOutputV1 adam{1, 1536, adam_xyz, adam_sh_first, adam_sh_second,
+        adam_rotations, adam_scales_opacity};
+    assert(vksplat_session_read_speculative_adam_at_boundary_v1(&session, generation + 1, 1, &adam) ==
+           VKSPLAT_SESSION_STALE_GENERATION);
+    assert(vksplat_session_read_speculative_adam_at_boundary_v1(&session, generation, 0, &adam) ==
+           VKSPLAT_SESSION_STALE_OPTIMIZER_CURSOR);
+    {
+        VulkanGSPipeline::ScopedStrictResults strict(session.training.trainer, true);
+        session.optimizer.committed_step = 0;
+        assert(vksplat_session_read_speculative_adam_at_boundary_v1(&session, generation, 0, &adam) ==
+               VKSPLAT_SESSION_BAD_STATE);
+        session.optimizer.committed_step = 1;
+    }
     const float xyz[3] = {0, 0, 0}, sh[48] = {0}, wxyz[4] = {1, 0, 0, 0};
     const float scales[3] = {0.1f, 0.1f, 0.1f}, opacity[1] = {0.35f};
     VkSplatSpeculativeAppendV1 append{generation + 1, 1, 1, 0, xyz, 3, sh, 48, wxyz, 4, scales, 3, opacity, 1};
@@ -95,9 +110,30 @@ void checkSpeculativeBoundaries(VkSplatSession& session) {
 
     session.map_state = VkSplatSession::MapState::Failed;
     assert(vksplat_session_apply_c7b_v1(&session, &edit, &edit_receipt) == VKSPLAT_SESSION_OPTIMIZER_QUARANTINED);
+    assert(vksplat_session_read_speculative_adam_at_boundary_v1(&session, generation, 1, &adam) ==
+           VKSPLAT_SESSION_OPTIMIZER_QUARANTINED);
+    assert(adam_xyz[0] == 1 && adam_sh_first[0] == 2 && adam_sh_second[0] == 3 &&
+           adam_rotations[0] == 4 && adam_scales_opacity[0] == 5);
     assert(edit_receipt.committed_uid == 99 && preimage.uid == 99);
     session.map_state = VkSplatSession::MapState::Seeded;
     assert(session.training.trainer.get_map_generation() == generation && session.optimizer.committed_step == 1);
+}
+
+void checkSpeculativeAdamOwnership() {
+    VkSplatSession session;
+    session.muted_seed_splats = 1;
+    session.speculative_groups = {{3, 4}, {6, 6}};
+    const std::vector<uint64_t> uids{1, 2, 3, 4, 5, 6};
+    const std::vector<int32_t> groups{-1, 3, 1000, 1000, 3, 1001};
+    assert(matchesSpeculativeRows(session, uids, groups));
+    assert(!matchesSpeculativeRows(session, uids, {-1, 3, 1000, 1000, 3}));
+    assert(!matchesSpeculativeRows(session, {1, 2, 3, 4, 4, 6}, groups));
+    assert(!matchesSpeculativeRows(session, uids, {-1, 3, 1000, 1000, 1001, 1001}));
+    assert(!matchesSpeculativeRows(session, uids, {-1, 3, 1000, 3, 3, 1001}));
+    session.speculative_groups[1] = {4, 6};
+    assert(!matchesSpeculativeRows(session, uids, groups));
+    session.speculative_groups[0] = {1, 4};
+    assert(!matchesSpeculativeRows(session, uids, groups));
 }
 
 void checkCheckpointRestoreWork() {
@@ -132,6 +168,7 @@ int main() {
     checkMode1ProtectedGroupPlanning();
     checkMode1ProtectedOptimizerMap();
     checkCheckpointRestoreWork();
+    checkSpeculativeAdamOwnership();
     VkSplatSession session;
     uint64_t train = 17, validation = 19;
     assert(vksplat_session_get_live_slots_v1(&session, &train, &validation) == VKSPLAT_SESSION_BAD_STATE);
