@@ -185,6 +185,7 @@ public:
     }
 
     py::dict set_train_config(py::dict train_config) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
 
         config.output_dir = train_config["output_dir"].cast<std::string>();
         config.output_ply = train_config["output_ply"].cast<std::string>();
@@ -1160,7 +1161,8 @@ public:
         py::array_t<float, py::array::c_style | py::array::forcecast> scales,
         py::array_t<float, py::array::c_style | py::array::forcecast> opacities,
         py::array_t<int32_t, py::array::c_style | py::array::forcecast> group_ids,
-        py::object splat_states_obj = py::none()
+        py::object splat_states_obj = py::none(),
+        py::object param_masks_obj = py::none()
     ) {
         auto xyz_buf = xyz_ws.request();
         auto sh_buf = sh_coeffs.request();
@@ -1189,6 +1191,14 @@ public:
             if ((size_t)st_arr.size() == n_add)
                 st_ptr = st_arr.data();
         }
+        py::array_t<uint32_t, py::array::c_style | py::array::forcecast> pm_arr;
+        const uint32_t* pm_ptr = nullptr;
+        if (!param_masks_obj.is_none()) {
+            pm_arr = param_masks_obj.cast<py::array_t<uint32_t, py::array::c_style | py::array::forcecast>>();
+            if (pm_arr.ndim() != 1 || static_cast<size_t>(pm_arr.size()) != n_add)
+                throw std::invalid_argument("param_masks must be a 1D array with M elements");
+            pm_ptr = pm_arr.data();
+        }
         py::gil_scoped_release release;
         std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         return trainer.append_splats_preserving_optimizer(
@@ -1200,7 +1210,8 @@ public:
             static_cast<const float*>(opac_buf.ptr),
             gid_ptr,
             n_add,
-            st_ptr
+            st_ptr,
+            pm_ptr
         );
     }
 
@@ -1218,6 +1229,8 @@ public:
     }
 
     py::dict snapshot_optimizer_state() {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        trainer.requireAlignedParamMasks(buffers.num_splats);
         py::dict snap;
         snap["num_splats"] = buffers.num_splats;
         snap["cap_max"] = config.cap_max;
@@ -1238,6 +1251,11 @@ public:
         snap["splat_entity_ids"] = get_splat_entity_ids();
         snap["splat_uids"] = get_splat_uids();
         snap["next_splat_uid"] = trainer.get_next_splat_uid();
+        const auto& masks = trainer.get_per_gaussian_param_masks_host();
+        auto mask_array = py::array_t<uint32_t>(masks.size());
+        if (!masks.empty())
+            std::copy(masks.begin(), masks.end(), mask_array.mutable_data());
+        snap["per_gaussian_param_masks"] = std::move(mask_array);
         if (!trainer.get_splat_states().empty()) {
             snap["splat_states"] = get_splat_states();
         }
@@ -1267,8 +1285,41 @@ public:
         return snap;
     }
 
+    std::optional<py::array_t<uint32_t, py::array::c_style | py::array::forcecast>>
+    snapshot_param_masks(const py::dict& snap, size_t n) {
+        using MaskArray = py::array_t<uint32_t, py::array::c_style | py::array::forcecast>;
+        if (snap.contains("per_gaussian_param_masks")) {
+            auto masks = snap["per_gaussian_param_masks"].cast<MaskArray>();
+            if (masks.ndim() != 1 || (masks.size() != 0 && static_cast<size_t>(masks.size()) != n))
+                throw std::invalid_argument("snapshot per_gaussian_param_masks must be empty or have one entry per splat");
+            if (masks.size() == 0)
+                return masks;
+            if (snap.contains("splat_uids")) {
+                auto uids = snap["splat_uids"].cast<py::array_t<uint64_t, py::array::c_style | py::array::forcecast>>();
+                if (uids.ndim() == 1 && static_cast<size_t>(uids.size()) == n)
+                    return masks;
+            }
+            throw std::invalid_argument("masked snapshot must carry one splat UID per row");
+        }
+        if (!trainer.has_per_gaussian_param_masks())
+            return std::nullopt;
+        trainer.requireAlignedParamMasks(buffers.num_splats);
+        if (n == buffers.num_splats && snap.contains("splat_uids")) {
+            auto uids = snap["splat_uids"].cast<py::array_t<uint64_t, py::array::c_style | py::array::forcecast>>();
+            const auto& current_uids = trainer.get_splat_uids();
+            if (uids.ndim() == 1 && static_cast<size_t>(uids.size()) == n && current_uids.size() == n &&
+                std::equal(current_uids.begin(), current_uids.end(), uids.data()))
+                return std::nullopt;
+        }
+        throw std::invalid_argument("legacy snapshot lacks permission masks for a changed splat UID order");
+    }
+
     void restore_optimizer_state(py::dict snap) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         size_t n = snap["num_splats"].cast<size_t>();
+        auto masks = snapshot_param_masks(snap, n);
+        if (masks && (trainer.has_per_gaussian_param_masks() || masks->size() != 0))
+            trainer.invalidateParamMaskAlignment();
         buffers.num_splats = n;
         array_to_buffer(snap["xyz_ws"].cast<py::array_t<float>>(), buffers.xyz_ws);
         auto sh_arr = snap["sh_coeffs"].cast<py::array_t<float>>();
@@ -1372,6 +1423,8 @@ public:
                 trainer.resizeAndCopyDeviceBuffer(buffers.splat_cell_ids, alloc_size, false);
             }
         }
+        if (masks)
+            trainer.set_per_gaussian_param_masks(masks->data(), static_cast<size_t>(masks->size()));
     }
 
     // AGO-0 opt-in zero-perturbation per-Gaussian telemetry
@@ -1573,6 +1626,19 @@ public:
         return config.ago_param_mask;
     }
 
+    // Diagnostic: device-uniform count (what the optimizer shader sees) vs host mirror vs splat count.
+    py::dict get_per_gaussian_param_mask_state() {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        const auto& host = trainer.get_per_gaussian_param_masks_host();
+        py::dict d;
+        d["active"] = trainer.has_per_gaussian_param_masks();
+        d["count"] = trainer.get_per_gaussian_param_mask_count();
+        d["host_size"] = host.size();
+        d["num_splats"] = buffers.num_splats;
+        d["masks"] = py::array_t<uint32_t>({static_cast<py::ssize_t>(host.size())}, {static_cast<py::ssize_t>(sizeof(uint32_t))}, host.data());
+        return d;
+    }
+
     void set_per_gaussian_param_masks(
         py::array_t<uint32_t, py::array::c_style | py::array::forcecast> masks,
         bool sync_active_indices = false
@@ -1583,6 +1649,8 @@ public:
             throw std::invalid_argument("per_gaussian_param_masks must be a 1D uint32 array");
         }
         const size_t count = static_cast<size_t>(info.shape[0]);
+        if (count != 0 && count != buffers.num_splats)
+            throw std::invalid_argument("per_gaussian_param_masks must have one entry per splat");
         const uint32_t* ptr = static_cast<const uint32_t*>(info.ptr);
         trainer.set_per_gaussian_param_masks(ptr, count);
         if (sync_active_indices) {
@@ -2344,6 +2412,7 @@ public:
 
     // AGO-1 exact state snapshot & restore for byte-identical counterfactual gain probes
     py::dict snapshot_ago_state() {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         py::dict snap = snapshot_optimizer_state();
         const size_t n = buffers.num_splats;
         snap["num_gaussians"] = n;
@@ -2421,9 +2490,13 @@ public:
     }
 
     void restore_ago_state(py::dict snap) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         size_t n = snap.contains(py::str("num_gaussians"))
             ? snap["num_gaussians"].cast<size_t>()
             : snap["num_splats"].cast<size_t>();
+        auto masks = snapshot_param_masks(snap, n);
+        if (masks && (trainer.has_per_gaussian_param_masks() || masks->size() != 0))
+            trainer.invalidateParamMaskAlignment();
         int step = snap.contains(py::str("step")) ? snap["step"].cast<int>() : 0;
 
         {
@@ -2597,6 +2670,9 @@ public:
             }
         }
 
+        if (masks)
+            trainer.set_per_gaussian_param_masks(masks->data(), static_cast<size_t>(masks->size()));
+
         // Restore or clear AGO telemetry buffer
         if (snap.contains(py::str("ago_telemetry")) && !snap["ago_telemetry"].is_none()) {
             auto tel_arr = snap["ago_telemetry"].cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
@@ -2738,14 +2814,16 @@ public:
         if (opacity_buf.ndim != 2 || opacity_buf.shape[1] != 1)
             throw std::runtime_error("opacities must be (N, 1) array");
         
-        buffers.num_splats = xyz_buf.shape[0];
-
-        if ((size_t)sh_buf.shape[0] != buffers.num_splats ||
-            (size_t)rot_buf.shape[0] != buffers.num_splats || 
-            (size_t)scale_buf.shape[0] != buffers.num_splats ||
-            (size_t)opacity_buf.shape[0] != buffers.num_splats
+        const size_t n = static_cast<size_t>(xyz_buf.shape[0]);
+        if ((size_t)sh_buf.shape[0] != n ||
+            (size_t)rot_buf.shape[0] != n ||
+            (size_t)scale_buf.shape[0] != n ||
+            (size_t)opacity_buf.shape[0] != n
         ) throw std::runtime_error("All input arrays must have the same number of elements N");
 
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        trainer.requireAlignedParamMasks(n);
+        buffers.num_splats = n;
         const size_t mcmc_capacity = config.strategy == TrainerConfig::Strategy::MCMC
             ? std::max(buffers.num_splats, config.mcmc_alloc_cap()) : 0;
         trainer.replace_gaussian_parameters(buffers,
@@ -4615,7 +4693,7 @@ PYBIND11_MODULE(vksplat, m) {
         .def("replace_train_frame", &VkSplat::replace_train_frame, "Replace an existing training frame slot in-place",
              py::arg("train_idx"), py::arg("image_rgba"), py::arg("c2w_world"), py::arg("fx"), py::arg("fy"), py::arg("cx"), py::arg("cy"), py::arg("image_name") = "stream_frame.png")
         .def("append_splats_preserving_optimizer", &VkSplat::append_splats_preserving_optimizer, "Append new Gaussians while preserving Adam optimizer state of existing splats",
-             py::arg("xyz_ws"), py::arg("sh_coeffs"), py::arg("rotations"), py::arg("scales"), py::arg("opacities"), py::arg("group_ids"), py::arg("splat_states") = py::none())
+             py::arg("xyz_ws"), py::arg("sh_coeffs"), py::arg("rotations"), py::arg("scales"), py::arg("opacities"), py::arg("group_ids"), py::arg("splat_states") = py::none(), py::arg("param_masks") = py::none())
         .def("get_optimizer_moments", &VkSplat::get_optimizer_moments, "Device readback of the Adam moments and densification statistics (diagnostic)")
         .def("snapshot_optimizer_state", &VkSplat::snapshot_optimizer_state, "Take a non-destructive snapshot of Gaussian parameters and Adam optimizer state")
         .def("restore_optimizer_state", &VkSplat::restore_optimizer_state, "Restore a non-destructive snapshot of Gaussian parameters and Adam optimizer state", py::arg("snap"))
@@ -4690,6 +4768,8 @@ PYBIND11_MODULE(vksplat, m) {
              py::arg("mask"))
         .def("get_ago_param_mask", &VkSplat::get_ago_param_mask,
              "Return active AGO-L0 parameter-specific Adam update bitmask")
+        .def("get_per_gaussian_param_mask_state", &VkSplat::get_per_gaussian_param_mask_state,
+             "Diagnostic dict: active, count (shader uniform), host_size, num_splats, masks (host mirror)")
         .def("set_per_gaussian_param_masks", &VkSplat::set_per_gaussian_param_masks,
              "Upload per-Gaussian parameter-permission bitmask uint32[N] (POS=1, SCALE=2, ROT=4, OPACITY=8, SH_DC=16, SH_REST=32); optionally sync compact active_indices",
              py::arg("masks"), py::arg("sync_active_indices") = false)
@@ -4830,6 +4910,8 @@ PYBIND11_MODULE(vksplat, m) {
         .DEF_BUFFER_ARRAY(v_inv_cov_vs_opacity, float, 4)
         .DEF_BUFFER_ARRAY(v_rgb, float, 3)
         .def("_set_num_splats", [] (VkSplat &self, size_t n) {
+            std::lock_guard<std::recursive_mutex> vk_lock(self.vk_queue_mutex_);
+            self.trainer.requireAlignedParamMasks(n);
             self.buffers.num_splats = n;
             self.trainer.bumpMapGeneration();
         }, "Directly set buffers.num_splats (use at own risk)", py::arg("num_splats"))
