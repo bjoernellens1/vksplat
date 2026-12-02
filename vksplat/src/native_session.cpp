@@ -3,8 +3,11 @@
 #include "gs_trainer.h"
 #include "perf_timer.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <iterator>
 #include <memory>
 #include <new>
@@ -32,6 +35,16 @@ struct VkSplatSession {
     VulkanSessionLease vulkan_lease;
     VulkanGSTrainer trainer;
     VkSplatDeviceInfoV1 device_info{};
+    std::unique_ptr<VulkanGSPipelineBuffers> map;
+    enum class MapState { Empty, Seeded, Failed };
+    MapState map_state = MapState::Empty;
+
+    ~VkSplatSession() {
+        if (map) {
+            trainer.waitIdle();
+            trainer.cleanupBuffers(*map);
+        }
+    }
 };
 
 uint32_t vksplat_session_abi_version(void) {
@@ -61,6 +74,8 @@ VkSplatSessionStatus vksplat_session_get_map_generation(const VkSplatSession *se
     if (session == nullptr || generation == nullptr) {
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
     }
+    if (session->map_state == VkSplatSession::MapState::Failed)
+        return VKSPLAT_SESSION_BAD_STATE;
     *generation = session->trainer.get_map_generation();
     return VKSPLAT_SESSION_OK;
 }
@@ -143,4 +158,83 @@ VkSplatSessionStatus vksplat_session_get_device_info_v1(const VkSplatSession *se
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
     *info = session->device_info;
     return VKSPLAT_SESSION_OK;
+}
+
+VkSplatSessionStatus vksplat_session_bootstrap_colmap_v1(
+    VkSplatSession *session, const VkSplatColmapBootstrapV1 *input, VkSplatColmapBootstrapReceiptV1 *out
+) {
+    if (!session || !input || !out || !input->dataset_dir ||
+        input->dataset_dir_bytes == 0 || input->dataset_dir_bytes > 4096 ||
+        std::memchr(input->dataset_dir, '\0', input->dataset_dir_bytes) ||
+        input->expected_generation == 0 || input->expected_seed_splats < 4 || input->expected_seed_splats > 4096 ||
+        !std::isfinite(input->global_scale) || input->global_scale <= 0.0f ||
+        !std::isfinite(input->init_scale) || input->init_scale <= 0.0f ||
+        !std::isfinite(input->init_opacity) || input->init_opacity <= 0.0f || input->init_opacity >= 1.0f)
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    if (!session->vulkan_lease.active || session->map_state != VkSplatSession::MapState::Empty)
+        return VKSPLAT_SESSION_BAD_STATE;
+    if (input->expected_generation != session->trainer.get_map_generation())
+        return VKSPLAT_SESSION_STALE_GENERATION;
+
+    try {
+        const auto root = std::filesystem::u8path(input->dataset_dir, input->dataset_dir + input->dataset_dir_bytes);
+        if (!root.is_absolute())
+            return VKSPLAT_SESSION_INVALID_ARGUMENT;
+        TrainerConfig config{};
+        config.dataset_dir = root.string();
+        config.image_dir = (root / "images").string() + '/';
+        config.sparse_dir = (root / "sparse" / "0").string() + '/';
+        config.eval_interval = 8;
+        config.image_cache_device = TrainerConfig::CacheImage::CPU;
+        config.global_scale = input->global_scale;
+        config.init_scale = input->init_scale;
+        config.init_opacity = input->init_opacity;
+
+        session->map = std::make_unique<VulkanGSPipelineBuffers>();
+        session->map_state = VkSplatSession::MapState::Failed;
+        VulkanGSPipeline::SubmissionProbe submissions(session->trainer, true);
+        session->trainer.load_colmap_dataset(config, *session->map, input->expected_seed_splats);
+        session->trainer.clear_train_images();
+
+        const auto& uids = session->trainer.get_splat_uids();
+        const auto generation = session->trainer.get_map_generation();
+        const auto train_slots = session->trainer.num_train();
+        const auto validation_slots = session->trainer.num_val();
+        if (session->map->num_splats != input->expected_seed_splats || uids.size() != input->expected_seed_splats ||
+            generation != input->expected_generation + 1 || train_slots != 0 || validation_slots != 1 ||
+            submissions.count == 0)
+            return VKSPLAT_SESSION_INTERNAL_ERROR;
+        for (const auto* row_data : {&session->map->xyz_ws, &session->map->scales_opacs,
+                                     &session->map->rotations, &session->map->sh_coeffs}) {
+            if (!std::all_of(row_data->begin(), row_data->end(), [](float value) { return std::isfinite(value); }))
+                return VKSPLAT_SESSION_INTERNAL_ERROR;
+        }
+        VkSplatColmapBootstrapReceiptV1 receipt{};
+        receipt.map_generation = generation;
+        receipt.first_uid = uids.front();
+        receipt.last_uid = uids.back();
+        receipt.queue_submissions = submissions.count;
+        receipt.seed_splats = static_cast<uint32_t>(uids.size());
+        receipt.train_slots = static_cast<uint32_t>(train_slots);
+        receipt.validation_slots = static_cast<uint32_t>(validation_slots);
+        const auto transform = session->trainer.get_dataparser_transform();
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                if (!std::isfinite(transform[c][r]))
+                    return VKSPLAT_SESSION_INTERNAL_ERROR;
+                receipt.world_to_normalized_row_major[4 * r + c] = transform[c][r];
+            }
+        }
+        session->map_state = VkSplatSession::MapState::Seeded;
+        *out = receipt;
+        return VKSPLAT_SESSION_OK;
+    } catch (const std::bad_alloc &) {
+        return VKSPLAT_SESSION_OUT_OF_MEMORY;
+    } catch (const std::invalid_argument &) {
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    } catch (const std::runtime_error &) {
+        return VKSPLAT_SESSION_BOOTSTRAP_ERROR;
+    } catch (...) {
+        return VKSPLAT_SESSION_INTERNAL_ERROR;
+    }
 }

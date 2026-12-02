@@ -96,7 +96,7 @@ void VulkanGSPipeline::allocStagingBuffer(size_t size) {
         if (vkCreateBuffer(device, &staging_info, nullptr, &stager.buffer) != VK_SUCCESS) {
             // Continue without staging buffer - will use slower fallback
             stager.buffer = VK_NULL_HANDLE;
-            _THROW_ERROR("Failed to create staging buffer");
+            checkInitialization(false, "Failed to create staging buffer");
         }
         
         VkMemoryRequirements staging_mem_req;
@@ -104,7 +104,7 @@ void VulkanGSPipeline::allocStagingBuffer(size_t size) {
         
         uint32_t stagingMemTypeIndex = findMemoryType(physical_device, staging_mem_req.memoryTypeBits, stagingProperties);
         if (stagingMemTypeIndex == UINT32_MAX) {
-            _THROW_ERROR("Failed to find staging buffer memory type");
+            checkInitialization(false, "Failed to find staging buffer memory type");
         }
         
         VkMemoryAllocateInfo staging_alloc = {};
@@ -116,7 +116,8 @@ void VulkanGSPipeline::allocStagingBuffer(size_t size) {
             throw std::runtime_error("Failed to allocate staging buffer memory. You are likely running out of RAM.");
         }
         
-        vkBindBufferMemory(device, stager.buffer, stager.memory, 0);
+        checkInitialization(vkBindBufferMemory(device, stager.buffer, stager.memory, 0) == VK_SUCCESS,
+                            "Failed to bind staging buffer memory");
 
         stager.allocSize = size;
     }
@@ -588,48 +589,55 @@ _VulkanBuffer& VulkanGSPipeline::resizeAndCopyDeviceBuffer(
     try {
         createBuffer(new_byte_size, newBuffer);
     } catch (const std::runtime_error& err) {
+        if (strict_initialization_)
+            throw;
         _THROW_ERROR(std::string(err.what()) +
             ". createBuffer failed inside resizeAndCopyDeviceBuffer");
     }
 
-    {
-    DEVICE_GUARD;
+    try {
+        DEVICE_GUARD;
 
-    if (deviceBuffer.buffer != VK_NULL_HANDLE && old_byte_size > 0) {
-        VkBufferCopy copyRegion{};
-        copyRegion.srcOffset = 0;
-        copyRegion.dstOffset = 0;
-        copyRegion.size = old_byte_size;
+        if (deviceBuffer.buffer != VK_NULL_HANDLE && old_byte_size > 0) {
+            VkBufferCopy copyRegion{};
+            copyRegion.srcOffset = 0;
+            copyRegion.dstOffset = 0;
+            copyRegion.size = old_byte_size;
 
-        vkCmdCopyBuffer(
-            command_buffer,
-            deviceBuffer.buffer,
-            newBuffer.buffer,
-            1,
-            &copyRegion
-        );
-    }
-
-    if (clear && old_byte_size < new_byte_size) {
-        VkDeviceSize offset = old_byte_size;
-        VkDeviceSize size   = new_byte_size - old_byte_size;
-
-        VkDeviceSize alignedOffset = (offset + 3) & ~3ULL;
-        VkDeviceSize prefix = alignedOffset - offset;
-        if (prefix < size) {
-            offset = alignedOffset;
-            size -= prefix;
-
-            vkCmdFillBuffer(
+            vkCmdCopyBuffer(
                 command_buffer,
+                deviceBuffer.buffer,
                 newBuffer.buffer,
-                offset,
-                size,
-                0u
+                1,
+                &copyRegion
             );
         }
-    }
 
+        if (clear && old_byte_size < new_byte_size) {
+            VkDeviceSize offset = old_byte_size;
+            VkDeviceSize size   = new_byte_size - old_byte_size;
+
+            VkDeviceSize alignedOffset = (offset + 3) & ~3ULL;
+            VkDeviceSize prefix = alignedOffset - offset;
+            if (prefix < size) {
+                offset = alignedOffset;
+                size -= prefix;
+
+                vkCmdFillBuffer(
+                    command_buffer,
+                    newBuffer.buffer,
+                    offset,
+                    size,
+                    0u
+                );
+            }
+        }
+    } catch (...) {
+        if (strict_initialization_) {
+            waitIdle();
+            destroyBuffer(newBuffer);
+        }
+        throw;
     }
 
     HOST_GUARD;
@@ -657,8 +665,9 @@ _VulkanBuffer& VulkanGSPipeline::copyToDevice(Buffer<T>& buffer) {
         // Use staging buffer for device-local memory
     {
         HOST_GUARD;
-        void* temp;
-        vkMapMemory(device, stager.memory, 0, copy_bytes, 0, &temp);
+        void* temp = nullptr;
+        checkInitialization(vkMapMemory(device, stager.memory, 0, copy_bytes, 0, &temp) == VK_SUCCESS && temp,
+                            "Failed to map staging buffer for upload");
         memcpy(temp, buffer.data(), copy_bytes);
         vkUnmapMemory(device, stager.memory);
     }
@@ -713,16 +722,18 @@ void VulkanGSPipeline::uploadDeviceSlice(
 ) {
     if (byte_size == 0)
         return;
-    if (deviceBuffer.buffer == VK_NULL_HANDLE || dst_byte_offset + byte_size > deviceBuffer.size)
-        _THROW_ERROR("uploadDeviceSlice out of bounds");
+    checkInitialization(deviceBuffer.buffer != VK_NULL_HANDLE && dst_byte_offset <= deviceBuffer.size &&
+                        byte_size <= deviceBuffer.size - dst_byte_offset,
+                        "uploadDeviceSlice out of bounds");
 
     allocStagingBuffer(byte_size);
     std::lock_guard<std::mutex> lock(stager.mutex);
 
     {
         HOST_GUARD;
-        void* temp;
-        vkMapMemory(device, stager.memory, 0, byte_size, 0, &temp);
+        void* temp = nullptr;
+        checkInitialization(vkMapMemory(device, stager.memory, 0, byte_size, 0, &temp) == VK_SUCCESS && temp,
+                            "Failed to map staging buffer for sliced upload");
         memcpy(temp, src_data, byte_size);
         vkUnmapMemory(device, stager.memory);
     }

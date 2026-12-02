@@ -195,7 +195,8 @@ public:
     void initialize(const ShaderInputs &spirv_paths, int device_id, bool strict = false);
     void cleanup();
 
-    void load_colmap_dataset(const TrainerConfig &config, VulkanGSPipelineBuffers& buffers);
+    void load_colmap_dataset(const TrainerConfig &config, VulkanGSPipelineBuffers& buffers,
+                             size_t expected_bootstrap_splats = 0);
 
     size_t num_train() const { return dataset_train.size(); }
     size_t num_val() const { return dataset_val.size(); }

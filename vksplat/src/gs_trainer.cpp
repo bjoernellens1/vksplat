@@ -306,7 +306,8 @@ void VulkanGSTrainer::initialize(const ShaderInputs &spirv_paths, int device_id,
 
 void VulkanGSTrainer::load_colmap_dataset(
     const TrainerConfig &config,
-    VulkanGSPipelineBuffers& buffers
+    VulkanGSPipelineBuffers& buffers,
+    size_t expected_bootstrap_splats
 ) {
     ColmapReader reader;
 
@@ -336,6 +337,24 @@ void VulkanGSTrainer::load_colmap_dataset(
         printf("Reading COLMAP points from points3D.txt\n");
         rawPoints = reader.readPoints3DText(config.sparse_dir + "points3D.txt");
     } else throw std::runtime_error("points3D.bin or points3D.txt not found in `" + config.sparse_dir + "`");
+
+    if (expected_bootstrap_splats != 0) {
+        if (rawCameras.size() != 1 || rawImages.size() != 2 || rawPoints.size() != expected_bootstrap_splats)
+            throw std::invalid_argument("COLMAP bootstrap fixture has unexpected camera, image or seed count");
+        const auto& camera = rawCameras.begin()->second;
+        if (camera.model != "PINHOLE" || camera.width == 0 || camera.height == 0 ||
+            camera.width > 4096 || camera.height > 4096 || camera.params.size() != 4 ||
+            !std::all_of(camera.params.begin(), camera.params.end(), [](double value) { return std::isfinite(static_cast<float>(value)); }) ||
+            camera.params[0] <= 0.0 || camera.params[1] <= 0.0)
+            throw std::invalid_argument("COLMAP bootstrap requires one bounded PINHOLE camera");
+        for (const auto& entry : rawImages) {
+            const auto& image = entry.second;
+            const std::filesystem::path name(image.name);
+            if (image.camera_id != rawCameras.begin()->first || name.empty() || name != name.filename() ||
+                name == "." || name == "..")
+                throw std::invalid_argument("COLMAP bootstrap contains an invalid camera or image path");
+        }
+    }
 
     /* Load images, using all available threads */
 

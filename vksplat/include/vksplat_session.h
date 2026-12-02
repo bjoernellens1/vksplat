@@ -27,6 +27,9 @@ enum {
     VKSPLAT_SESSION_INTERNAL_ERROR = 3,
     VKSPLAT_SESSION_VULKAN_ERROR = 4,
     VKSPLAT_SESSION_VULKAN_SESSION_ACTIVE = 5,
+    VKSPLAT_SESSION_BAD_STATE = 6,
+    VKSPLAT_SESSION_STALE_GENERATION = 7,
+    VKSPLAT_SESSION_BOOTSTRAP_ERROR = 8,
 };
 
 VKSPLAT_SESSION_API uint32_t vksplat_session_abi_version(void);
@@ -79,6 +82,40 @@ typedef struct VkSplatDeviceInfoV1 {
  * session. Host-only sessions and invalid calls leave info unchanged. */
 VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_get_device_info_v1(
     const VkSplatSession *session, VkSplatDeviceInfoV1 *info
+);
+
+typedef struct VkSplatColmapBootstrapV1 {
+    const char *dataset_dir;
+    uint32_t dataset_dir_bytes;
+    uint64_t expected_generation;
+    uint32_t expected_seed_splats;
+    float global_scale;
+    float init_scale;
+    float init_opacity;
+} VkSplatColmapBootstrapV1;
+
+typedef struct VkSplatColmapBootstrapReceiptV1 {
+    uint64_t map_generation;
+    uint64_t first_uid;
+    uint64_t last_uid;
+    uint64_t queue_submissions;
+    uint32_t seed_splats;
+    uint32_t train_slots;
+    uint32_t validation_slots;
+    float world_to_normalized_row_major[16];
+} VkSplatColmapBootstrapReceiptV1;
+
+/* Loads a caller-authenticated two-image synthetic COLMAP bootstrap from
+ * images/ and sparse/0/. The absolute UTF-8 path is byte-counted without NUL.
+ * Uses the incumbent isotropic initial map, eval interval 8 and empty masks.
+ * Clears the synthetic training slot and retains the incumbent validation slot.
+ * Requires a ready, unseeded device session. No input pointer is retained.
+ * Invalid arguments, stale generation and wrong state leave out unchanged.
+ * A failure after entering the trainer quarantines map state until destroy. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_bootstrap_colmap_v1(
+    VkSplatSession *session,
+    const VkSplatColmapBootstrapV1 *bootstrap,
+    VkSplatColmapBootstrapReceiptV1 *out
 );
 
 #ifdef __cplusplus
