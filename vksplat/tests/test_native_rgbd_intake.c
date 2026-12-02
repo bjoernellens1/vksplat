@@ -1,5 +1,6 @@
 #include "vksplat_session.h"
 
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 
@@ -69,6 +70,40 @@ int main(void) {
     float packed[8] = {42};
     CHECK(vksplat_session_read_rgbd_v1(session, 2, 0, rgba, sizeof(rgba), packed, 8) == VKSPLAT_SESSION_BAD_STATE);
     CHECK(packed[0] == 42);
+
+    float xyz[3] = {0, 0, 1};
+    float sh[48] = {0};
+    float quaternion[4] = {1, 0, 0, 0};
+    float scales[3] = {0.01f, 0.02f, 0.03f};
+    float opacity[1] = {0.85f};
+    VkSplatMeasuredAppendV1 append = {
+        .expected_generation = 2,
+        .train_slot = 0,
+        .splat_count = 1,
+        .xyz_normalized = xyz, .xyz_values = 3,
+        .sh = sh, .sh_values = 48,
+        .rotations_wxyz = quaternion, .rotation_values = 4,
+        .scales_normalized = scales, .scale_values = 3,
+        .opacity = opacity, .opacity_values = 1,
+    };
+    uint64_t appended_uid = 91;
+    VkSplatMeasuredAppendReceiptV1 append_out = {.map_generation_after = 99, .live_splats = 99};
+    CHECK(vksplat_session_append_measured_v1(session, &append, &appended_uid, 1, &append_out) == VKSPLAT_SESSION_BAD_STATE);
+    CHECK(vksplat_session_append_measured_v1(session, &append, &appended_uid, 0, &append_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    append.sh_values--;
+    CHECK(vksplat_session_append_measured_v1(session, &append, &appended_uid, 1, &append_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    append.sh_values++;
+    scales[1] = 0;
+    CHECK(vksplat_session_append_measured_v1(session, &append, &appended_uid, 1, &append_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    scales[1] = 0.02f;
+    quaternion[0] = 0;
+    CHECK(vksplat_session_append_measured_v1(session, &append, &appended_uid, 1, &append_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    quaternion[0] = FLT_MIN;
+    CHECK(vksplat_session_append_measured_v1(session, &append, &appended_uid, 1, &append_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    quaternion[0] = 1;
+    opacity[0] = INFINITY;
+    CHECK(vksplat_session_append_measured_v1(session, &append, &appended_uid, 1, &append_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(appended_uid == 91 && append_out.map_generation_after == 99 && append_out.live_splats == 99);
     vksplat_session_destroy(session);
     return 0;
 }

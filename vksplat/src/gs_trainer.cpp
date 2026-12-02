@@ -6384,25 +6384,33 @@ size_t VulkanGSTrainer::append_splats_preserving_optimizer(
     }
 
     bool reallocated = false;
+    auto grow_allocation = [&](_VulkanBuffer& buffer, size_t new_bytes, size_t preserve_bytes) {
+        if (buffer.allocSize >= new_bytes)
+            return;
+        const size_t grown = buffer.allocSize == 0 ? 2 * new_bytes : buffer.allocSize + (buffer.allocSize >> 1);
+        _VulkanBuffer fresh;
+        createBuffer(std::max({new_bytes, grown, size_t{4096}}), fresh);
+        if (buffer.buffer != VK_NULL_HANDLE) {
+            try {
+                retireDeviceBuffer(buffer);
+            } catch (...) {
+                destroyBuffer(fresh);
+                throw;
+            }
+            if (preserve_bytes > 0) {
+                VkBufferCopy region{0, 0, preserve_bytes};
+                vkCmdCopyBuffer(cb, buffer.buffer, fresh.buffer, 1, &region);
+            }
+        }
+        buffer = fresh;
+        reallocated = true;
+    };
     auto grow = [&](auto& buf, size_t new_elems, bool zero_new) {
         using T = typename std::remove_reference_t<decltype(buf)>::value_type;
         _VulkanBuffer& db = buf.deviceBuffer;
         const size_t old_bytes = db.size;
         const size_t new_bytes = new_elems * sizeof(T);
-        if (db.allocSize < new_bytes) {
-            _VulkanBuffer fresh;
-            // first allocation reserves 2x, later growth 1.5x (min 4 KiB so tiny tables do not churn)
-            const size_t grown = db.allocSize == 0 ? 2 * new_bytes : db.allocSize + (db.allocSize >> 1);
-            createBuffer(std::max({new_bytes, grown, (size_t)4096}), fresh);
-            if (db.buffer != VK_NULL_HANDLE && old_bytes > 0) {
-                VkBufferCopy region{0, 0, old_bytes};
-                vkCmdCopyBuffer(cb, db.buffer, fresh.buffer, 1, &region);
-            }
-            if (db.buffer != VK_NULL_HANDLE)
-                retireDeviceBuffer(db);
-            db = fresh;
-            reallocated = true;
-        }
+        grow_allocation(db, new_bytes, old_bytes);
         db.size = new_bytes;
         if (zero_new && new_bytes > old_bytes)
             vkCmdFillBuffer(cb, db.buffer, old_bytes, new_bytes - old_bytes, 0u);
@@ -6429,19 +6437,7 @@ size_t VulkanGSTrainer::append_splats_preserving_optimizer(
         const size_t active_copy_bytes = static_cast<size_t>(old_active_count) * sizeof(uint32_t);
         const size_t active_new_bytes = active_new_elems * sizeof(uint32_t);
         _VulkanBuffer& adb = active_indices_buf_.deviceBuffer;
-        if (adb.allocSize < active_new_bytes) {
-            _VulkanBuffer fresh;
-            const size_t grown = adb.allocSize == 0 ? 2 * active_new_bytes : adb.allocSize + (adb.allocSize >> 1);
-            createBuffer(std::max({active_new_bytes, grown, (size_t)4096}), fresh);
-            if (adb.buffer != VK_NULL_HANDLE && active_copy_bytes > 0) {
-                VkBufferCopy region{0, 0, active_copy_bytes};
-                vkCmdCopyBuffer(cb, adb.buffer, fresh.buffer, 1, &region);
-            }
-            if (adb.buffer != VK_NULL_HANDLE)
-                retireDeviceBuffer(adb);
-            adb = fresh;
-            reallocated = true;
-        }
+        grow_allocation(adb, active_new_bytes, active_copy_bytes);
         adb.size = active_new_bytes;
     }
     if (!splat_anchors_host.empty())

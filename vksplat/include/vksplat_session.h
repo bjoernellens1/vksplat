@@ -36,7 +36,9 @@ VKSPLAT_SESSION_API uint32_t vksplat_session_abi_version(void);
 
 /* Creates the trainer's host state without a device. Each live session has
  * one serialized caller, which must release it exactly once and keep it alive
- * across reads. Destroy also releases a successfully initialized device. */
+ * across reads. Destroy also releases a successfully initialized device. If a
+ * failed driver cannot confirm retirement through device, queue, or append
+ * fence, destroy retains the quarantined device until process exit. */
 VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_create(VkSplatSession **out);
 VKSPLAT_SESSION_API void vksplat_session_destroy(VkSplatSession *session);
 
@@ -162,6 +164,41 @@ VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_admit_rgbd_v1(
 VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_read_rgbd_v1(
     VkSplatSession *session, uint64_t expected_generation, uint64_t slot,
     uint8_t *rgba, uint64_t rgba_bytes, float *depth_weight, uint64_t depth_weight_values
+);
+
+typedef struct VkSplatMeasuredAppendV1 {
+    uint64_t expected_generation;
+    uint64_t train_slot;
+    uint64_t splat_count;
+    const float *xyz_normalized;
+    uint64_t xyz_values;
+    const float *sh;
+    uint64_t sh_values;
+    const float *rotations_wxyz;
+    uint64_t rotation_values;
+    const float *scales_normalized;
+    uint64_t scale_values;
+    const float *opacity;
+    uint64_t opacity_values;
+} VkSplatMeasuredAppendV1;
+
+typedef struct VkSplatMeasuredAppendReceiptV1 {
+    uint64_t train_slot;
+    uint64_t map_generation_before;
+    uint64_t map_generation_after;
+    uint64_t live_splats;
+    uint64_t settled_submissions;
+} VkSplatMeasuredAppendReceiptV1;
+
+/* Appends prepared, normalized measured residuals (active group 3) for the
+ * most recently admitted slot, once per slot. Arrays are tightly packed at
+ * 3 XYZ, 48 SH, 4 quaternion, 3 linear scale and 1 opacity values per row.
+ * Output spans must be distinct and must not alias any input. A complete,
+ * settled append returns exactly splat_count UIDs. Failure leaves outputs
+ * unchanged. A failure during native work quarantines the session. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_append_measured_v1(
+    VkSplatSession *session, const VkSplatMeasuredAppendV1 *input,
+    uint64_t *uids, uint64_t uid_count, VkSplatMeasuredAppendReceiptV1 *out
 );
 
 #ifdef __cplusplus

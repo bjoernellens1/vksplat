@@ -289,18 +289,39 @@ void VulkanGSPipeline::fullBarrier() {
 }
 
 
-void VulkanGSPipeline::waitAppendFence() {
+void VulkanGSPipeline::waitAppendFence(bool checked) {
     if (!append_pending)
         return;
-    if (vkGetFenceStatus(device, append_fence) != VK_SUCCESS) {
+    const VkResult status = vkGetFenceStatus(device, append_fence);
+    if (checked && status != VK_SUCCESS && status != VK_NOT_READY)
+        throw std::runtime_error("Failed to query append fence");
+    if (status != VK_SUCCESS) {
         PerfTimer::work_counters.fence_waits_total++;
-        vkWaitForFences(device, 1, &append_fence, VK_TRUE, UINT64_MAX);
+        if (vkWaitForFences(device, 1, &append_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS && checked)
+            throw std::runtime_error("Failed to settle append fence");
     }
-    vkResetFences(device, 1, &append_fence);
+    if (vkResetFences(device, 1, &append_fence) != VK_SUCCESS && checked)
+        throw std::runtime_error("Failed to reset append fence");
     append_pending = false;
     for (auto& b : retired_buffers)
         destroyBuffer(b);
     retired_buffers.clear();
+}
+
+
+void VulkanGSPipeline::settleAppendRecording() {
+    if (!append_pending)
+        throw std::runtime_error("No submitted append to settle");
+    waitAppendFence(true);
+}
+
+
+bool VulkanGSPipeline::drainFailedSession() noexcept {
+    if (device == VK_NULL_HANDLE)
+        return true;
+    const auto retired = [](VkResult result) { return result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST; };
+    return retired(vkDeviceWaitIdle(device)) || retired(vkQueueWaitIdle(command_queue)) ||
+        (append_pending && retired(vkWaitForFences(device, 1, &append_fence, VK_TRUE, UINT64_MAX)));
 }
 
 
@@ -321,23 +342,24 @@ void VulkanGSPipeline::createHostStaging(size_t size, VkBuffer& buffer, VkDevice
     info.size = size;
     info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    if (vkCreateBuffer(device, &info, nullptr, &buffer) != VK_SUCCESS)
-        _THROW_ERROR("Failed to create host staging buffer");
+    checkInitialization(vkCreateBuffer(device, &info, nullptr, &buffer) == VK_SUCCESS,
+        "Failed to create host staging buffer");
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(device, buffer, &req);
     uint32_t type = findMemoryType(physical_device, req.memoryTypeBits,
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (type == UINT32_MAX)
-        _THROW_ERROR("Failed to find host staging memory type");
+    checkInitialization(type != UINT32_MAX, "Failed to find host staging memory type");
     VkMemoryAllocateInfo alloc_info = {};
     alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     alloc_info.allocationSize = req.size;
     alloc_info.memoryTypeIndex = type;
     if (vkAllocateMemory(device, &alloc_info, nullptr, &memory) != VK_SUCCESS)
         throw std::runtime_error("Failed to allocate host staging memory");
-    vkBindBufferMemory(device, buffer, memory, 0);
+    if (vkBindBufferMemory(device, buffer, memory, 0) != VK_SUCCESS && strict_initialization_)
+        throw std::runtime_error("Failed to bind host staging memory");
     void* ptr = nullptr;
-    vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &ptr);
+    if (vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &ptr) != VK_SUCCESS && strict_initialization_)
+        throw std::runtime_error("Failed to map host staging memory");
     mapped = static_cast<uint8_t*>(ptr);
 }
 
@@ -437,9 +459,10 @@ uint8_t* VulkanGSPipeline::beginAppendRecording(size_t staging_bytes) {
     VkCommandBufferBeginInfo begin_info = {};
     begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkResetCommandBuffer(append_cb, 0);
-    if (vkBeginCommandBuffer(append_cb, &begin_info) != VK_SUCCESS)
-        _THROW_ERROR("Failed to begin append command buffer");
+    if (vkResetCommandBuffer(append_cb, 0) != VK_SUCCESS && checksCommandBatchResults())
+        throw std::runtime_error("Failed to reset append command buffer");
+    checkInitialization(vkBeginCommandBuffer(append_cb, &begin_info) == VK_SUCCESS,
+        "Failed to begin append command buffer");
 
     // order after everything already submitted (training steps, earlier appends)
     VkMemoryBarrier barrier = {};
@@ -460,14 +483,13 @@ void VulkanGSPipeline::submitAppendRecording() {
     barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     vkCmdPipelineBarrier(append_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
         0, 1, &barrier, 0, nullptr, 0, nullptr);
-    if (vkEndCommandBuffer(append_cb) != VK_SUCCESS)
-        _THROW_ERROR("Failed to end append command buffer");
+    checkInitialization(vkEndCommandBuffer(append_cb) == VK_SUCCESS, "Failed to end append command buffer");
     VkSubmitInfo submit = {};
     submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &append_cb;
-    if (vkQueueSubmit(command_queue, 1, &submit, append_fence) != VK_SUCCESS)
-        _THROW_ERROR("Failed to submit append batch");
+    checkInitialization(vkQueueSubmit(command_queue, 1, &submit, append_fence) == VK_SUCCESS,
+        "Failed to submit append batch");
     countProbeSubmission();
     append_pending = true;
 }

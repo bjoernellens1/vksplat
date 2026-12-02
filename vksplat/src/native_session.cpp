@@ -6,17 +6,27 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <iterator>
 #include <limits>
 #include <memory>
 #include <new>
+#include <stdexcept>
+#include <vector>
 
 namespace {
 std::atomic_bool vulkan_session_active{false};
 
 constexpr uint32_t kMaxFrameDimension = 4096;
+constexpr uint64_t kMaxMeasuredAppendRows = 1u << 20;
+constexpr int32_t kMeasuredResidualGroup = 3;
+
+bool finite_values(const float* values, uint64_t length, uint64_t expected) {
+    return values != nullptr && reinterpret_cast<uintptr_t>(values) % alignof(float) == 0 &&
+        length == expected && std::all_of(values, values + expected, [](float x) { return std::isfinite(x); });
+}
 
 bool copy_finite_row_major(const glm::mat4& matrix, float (&output)[16]) {
     for (int r = 0; r < 4; ++r) {
@@ -66,6 +76,7 @@ struct VkSplatSession {
     enum class MapState { Empty, Seeded, Failed };
     MapState map_state = MapState::Empty;
     double last_frame_timestamp_s = -std::numeric_limits<double>::infinity();
+    uint64_t last_measured_append_slot = UINT64_MAX;
 
     ~VkSplatSession() {
         if (map) {
@@ -95,6 +106,10 @@ VkSplatSessionStatus vksplat_session_create(VkSplatSession **out) {
 }
 
 void vksplat_session_destroy(VkSplatSession *session) {
+    if (session && session->map_state == VkSplatSession::MapState::Failed && !session->trainer.drainFailedSession()) {
+        std::fputs("VkSplat quarantined a device whose driver could not confirm queue retirement.\n", stderr);
+        return;
+    }
     delete session;
 }
 
@@ -359,6 +374,83 @@ VkSplatSessionStatus vksplat_session_read_rgbd_v1(
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
     } catch (const std::runtime_error &) {
         session->map_state = VkSplatSession::MapState::Failed;
+        return VKSPLAT_SESSION_VULKAN_ERROR;
+    } catch (...) {
+        return VKSPLAT_SESSION_INTERNAL_ERROR;
+    }
+}
+
+VkSplatSessionStatus vksplat_session_append_measured_v1(
+    VkSplatSession *session, const VkSplatMeasuredAppendV1 *input,
+    uint64_t *uids, uint64_t uid_count, VkSplatMeasuredAppendReceiptV1 *out
+) {
+    if (!session || !input || !uids || !out || input->expected_generation == 0 ||
+        reinterpret_cast<uintptr_t>(uids) % alignof(uint64_t) != 0)
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    const uint64_t rows = input->splat_count;
+    if (rows == 0 || rows > kMaxMeasuredAppendRows || uid_count != rows ||
+        !finite_values(input->xyz_normalized, input->xyz_values, 3 * rows) ||
+        !finite_values(input->sh, input->sh_values, 48 * rows) ||
+        !finite_values(input->rotations_wxyz, input->rotation_values, 4 * rows) ||
+        !finite_values(input->scales_normalized, input->scale_values, 3 * rows) ||
+        !finite_values(input->opacity, input->opacity_values, rows))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    for (uint64_t i = 0; i < rows; ++i) {
+        const float* scale = input->scales_normalized + 3 * i;
+        const float* rotation = input->rotations_wxyz + 4 * i;
+        const float norm2 = rotation[0] * rotation[0] + rotation[1] * rotation[1] +
+            rotation[2] * rotation[2] + rotation[3] * rotation[3];
+        if (std::any_of(scale, scale + 3, [](float x) { return x <= 0.0f; }) ||
+            !std::isfinite(norm2) || norm2 < std::numeric_limits<float>::min() ||
+            input->opacity[i] < 0.0f || input->opacity[i] > 1.0f)
+            return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    }
+    if (session->map_state != VkSplatSession::MapState::Seeded)
+        return VKSPLAT_SESSION_BAD_STATE;
+    auto& trainer = session->trainer;
+    const uint64_t generation = trainer.get_map_generation();
+    if (input->expected_generation != generation)
+        return VKSPLAT_SESSION_STALE_GENERATION;
+    if (trainer.num_train() == 0 || input->train_slot != trainer.num_train() - 1 ||
+        input->train_slot == session->last_measured_append_slot)
+        return VKSPLAT_SESSION_BAD_STATE;
+
+    const size_t old_count = session->map->num_splats;
+    const auto& resident_uids = trainer.get_splat_uids();
+    const uint64_t next_uid = trainer.get_next_splat_uid();
+    if (old_count > UINT32_MAX - rows || next_uid > UINT64_MAX - rows || generation == UINT64_MAX ||
+        resident_uids.size() != old_count)
+        return VKSPLAT_SESSION_BAD_STATE;
+
+    try {
+        const auto prefix = resident_uids;
+        const std::vector<int32_t> group_ids(rows, kMeasuredResidualGroup);
+        session->map_state = VkSplatSession::MapState::Failed;
+        VulkanGSPipeline::SubmissionProbe submissions(trainer, true);
+        const size_t live_count = trainer.append_splats_preserving_optimizer(
+            *session->map, input->xyz_normalized, input->sh, input->rotations_wxyz,
+            input->scales_normalized, input->opacity, group_ids.data(), rows);
+        trainer.settleAppendRecording();
+        const uint64_t after = trainer.get_map_generation();
+        const auto& resident_groups = trainer.get_splat_group_ids();
+        if (live_count != old_count + rows || resident_uids.size() != live_count ||
+            resident_groups.size() != live_count || after != generation + 1 || submissions.count == 0 ||
+            !std::equal(prefix.begin(), prefix.end(), resident_uids.begin()) ||
+            !std::equal(group_ids.begin(), group_ids.end(), resident_groups.begin() + old_count))
+            return VKSPLAT_SESSION_INTERNAL_ERROR;
+        for (uint64_t i = 0; i < rows; ++i) {
+            if (resident_uids[old_count + i] != next_uid + i)
+                return VKSPLAT_SESSION_INTERNAL_ERROR;
+        }
+
+        std::copy_n(resident_uids.begin() + old_count, rows, uids);
+        *out = {input->train_slot, generation, after, live_count, submissions.count};
+        session->last_measured_append_slot = input->train_slot;
+        session->map_state = VkSplatSession::MapState::Seeded;
+        return VKSPLAT_SESSION_OK;
+    } catch (const std::bad_alloc &) {
+        return VKSPLAT_SESSION_OUT_OF_MEMORY;
+    } catch (const std::runtime_error &) {
         return VKSPLAT_SESSION_VULKAN_ERROR;
     } catch (...) {
         return VKSPLAT_SESSION_INTERNAL_ERROR;

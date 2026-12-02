@@ -62,6 +62,7 @@ public:
     // Returns the mapped staging pointer; the previous append is waited on only if still running.
     uint8_t* beginAppendRecording(size_t staging_bytes);
     void submitAppendRecording();
+    void settleAppendRecording();
     VkCommandBuffer appendCommandBuffer() const { return append_cb; }
     VkBuffer appendStagingBuffer() const { return append_stage.buffer; }
     // Asynchronous keyframe upload: copies `byte_size` bytes once into a persistent host-visible staging ring
@@ -97,6 +98,7 @@ public:
     };
     void endCommandBatch(bool use_fence = true);
     void waitIdle() { if (device != VK_NULL_HANDLE) vkDeviceWaitIdle(device); }
+    bool drainFailedSession() noexcept;
     bool checksCommandBatchResults() const noexcept {
         return strict_initialization_ || submission_capture_active_;
     }
@@ -251,7 +253,7 @@ protected:
     void waitUploadSlot(_UploadSlot& slot);
     void destroyUploadStage(_UploadSlot& slot);
     void createHostStaging(size_t size, VkBuffer& buffer, VkDeviceMemory& memory, uint8_t*& mapped);
-    void waitAppendFence();
+    void waitAppendFence(bool checked = false);
     void freeAppendStage();
     VkQueryPool timestamp_query_pool;
     VkQueryPool ago_timestamp_query_pool_ = VK_NULL_HANDLE;
