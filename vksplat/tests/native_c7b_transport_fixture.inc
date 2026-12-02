@@ -2,6 +2,10 @@
 #include "native_c7b_transport_fixture.h"
 
 namespace {
+#ifdef VKSPLAT_C7B_REGISTERED_SEED
+#include "native_c7b_registered_seed.inc"
+#endif
+
 constexpr size_t kC7bSeedRows = 16;
 constexpr size_t kC7bPriorRows = 39;
 constexpr size_t kC7bFixtureRows = kC7bSeedRows + kC7bPriorRows + 1;
@@ -38,16 +42,30 @@ bool hasSequentialUids(const VulkanGSTraining& training, size_t count) {
 }
 
 template<size_t Count>
-void appendC7bFixtureRows(VulkanGSTraining& training, int32_t group, float opacity) {
-    std::array<float, 3 * Count> xyz{};
-    std::array<float, 48 * Count> sh{};
-    std::array<float, 4 * Count> rotations{};
+void appendC7bFixtureRows(VulkanGSTraining& training, int32_t group, [[maybe_unused]] float opacity) {
     std::array<float, 3 * Count> scales;
     std::array<float, Count> opacities;
     std::array<int32_t, Count> groups;
+    groups.fill(group);
+#ifdef VKSPLAT_C7B_REGISTERED_SEED
+    const size_t first_row = Count == kC7bPriorRows ? kC7bSeedRows : kC7bFixtureRows - 1;
+    const auto* xyz_rows = kRegisteredXyz.data() + 3 * first_row;
+    const auto* sh_rows = kRegisteredSh.data() + 48 * first_row;
+    const auto* rotation_rows = kRegisteredRotations.data() + 4 * first_row;
+    for (size_t row = 0; row < Count; ++row) {
+        const auto* packed = kRegisteredScalesOpacity.data() + 4 * (first_row + row);
+        std::copy_n(packed, 3, scales.data() + 3 * row);
+        opacities[row] = packed[3];
+    }
+#else
+    std::array<float, 3 * Count> xyz{};
+    std::array<float, 48 * Count> sh{};
+    std::array<float, 4 * Count> rotations{};
+    const auto* xyz_rows = xyz.data();
+    const auto* sh_rows = sh.data();
+    const auto* rotation_rows = rotations.data();
     scales.fill(0.06f);
     opacities.fill(opacity);
-    groups.fill(group);
     for (size_t row = 0; row < Count; ++row) {
         // Deterministic transport geometry. The real admitted geometry stays in the causal comparator.
         xyz[3 * row] = 0.1f * static_cast<float>(row % 13);
@@ -55,8 +73,9 @@ void appendC7bFixtureRows(VulkanGSTraining& training, int32_t group, float opaci
         xyz[3 * row + 2] = 0.2f * static_cast<float>(row / 13);
         rotations[4 * row] = 1.0f;
     }
+#endif
     auto& trainer = training.trainer;
-    trainer.append_splats_preserving_optimizer(training.buffers, xyz.data(), sh.data(), rotations.data(),
+    trainer.append_splats_preserving_optimizer(training.buffers, xyz_rows, sh_rows, rotation_rows,
         scales.data(), opacities.data(), groups.data(), Count);
     trainer.settleAppendRecording();
 }
@@ -76,6 +95,29 @@ C7bWritableState readC7bWritableState(VulkanGSTraining& training) {
     return state;
 }
 
+#ifdef VKSPLAT_C7B_REGISTERED_SEED
+bool hasRegisteredGeometry(VulkanGSTraining& training, const C7bWritableState& state) {
+    auto xyz = std::array<float, kRegisteredXyz.size()>{};
+    auto rotations = std::array<float, kRegisteredRotations.size()>{};
+    Buffer<float> sh;
+    sh.resize(48 * _CEIL_ROUND(kC7bFixtureRows, SH_REORDER_SIZE));
+    const auto& map = training.buffers;
+    const auto read = [&](auto& snapshot, const auto& buffer) {
+        training.trainer.downloadDeviceSlice(buffer.deviceBuffer, 0, snapshot.data(),
+            snapshot.size() * sizeof(float), kC7bReadSource);
+    };
+    read(xyz, map.xyz_ws);
+    read(sh, map.sh_coeffs);
+    read(rotations, map.rotations);
+    map.undoReorderSH(sh, kC7bFixtureRows);
+    return std::memcmp(xyz.data(), kRegisteredXyz.data(), sizeof(xyz)) == 0 &&
+        std::memcmp(sh.data(), kRegisteredSh.data(), kRegisteredSh.size() * sizeof(float)) == 0 &&
+        std::memcmp(rotations.data(), kRegisteredRotations.data(), sizeof(rotations)) == 0 &&
+        std::memcmp(state.scales_opacity.data(), kRegisteredScalesOpacity.data(),
+            sizeof(state.scales_opacity)) == 0;
+}
+#endif
+
 bool readC7bFixtureGroups(VulkanGSTraining& training) {
     std::array<int32_t, kC7bFixtureRows> groups{};
     uint32_t prior_state = 0;
@@ -84,6 +126,10 @@ bool readC7bFixtureGroups(VulkanGSTraining& training) {
         groups.data(), sizeof(groups), kC7bReadSource);
     training.trainer.downloadDeviceSlice(map.group_state.deviceBuffer, kC7bPriorGroup * sizeof(prior_state),
         &prior_state, sizeof(prior_state), kC7bReadSource);
+#ifdef VKSPLAT_C7B_REGISTERED_SEED
+    if (!std::all_of(groups.begin(), groups.begin() + kC7bSeedRows, [](int32_t group) { return group == -1; }))
+        return false;
+#endif
     return prior_state == 1 && groups.back() == kMeasuredResidualGroup &&
         std::all_of(groups.begin() + kC7bSeedRows, groups.end() - 1,
                     [](int32_t group) { return group == kC7bPriorGroup; });
@@ -117,6 +163,10 @@ VkSplatSessionStatus vksplat_session_seed_c7b_transport_fixture_v1(
         if (c7bFloatBits(state.scales_opacity[kC7bTargetRow][3]) != c7bFloatBits(kC7bOpacity) ||
             state.adam[kC7bTargetRow][3] != 0.0f || state.adam[kC7bTargetRow][7] != 0.0f)
             return VKSPLAT_SESSION_INTERNAL_ERROR;
+#ifdef VKSPLAT_C7B_REGISTERED_SEED
+        if (!hasRegisteredGeometry(training, state))
+            return VKSPLAT_SESSION_INTERNAL_ERROR;
+#endif
 
         // This fixture grants one row from the recorded C7b UID partition, never the group.
         session->c7b_fixture_state = FixtureState::Authorized;

@@ -4,6 +4,15 @@ project(VkSplat)
 option(VKSPLAT_BUILD_PYTHON "Build the existing Python extension" ON)
 option(VKSPLAT_BUILD_NATIVE_ABI "Build the standalone native session ABI" OFF)
 option(VKSPLAT_BUILD_C7B_TRANSPORT_FIXTURE "Build the uninstalled C7b transport fixture" OFF)
+set(VKSPLAT_C7B_REGISTERED_CHECKPOINT "" CACHE FILEPATH "Pinned C7b pre-edit NPZ for the uninstalled fixture")
+set(VKSPLAT_C7B_REGISTERED_RECEIPT "" CACHE FILEPATH "Pinned C7b typed receipt for the uninstalled fixture")
+
+if(VKSPLAT_C7B_REGISTERED_CHECKPOINT OR VKSPLAT_C7B_REGISTERED_RECEIPT)
+    if(NOT VKSPLAT_BUILD_NATIVE_ABI OR NOT VKSPLAT_BUILD_C7B_TRANSPORT_FIXTURE OR
+        NOT EXISTS "${VKSPLAT_C7B_REGISTERED_CHECKPOINT}" OR NOT EXISTS "${VKSPLAT_C7B_REGISTERED_RECEIPT}")
+        message(FATAL_ERROR "Registered C7b mode requires the uninstalled native fixture, checkpoint, and receipt")
+    endif()
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -178,10 +187,29 @@ if(VKSPLAT_BUILD_NATIVE_ABI)
             CXX_VISIBILITY_PRESET hidden
             VISIBILITY_INLINES_HIDDEN TRUE
         )
+        if(VKSPLAT_C7B_REGISTERED_CHECKPOINT)
+            find_package(Python3 REQUIRED COMPONENTS Interpreter)
+            set(c7b_seed_dir "${CMAKE_CURRENT_BINARY_DIR}/c7b_registered_seed")
+            add_custom_target(vksplat_c7b_registered_seed
+                COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/generate_native_c7b_registered_seed.py"
+                    "${VKSPLAT_C7B_REGISTERED_CHECKPOINT}" "${VKSPLAT_C7B_REGISTERED_RECEIPT}"
+                    "${c7b_seed_dir}/native_c7b_registered_seed.inc"
+                BYPRODUCTS "${c7b_seed_dir}/native_c7b_registered_seed.inc"
+                VERBATIM
+            )
+            add_dependencies(vksplat_c7b_transport_fixture vksplat_c7b_registered_seed)
+            target_include_directories(vksplat_c7b_transport_fixture PRIVATE "${c7b_seed_dir}")
+            target_compile_definitions(vksplat_c7b_transport_fixture PRIVATE VKSPLAT_C7B_REGISTERED_SEED)
+        endif()
     endif()
 
     include(CTest)
     if(BUILD_TESTING)
+        if(VKSPLAT_C7B_REGISTERED_CHECKPOINT)
+            add_test(NAME native_c7b_registered_seed_cpu
+                COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_c7b_registered_seed.py"
+                    "${VKSPLAT_C7B_REGISTERED_CHECKPOINT}" "${VKSPLAT_C7B_REGISTERED_RECEIPT}")
+        endif()
         add_library(test_native_training_owner OBJECT tests/test_native_training_owner.cpp)
         target_include_directories(test_native_training_owner PRIVATE src)
         target_compile_definitions(test_native_training_owner PRIVATE ${VKSPLAT_PLATFORM})
