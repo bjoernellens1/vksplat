@@ -1,0 +1,88 @@
+{
+  "abi_version": 1,
+  "baseline_binding_count": 200,
+  "binary_sha256": {
+    "cpython": "2bcb004cd25e5f33920523340b6ae26ac1bbe394c2a8a4f8df67e7e9707cdd7f",
+    "native": "79780a9bb762a6fc47eaf38524885fd8ac685fba114c87ff1b9ec9afc6fa2c7a"
+  },
+  "build_wall_seconds": 43.31,
+  "candidate_binding_count": 213,
+  "cpython_parent": "e6bd79b5e1bd40f3982222544d3771a2c7e22d48",
+  "ctest": {
+    "failed": 0,
+    "passed": 16,
+    "profile": "no ICD"
+  },
+  "evidence_type": "host_abi_and_contract",
+  "first_device_check": {
+    "reason": "Exclusive-use guard found running workloads after W31 ended. No device test was started.",
+    "status": "NOT_RUN"
+  },
+  "linked_cpython_rust_ago_archive_sha256": "9b98d60b04429aa408ba6bdde2c047695ba568d3a38abfcc260d7492354d8088",
+  "native_parent": "86b180a9e0eee1ccf271cbfecffaeadd06678b94",
+  "native_python_linkage": false,
+  "python_mask_alignment": {
+    "failed": 0,
+    "passed": 1
+  },
+  "qualification_status": "HOST_CONTRACT_PASS_DEVICE_PENDING",
+  "raw_log_sha256": {
+    "build.log": "8f60ef5386214c288521a2ca0e0c2d0c55cadb0d57c74c128fc9dd832607d819",
+    "c-candidate.exports": "5415a1d573bb4cb3b1f7b27d3a8b5e27c3f79382395fcca7631b7adf6c8bb60f",
+    "configure.log": "0fe78846b9d82539e03f684d34dbec68e218edbb7ea51d43453067bb41a04d31",
+    "ctest.log": "34863b605a30416a15f3710d3377785d890b0cfcdd0e85d195e389acbc362e81",
+    "python-host-tests.log": "99a24796443a1d07f66a424f8116a06a2079063af758e7d3c87801c191ad2ecd",
+    "radeon-combined-01/gpu-before.json": "b378a4388a334b93dfd687c482a3e7e7ab83a8708aaeb25831f50bacfd1faf0b"
+  },
+  "required_signatures": {
+    "apply_checked_geometry_transaction": "apply_checked_geometry_transaction(self: vksplat.VkSplat, map_generation: typing.SupportsInt | typing.SupportsIndex, optimizer_cursor: typing.SupportsInt | typing.SupportsIndex, uids: numpy.typing.NDArray[numpy.uint64], expected_group_ids: typing.Annotated[numpy.typing.ArrayLike, numpy.int32], expected_splat_states: numpy.typing.NDArray[numpy.uint32], expected_param_masks: numpy.typing.NDArray[numpy.uint32], xyz: typing.Annotated[numpy.typing.ArrayLike, numpy.float32], rotations: typing.Annotated[numpy.typing.ArrayLike, numpy.float32], *, before_publish: object) -> dict",
+    "get_work_elimination_receipt": "get_work_elimination_receipt(self: vksplat.VkSplat) -> dict",
+    "read_checked_geometry_permissions": "read_checked_geometry_permissions(self: vksplat.VkSplat, uids: numpy.typing.NDArray[numpy.uint64]) -> dict",
+    "remove_uids": "remove_uids(self: vksplat.VkSplat, uids: typing.Annotated[numpy.typing.ArrayLike, numpy.uint64], protected_prefix_count: typing.SupportsInt | typing.SupportsIndex = 0) -> dict",
+    "set_per_gaussian_param_masks": "set_per_gaussian_param_masks(self: vksplat.VkSplat, masks: typing.Annotated[numpy.typing.ArrayLike, numpy.uint32], sync_active_indices: bool = False) -> None"
+  },
+  "retained_c_exports": [
+    "vksplat_session_abi_version",
+    "vksplat_session_admit_rgbd_u16_v1",
+    "vksplat_session_admit_rgbd_v1",
+    "vksplat_session_append_measured_v1",
+    "vksplat_session_append_speculative_zero_step_v1",
+    "vksplat_session_apply_c7b_v1",
+    "vksplat_session_bootstrap_colmap_v1",
+    "vksplat_session_checkpoint_info_v1",
+    "vksplat_session_create",
+    "vksplat_session_create_vulkan_v1",
+    "vksplat_session_destroy",
+    "vksplat_session_get_device_info_v1",
+    "vksplat_session_get_live_slots_v1",
+    "vksplat_session_get_map_generation",
+    "vksplat_session_mute_bootstrap_v1",
+    "vksplat_session_optimize_measured_v1",
+    "vksplat_session_optimize_train_slot_depth_v1",
+    "vksplat_session_optimize_train_slot_v1",
+    "vksplat_session_ordered_depth_shader_name_v1",
+    "vksplat_session_packed_checkpoint_info_v1",
+    "vksplat_session_read_adam_at_cursor_v1",
+    "vksplat_session_read_c7b_opacity_v1",
+    "vksplat_session_read_measured_adam_v1",
+    "vksplat_session_read_measured_map_v1",
+    "vksplat_session_read_rgbd_u16_v1",
+    "vksplat_session_read_rgbd_v1",
+    "vksplat_session_read_speculative_adam_at_boundary_v1",
+    "vksplat_session_render_calibrated_camera_v1",
+    "vksplat_session_render_measured_v1",
+    "vksplat_session_restore_checkpoint_v2",
+    "vksplat_session_restore_checkpoint_v3",
+    "vksplat_session_restore_packed_checkpoint_v1",
+    "vksplat_session_set_mode1_protected_groups_v1",
+    "vksplat_session_shader_name_v1",
+    "vksplat_session_validate_checkpoint_v1",
+    "vksplat_session_validate_packed_checkpoint_v1",
+    "vksplat_session_write_checkpoint_v1",
+    "vksplat_session_write_packed_checkpoint_v1"
+  ],
+  "run_id": "r3-combined-predictive-provider-host",
+  "shader_manifest_sha256": "7293eb765f480a8e5461593b6013719c1e7ba1ecf5fb6a7ce2813f4c72e092f4",
+  "source_commit": "6081d033be9828eaf73132ce1220a897ad105e95",
+  "tested_tree": "83b640856edbd62c3b55ade7e13f209c1f6550e1"
+}
