@@ -568,8 +568,11 @@ public:
         float fy,
         float cx,
         float cy,
-        const float* c2w_world_row_major
+        const float* c2w_world_row_major,
+        const float* depth_m = nullptr
     );
+    void read_train_rgbd(size_t slot, uint8_t* rgba, size_t rgba_bytes,
+                         float* depth_weight, size_t depth_weight_values);
     size_t append_val_image_from_memory(
         const std::string& image_name,
         const uint8_t* rgba_pixels,
@@ -786,6 +789,8 @@ public:
     );
 
 private:
+    void upload_train_depth(DatasetImage& image, const float* depth_m,
+                            const float* weight_map, int h, int w);
     std::default_random_engine rng;
 
     std::vector<DatasetImage> dataset_train;

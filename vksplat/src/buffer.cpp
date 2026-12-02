@@ -752,18 +752,22 @@ void VulkanGSPipeline::downloadDeviceSlice(
     const _VulkanBuffer& deviceBuffer,
     size_t src_byte_offset,
     void* dst_data,
-    size_t byte_size
+    size_t byte_size,
+    bool after_transfer_write
 ) {
     if (byte_size == 0)
         return;
-    if (deviceBuffer.buffer == VK_NULL_HANDLE || src_byte_offset + byte_size > deviceBuffer.size)
-        _THROW_ERROR("downloadDeviceSlice out of bounds");
+    checkInitialization(deviceBuffer.buffer != VK_NULL_HANDLE && src_byte_offset <= deviceBuffer.size &&
+                        byte_size <= deviceBuffer.size - src_byte_offset,
+                        "downloadDeviceSlice out of bounds");
 
     allocStagingBuffer(byte_size);
     std::lock_guard<std::mutex> lock(stager.mutex);
 
     {
         DEVICE_GUARD;
+        if (after_transfer_write)
+            bufferMemoryBarrier({{deviceBuffer, TRANSFER_WRITE}}, TRANSFER_READ);
         VkBufferCopy copy_region = {};
         copy_region.srcOffset = src_byte_offset;
         copy_region.dstOffset = 0;
@@ -771,8 +775,9 @@ void VulkanGSPipeline::downloadDeviceSlice(
         vkCmdCopyBuffer(command_buffer, deviceBuffer.buffer, stager.buffer, 1, &copy_region);
     }
     HOST_GUARD;
-    void* temp;
-    vkMapMemory(device, stager.memory, 0, byte_size, 0, &temp);
+    void* temp = nullptr;
+    checkInitialization(vkMapMemory(device, stager.memory, 0, byte_size, 0, &temp) == VK_SUCCESS && temp,
+                        "Failed to map staging buffer for readback");
     memcpy(dst_data, temp, byte_size);
     vkUnmapMemory(device, stager.memory);
 }

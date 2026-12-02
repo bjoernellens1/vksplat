@@ -1,0 +1,74 @@
+#include "vksplat_session.h"
+
+#include <math.h>
+#include <stdio.h>
+
+#define CHECK(condition) do { \
+    if (!(condition)) { fprintf(stderr, "Failed: %s\n", #condition); return 1; } \
+} while (0)
+
+int main(void) {
+    uint8_t rgba[16] = {0};
+    float depth[4] = {1, 0, NAN, 2};
+    const char name[] = "first-admitted";
+    const VkSplatRgbdFrameV1 valid = {
+        .source_id = name,
+        .source_id_bytes = sizeof(name) - 1,
+        .timestamp_s = 1,
+        .expected_generation = 2,
+        .expected_train_slot = 0,
+        .width = 2,
+        .height = 2,
+        .fx = 2.5f,
+        .fy = 2.5f,
+        .cx = 1,
+        .cy = 1,
+        .c2w_row_major = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1},
+        .rgba = rgba,
+        .rgba_bytes = sizeof(rgba),
+        .depth_m = depth,
+        .depth_values = sizeof(depth) / sizeof(*depth),
+    };
+    VkSplatSession *session = NULL;
+    CHECK(vksplat_session_create(&session) == VKSPLAT_SESSION_OK);
+    VkSplatRgbdReceiptV1 out = {.map_generation_after = 99, .train_slot = 99};
+    CHECK(vksplat_session_admit_rgbd_v1(NULL, &valid, &out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_admit_rgbd_v1(session, NULL, &out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_admit_rgbd_v1(session, &valid, NULL) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_admit_rgbd_v1(session, &valid, &out) == VKSPLAT_SESSION_BAD_STATE);
+    CHECK(out.map_generation_after == 99 && out.train_slot == 99);
+
+    VkSplatRgbdFrameV1 invalid = valid;
+    invalid.timestamp_s = NAN;
+    CHECK(vksplat_session_admit_rgbd_v1(session, &invalid, &out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    invalid = valid;
+    invalid.timestamp_s = -1;
+    CHECK(vksplat_session_admit_rgbd_v1(session, &invalid, &out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    invalid = valid;
+    invalid.source_id_bytes = sizeof(name);
+    CHECK(vksplat_session_admit_rgbd_v1(session, &invalid, &out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    invalid = valid;
+    invalid.width = UINT32_MAX;
+    CHECK(vksplat_session_admit_rgbd_v1(session, &invalid, &out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    invalid = valid;
+    invalid.depth_values = 3;
+    CHECK(vksplat_session_admit_rgbd_v1(session, &invalid, &out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    invalid = valid;
+    invalid.rgba_bytes = 15;
+    CHECK(vksplat_session_admit_rgbd_v1(session, &invalid, &out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    invalid = valid;
+    invalid.fx = 0;
+    CHECK(vksplat_session_admit_rgbd_v1(session, &invalid, &out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    invalid = valid;
+    invalid.c2w_row_major[0] = 0;
+    CHECK(vksplat_session_admit_rgbd_v1(session, &invalid, &out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    invalid = valid;
+    invalid.c2w_row_major[15] = 0;
+    CHECK(vksplat_session_admit_rgbd_v1(session, &invalid, &out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(out.map_generation_after == 99 && out.train_slot == 99);
+    float packed[8] = {42};
+    CHECK(vksplat_session_read_rgbd_v1(session, 2, 0, rgba, sizeof(rgba), packed, 8) == VKSPLAT_SESSION_BAD_STATE);
+    CHECK(packed[0] == 42);
+    vksplat_session_destroy(session);
+    return 0;
+}

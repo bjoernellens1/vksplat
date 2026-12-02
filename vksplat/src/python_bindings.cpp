@@ -2632,6 +2632,25 @@ public:
             trainer.copyFromDevice(im.buffer);  // async uploads keep no host copy
         return buffer_to_array<uint8_t, uint8_t, false>(im.buffer, im.camera.w, 4);
     }
+    py::dict read_train_rgbd_v1(size_t slot) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        if (slot >= trainer.num_train())
+            throw std::invalid_argument("RGB-D readback slot is not present");
+        const auto& camera = trainer.get_train_image(slot).camera;
+        py::array_t<uint8_t> rgba({camera.h, camera.w, 4});
+        py::array_t<float> depth_weight({camera.h, camera.w, 2});
+        py::array_t<float> view({4, 4});
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c)
+                view.mutable_data()[4 * r + c] = camera.world_view_transform[c][r];
+        trainer.read_train_rgbd(slot, rgba.mutable_data(), rgba.size(), depth_weight.mutable_data(), depth_weight.size());
+        py::dict result;
+        result["rgba"] = rgba;
+        result["depth_weight"] = depth_weight;
+        result["world_to_camera_normalized"] = view;
+        return result;
+    }
+
     py::array_t<uint8_t> get_val_image(size_t &idx) {
         auto& im = trainer.get_val_image(idx);
         if (im.buffer.empty() && im.buffer.deviceBuffer.buffer != VK_NULL_HANDLE)
@@ -4843,6 +4862,8 @@ PYBIND11_MODULE(vksplat, m) {
         .def("get_train_image_path", &VkSplat::get_train_image_path)
         .def("get_val_image_path", &VkSplat::get_val_image_path)
         .def("get_train_image", &VkSplat::get_train_image)
+        .def("_read_train_rgbd_v1", &VkSplat::read_train_rgbd_v1,
+             "Diagnostic readback of registered RGBA and FP32 depth/weight device buffers", py::arg("slot"))
         .def("get_val_image", &VkSplat::get_val_image)
         .def("set_uniforms", &VkSplat::set_uniforms, "Set trainer uniforms (image/camera info)",
              py::arg("active_sh"), py::arg("world_view_transform"),

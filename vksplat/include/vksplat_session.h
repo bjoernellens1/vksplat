@@ -118,6 +118,52 @@ VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_bootstrap_colmap_v1(
     VkSplatColmapBootstrapReceiptV1 *out
 );
 
+typedef struct VkSplatRgbdFrameV1 {
+    const char *source_id;
+    uint32_t source_id_bytes;
+    double timestamp_s;
+    uint64_t expected_generation;
+    uint64_t expected_train_slot;
+    uint32_t width;
+    uint32_t height;
+    float fx, fy, cx, cy;
+    float c2w_row_major[16];
+    const uint8_t *rgba;
+    uint64_t rgba_bytes;
+    const float *depth_m;
+    uint64_t depth_values;
+} VkSplatRgbdFrameV1;
+
+typedef struct VkSplatRgbdReceiptV1 {
+    double timestamp_s;
+    uint64_t map_generation_before;
+    uint64_t map_generation_after;
+    uint64_t train_slot;
+    uint64_t train_slots;
+    uint64_t settled_copy_submissions;
+    uint64_t rgba_bytes;
+    uint64_t depth_weight_bytes;
+    float world_to_camera_normalized_row_major[16];
+} VkSplatRgbdReceiptV1;
+
+/* Appends one owned, calibrated frame to a seeded session. Both arrays are
+ * tight and share the registered grid: uint8 RGBA and FP32 metres. Invalid
+ * depth samples have zero weight as in set_train_depth. The source identifier
+ * length excludes NUL. The caller retains inputs for the duration of the call.
+ * Success requires both synchronous copies to settle. Failure leaves out
+ * unchanged. A failure during native work quarantines the session. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_admit_rgbd_v1(
+    VkSplatSession *session, const VkSplatRgbdFrameV1 *input, VkSplatRgbdReceiptV1 *out
+);
+
+/* Diagnostic readback from a settled slot. Returns tight RGBA8 and
+ * interleaved FP32 (metres, weight) from the renderer's device buffers.
+ * On failure, both destination spans are unchanged. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_read_rgbd_v1(
+    VkSplatSession *session, uint64_t expected_generation, uint64_t slot,
+    uint8_t *rgba, uint64_t rgba_bytes, float *depth_weight, uint64_t depth_weight_values
+);
+
 #ifdef __cplusplus
 }
 #endif

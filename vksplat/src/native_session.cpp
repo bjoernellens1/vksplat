@@ -9,11 +9,38 @@
 #include <cstring>
 #include <filesystem>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <new>
 
 namespace {
 std::atomic_bool vulkan_session_active{false};
+
+constexpr uint32_t kMaxFrameDimension = 4096;
+
+bool copy_finite_row_major(const glm::mat4& matrix, float (&output)[16]) {
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            if (!std::isfinite(matrix[c][r]))
+                return false;
+            output[4 * r + c] = matrix[c][r];
+        }
+    }
+    return true;
+}
+
+bool valid_frame_calibration(const VkSplatRgbdFrameV1& frame) {
+    if (!std::isfinite(frame.fx) || frame.fx <= 0.0f || !std::isfinite(frame.fy) || frame.fy <= 0.0f ||
+        !std::isfinite(frame.cx) || !std::isfinite(frame.cy))
+        return false;
+    const float* m = frame.c2w_row_major;
+    if (!std::all_of(m, m + 16, [](float x) { return std::isfinite(x); }) ||
+        m[12] != 0.0f || m[13] != 0.0f || m[14] != 0.0f || m[15] != 1.0f)
+        return false;
+    const double determinant = glm::determinant(glm::dmat3(
+        m[0], m[4], m[8], m[1], m[5], m[9], m[2], m[6], m[10]));
+    return std::isfinite(determinant) && determinant > 1e-6;
+}
 
 struct VulkanSessionLease {
     bool active = false;
@@ -38,6 +65,7 @@ struct VkSplatSession {
     std::unique_ptr<VulkanGSPipelineBuffers> map;
     enum class MapState { Empty, Seeded, Failed };
     MapState map_state = MapState::Empty;
+    double last_frame_timestamp_s = -std::numeric_limits<double>::infinity();
 
     ~VkSplatSession() {
         if (map) {
@@ -217,14 +245,8 @@ VkSplatSessionStatus vksplat_session_bootstrap_colmap_v1(
         receipt.seed_splats = static_cast<uint32_t>(uids.size());
         receipt.train_slots = static_cast<uint32_t>(train_slots);
         receipt.validation_slots = static_cast<uint32_t>(validation_slots);
-        const auto transform = session->trainer.get_dataparser_transform();
-        for (int r = 0; r < 4; ++r) {
-            for (int c = 0; c < 4; ++c) {
-                if (!std::isfinite(transform[c][r]))
-                    return VKSPLAT_SESSION_INTERNAL_ERROR;
-                receipt.world_to_normalized_row_major[4 * r + c] = transform[c][r];
-            }
-        }
+        if (!copy_finite_row_major(session->trainer.get_dataparser_transform(), receipt.world_to_normalized_row_major))
+            return VKSPLAT_SESSION_INTERNAL_ERROR;
         session->map_state = VkSplatSession::MapState::Seeded;
         *out = receipt;
         return VKSPLAT_SESSION_OK;
@@ -234,6 +256,110 @@ VkSplatSessionStatus vksplat_session_bootstrap_colmap_v1(
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
     } catch (const std::runtime_error &) {
         return VKSPLAT_SESSION_BOOTSTRAP_ERROR;
+    } catch (...) {
+        return VKSPLAT_SESSION_INTERNAL_ERROR;
+    }
+}
+
+VkSplatSessionStatus vksplat_session_admit_rgbd_v1(
+    VkSplatSession *session, const VkSplatRgbdFrameV1 *input, VkSplatRgbdReceiptV1 *out
+) {
+    if (!session || !input || !out || !input->source_id || !input->rgba || !input->depth_m ||
+        input->source_id_bytes == 0 || input->source_id_bytes > 255 ||
+        std::memchr(input->source_id, '\0', input->source_id_bytes) ||
+        !std::isfinite(input->timestamp_s) || input->timestamp_s < 0.0 || input->expected_generation == 0 ||
+        input->width == 0 || input->height == 0 || input->width > kMaxFrameDimension || input->height > kMaxFrameDimension ||
+        reinterpret_cast<uintptr_t>(input->depth_m) % alignof(float) != 0 || !valid_frame_calibration(*input))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    const size_t pixels = static_cast<size_t>(input->width) * input->height;
+    if (input->rgba_bytes != 4 * pixels || input->depth_values != pixels)
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    if (session->map_state != VkSplatSession::MapState::Seeded)
+        return VKSPLAT_SESSION_BAD_STATE;
+    auto& trainer = session->trainer;
+    const uint64_t generation = trainer.get_map_generation();
+    if (input->expected_generation != generation)
+        return VKSPLAT_SESSION_STALE_GENERATION;
+    if (input->expected_train_slot != trainer.num_train())
+        return VKSPLAT_SESSION_BAD_STATE;
+    if (input->timestamp_s <= session->last_frame_timestamp_s)
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+
+    try {
+        const std::string source(input->source_id, input->source_id_bytes);
+        session->map_state = VkSplatSession::MapState::Failed;
+        trainer.async_frame_upload = false;
+        VulkanGSPipeline::SubmissionProbe submissions(trainer, true);
+        const uint64_t waits_before = PerfTimer::work_counters.fence_waits_total;
+        const size_t slot = trainer.append_train_image_from_memory(
+            source, input->rgba, input->height, input->width, input->fx, input->fy, input->cx, input->cy,
+            input->c2w_row_major, input->depth_m);
+        const auto generation_after = trainer.get_map_generation();
+        if (generation_after != generation || slot != input->expected_train_slot || trainer.num_train() != slot + 1)
+            return VKSPLAT_SESSION_INTERNAL_ERROR;
+        const auto& image = trainer.get_train_image(slot);
+        if (!image.has_depth || image.depth_format != 0 || image.buffer.deviceBuffer.size != input->rgba_bytes ||
+            image.depth_weight.deviceSize() != 2 * pixels || submissions.count != 2 ||
+            PerfTimer::work_counters.fence_waits_total - waits_before != submissions.count)
+            return VKSPLAT_SESSION_INTERNAL_ERROR;
+
+        VkSplatRgbdReceiptV1 receipt{};
+        receipt.timestamp_s = input->timestamp_s;
+        receipt.map_generation_before = generation;
+        receipt.map_generation_after = generation_after;
+        receipt.train_slot = slot;
+        receipt.train_slots = trainer.num_train();
+        receipt.settled_copy_submissions = submissions.count;
+        receipt.rgba_bytes = image.buffer.deviceBuffer.size;
+        receipt.depth_weight_bytes = image.depth_weight.deviceBuffer.size;
+        if (!copy_finite_row_major(image.camera.world_view_transform, receipt.world_to_camera_normalized_row_major))
+            return VKSPLAT_SESSION_INTERNAL_ERROR;
+        session->last_frame_timestamp_s = input->timestamp_s;
+        session->map_state = VkSplatSession::MapState::Seeded;
+        *out = receipt;
+        return VKSPLAT_SESSION_OK;
+    } catch (const std::bad_alloc &) {
+        return VKSPLAT_SESSION_OUT_OF_MEMORY;
+    } catch (const std::runtime_error &) {
+        return VKSPLAT_SESSION_VULKAN_ERROR;
+    } catch (...) {
+        return VKSPLAT_SESSION_INTERNAL_ERROR;
+    }
+}
+
+VkSplatSessionStatus vksplat_session_read_rgbd_v1(
+    VkSplatSession *session, uint64_t generation, uint64_t slot,
+    uint8_t *rgba, uint64_t rgba_bytes, float *depth_weight, uint64_t depth_weight_values
+) {
+    if (!session || !rgba || !depth_weight || generation == 0 ||
+        reinterpret_cast<uintptr_t>(depth_weight) % alignof(float) != 0)
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    if (session->map_state != VkSplatSession::MapState::Seeded)
+        return VKSPLAT_SESSION_BAD_STATE;
+    auto& trainer = session->trainer;
+    if (generation != trainer.get_map_generation())
+        return VKSPLAT_SESSION_STALE_GENERATION;
+    if (slot >= trainer.num_train())
+        return VKSPLAT_SESSION_BAD_STATE;
+    const auto& image = trainer.get_train_image(slot);
+    const size_t pixels = static_cast<size_t>(image.camera.w) * image.camera.h;
+    if (rgba_bytes != 4 * pixels || depth_weight_values != 2 * pixels)
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+
+    try {
+        std::vector<uint8_t> rgb_snapshot(rgba_bytes);
+        std::vector<float> depth_snapshot(depth_weight_values);
+        trainer.read_train_rgbd(slot, rgb_snapshot.data(), rgb_snapshot.size(), depth_snapshot.data(), depth_snapshot.size());
+        std::memcpy(rgba, rgb_snapshot.data(), rgba_bytes);
+        std::memcpy(depth_weight, depth_snapshot.data(), depth_weight_values * sizeof(float));
+        return VKSPLAT_SESSION_OK;
+    } catch (const std::bad_alloc &) {
+        return VKSPLAT_SESSION_OUT_OF_MEMORY;
+    } catch (const std::invalid_argument &) {
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    } catch (const std::runtime_error &) {
+        session->map_state = VkSplatSession::MapState::Failed;
+        return VKSPLAT_SESSION_VULKAN_ERROR;
     } catch (...) {
         return VKSPLAT_SESSION_INTERNAL_ERROR;
     }

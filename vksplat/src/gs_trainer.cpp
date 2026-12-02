@@ -2898,7 +2898,12 @@ void VulkanGSTrainer::set_train_depth(
     if (h <= 0 || w <= 0) {
         throw std::invalid_argument("set_train_depth: depth_m dimensions must be positive");
     }
-    auto& img = dataset_train[frame_idx];
+    upload_train_depth(dataset_train[frame_idx], depth_m, weight_map, h, w);
+}
+
+void VulkanGSTrainer::upload_train_depth(
+    DatasetImage& img, const float* depth_m, const float* weight_map, int h, int w
+) {
     const size_t n_pix = static_cast<size_t>(h) * static_cast<size_t>(w);
     std::vector<float> packed(2 * n_pix);
     for (size_t i = 0; i < n_pix; ++i) {
@@ -4761,8 +4766,11 @@ size_t VulkanGSTrainer::append_train_image_from_memory(
     float fy,
     float cx,
     float cy,
-    const float* c2w_world_row_major
+    const float* c2w_world_row_major,
+    const float* depth_m
 ) {
+    if (depth_m && async_frame_upload)
+        throw std::invalid_argument("Paired RGB-D admission requires synchronous upload");
     HOST_GUARD;
     Camera camera{};
     camera.model = Camera::PINHOLE;
@@ -4798,10 +4806,46 @@ size_t VulkanGSTrainer::append_train_image_from_memory(
     image.mask_path = "";
     image.camera = camera;
     const size_t n_bytes = static_cast<size_t>(h) * static_cast<size_t>(w) * 4;
-    uploadFrameImage(image.buffer, rgba_pixels, n_bytes);
-
-    dataset_train.push_back(std::move(image));
+    try {
+        uploadFrameImage(image.buffer, rgba_pixels, n_bytes);
+        if (depth_m)
+            upload_train_depth(image, depth_m, nullptr, h, w);
+        dataset_train.push_back(std::move(image));
+    } catch (...) {
+        if (strict_initialization_) {
+            waitIdle();
+            destroyBuffer(image.buffer.deviceBuffer);
+            destroyBuffer(image.depth_weight.deviceBuffer);
+        }
+        throw;
+    }
     return dataset_train.size() - 1;
+}
+
+void VulkanGSTrainer::read_train_rgbd(
+    size_t slot, uint8_t* rgba, size_t rgba_bytes, float* depth_weight, size_t depth_weight_values
+) {
+    if (slot >= num_train())
+        throw std::invalid_argument("RGB-D readback slot is not present");
+    const auto& image = dataset_train[slot];
+    const size_t pixels = static_cast<size_t>(image.camera.w) * image.camera.h;
+    if (!rgba || !depth_weight || !image.has_depth || image.depth_format != 0 ||
+        image.depth_width != static_cast<uint32_t>(image.camera.w) ||
+        image.depth_height != static_cast<uint32_t>(image.camera.h) ||
+        rgba_bytes != 4 * pixels || depth_weight_values != 2 * pixels ||
+        image.buffer.deviceBuffer.size != rgba_bytes || image.depth_weight.deviceSize() != depth_weight_values ||
+        image.buffer.deviceBuffer.buffer == VK_NULL_HANDLE || image.depth_weight.deviceBuffer.buffer == VK_NULL_HANDLE)
+        throw std::invalid_argument("RGB-D readback buffers do not match the stored frame");
+    const bool prior_strict = strict_initialization_;
+    strict_initialization_ = true;
+    try {
+        downloadDeviceSlice(image.buffer.deviceBuffer, 0, rgba, rgba_bytes, true);
+        downloadDeviceSlice(image.depth_weight.deviceBuffer, 0, depth_weight, depth_weight_values * sizeof(float), true);
+    } catch (...) {
+        strict_initialization_ = prior_strict;
+        throw;
+    }
+    strict_initialization_ = prior_strict;
 }
 
 size_t VulkanGSTrainer::append_val_image_from_memory(
