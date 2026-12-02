@@ -16,6 +16,11 @@ bool fail_reset = false;
 VkPipelineStageFlags readback_src_stage = 0;
 VkPipelineStageFlags readback_dst_stage = 0;
 VkBufferMemoryBarrier readback_barrier{};
+VkBufferMemoryBarrier staging_host_barrier{};
+VkPipelineStageFlags staging_host_src_stage = 0;
+unsigned staging_host_barriers = 0;
+unsigned copies_before_host = 0;
+unsigned host_barriers_before_map = 0;
 unsigned readback_barriers = 0;
 unsigned barriers_before_copy = 0;
 unsigned copies = 0;
@@ -73,7 +78,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
     uint32_t, const VkMemoryBarrier*, uint32_t buffer_count, const VkBufferMemoryBarrier* buffers,
     uint32_t, const VkImageMemoryBarrier*
 ) {
-    if (buffer_count == 1) {
+    if (buffer_count == 1 && dst == VK_PIPELINE_STAGE_HOST_BIT) {
+        ++staging_host_barriers;
+        copies_before_host = copies;
+        staging_host_src_stage = src;
+        staging_host_barrier = buffers[0];
+    } else if (buffer_count == 1) {
         ++readback_barriers;
         readback_src_stage = src;
         readback_dst_stage = dst;
@@ -91,6 +101,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer(
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(
     VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags, void** mapped
 ) {
+    host_barriers_before_map = staging_host_barriers;
     *mapped = &staged_word;
     return VK_SUCCESS;
 }
@@ -294,6 +305,7 @@ int main() {
     source.buffer = VkBuffer(uintptr_t{2});
     source.size = sizeof(staged_word);
     uint32_t result = 0;
+    const auto copies_at_start = copies;
     readback.downloadDeviceSlice(source, 0, &result, sizeof(result),
                                  VulkanGSPipeline::DeviceReadbackSource::TransferAndComputeWrite);
     CHECK(result == staged_word && barriers_before_copy == 1);
@@ -303,6 +315,13 @@ int main() {
     CHECK(readback_barrier.dstAccessMask == VK_ACCESS_TRANSFER_READ_BIT);
     CHECK(readback_barrier.buffer == source.buffer && readback_barrier.offset == 0 &&
           readback_barrier.size == source.size);
+    CHECK(staging_host_barriers == 1 && host_barriers_before_map == 1);
+    CHECK(copies_before_host == copies_at_start + 1);
+    CHECK(staging_host_src_stage == VK_PIPELINE_STAGE_TRANSFER_BIT);
+    CHECK(staging_host_barrier.srcAccessMask == VK_ACCESS_TRANSFER_WRITE_BIT);
+    CHECK(staging_host_barrier.dstAccessMask == VK_ACCESS_HOST_READ_BIT);
+    CHECK(staging_host_barrier.buffer == VkBuffer(uintptr_t{1}) &&
+          staging_host_barrier.offset == 0 && staging_host_barrier.size == sizeof(result));
 
     readback.downloadDeviceSlice(source, 0, &result, sizeof(result), true);
     CHECK(barriers_before_copy == 2 && readback_src_stage == VK_PIPELINE_STAGE_TRANSFER_BIT);

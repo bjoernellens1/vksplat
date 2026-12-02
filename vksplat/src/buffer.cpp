@@ -800,6 +800,19 @@ void VulkanGSPipeline::downloadDeviceSlice(
         copy_region.dstOffset = 0;
         copy_region.size = byte_size;
         vkCmdCopyBuffer(command_buffer, deviceBuffer.buffer, stager.buffer, 1, &copy_region);
+        if (requiresStrictResults()) {
+            VkBufferMemoryBarrier to_host{};
+            to_host.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+            to_host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            to_host.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_host.buffer = stager.buffer;
+            to_host.offset = copy_region.dstOffset;
+            to_host.size = copy_region.size;
+            vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                                 0, 0, nullptr, 1, &to_host, 0, nullptr);
+        }
     }
     HOST_GUARD;
     void* temp = nullptr;
