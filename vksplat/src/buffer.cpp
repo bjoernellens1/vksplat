@@ -775,7 +775,7 @@ void VulkanGSPipeline::downloadDeviceSlice(
     size_t src_byte_offset,
     void* dst_data,
     size_t byte_size,
-    bool after_transfer_write
+    DeviceReadbackSource source
 ) {
     if (byte_size == 0)
         return;
@@ -788,8 +788,11 @@ void VulkanGSPipeline::downloadDeviceSlice(
 
     {
         DEVICE_GUARD;
-        if (after_transfer_write)
-            bufferMemoryBarrier({{deviceBuffer, TRANSFER_WRITE}}, TRANSFER_READ);
+        if (source != DeviceReadbackSource::NoBarrier) {
+            const auto writes = source == DeviceReadbackSource::TransferAndComputeWrite
+                ? TRANSFER_COMPUTE_SHADER_WRITE : TRANSFER_WRITE;
+            bufferMemoryBarrier({{deviceBuffer, writes}}, TRANSFER_READ);
+        }
         VkBufferCopy copy_region = {};
         copy_region.srcOffset = src_byte_offset;
         copy_region.dstOffset = 0;

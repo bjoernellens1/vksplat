@@ -13,11 +13,24 @@ unsigned begins = 0;
 unsigned submits = 0;
 unsigned discards = 0;
 bool fail_reset = false;
+VkPipelineStageFlags readback_src_stage = 0;
+VkPipelineStageFlags readback_dst_stage = 0;
+VkBufferMemoryBarrier readback_barrier{};
+unsigned readback_barriers = 0;
+unsigned barriers_before_copy = 0;
+uint32_t staged_word = 0x12345678;
 
 template<class Pipeline>
 class TestPipeline : public Pipeline {
 public:
     explicit TestPipeline(bool checked = true) { this->strict_initialization_ = checked; }
+
+    void useMockStaging() {
+        this->stager.buffer = VkBuffer(uintptr_t{1});
+        this->stager.allocSize = sizeof(staged_word);
+    }
+
+    ~TestPipeline() { this->stager.buffer = VK_NULL_HANDLE; }
 
 private:
     VulkanGSPipeline::DeviceRequirement getDeviceRequirement() override { return {}; }
@@ -51,6 +64,34 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkQueueWaitIdle(VkQueue) { return VK_S
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetFences(VkDevice, uint32_t, const VkFence*) { return VK_SUCCESS; }
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResetQueryPool(VkCommandBuffer, VkQueryPool, uint32_t, uint32_t) {}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
+    VkCommandBuffer, VkPipelineStageFlags src, VkPipelineStageFlags dst, VkDependencyFlags,
+    uint32_t, const VkMemoryBarrier*, uint32_t buffer_count, const VkBufferMemoryBarrier* buffers,
+    uint32_t, const VkImageMemoryBarrier*
+) {
+    if (buffer_count == 1) {
+        ++readback_barriers;
+        readback_src_stage = src;
+        readback_dst_stage = dst;
+        readback_barrier = buffers[0];
+    }
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer(
+    VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy*
+) {
+    barriers_before_copy = readback_barriers;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(
+    VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags, void** mapped
+) {
+    *mapped = &staged_word;
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkUnmapMemory(VkDevice, VkDeviceMemory) {}
 
 int main() {
     TestPipeline<VulkanGSPipeline> pipeline;
@@ -103,5 +144,28 @@ int main() {
         trainer.beginCommandBatch();
     }
     CHECK(begins == 6 && discards == 4 && submits == 2);
+
+    TestPipeline<VulkanGSPipeline> readback;
+    readback.useMockStaging();
+    VulkanGSPipeline::DeviceBuffer source;
+    source.buffer = VkBuffer(uintptr_t{2});
+    source.size = sizeof(staged_word);
+    uint32_t result = 0;
+    readback.downloadDeviceSlice(source, 0, &result, sizeof(result),
+                                 VulkanGSPipeline::DeviceReadbackSource::TransferAndComputeWrite);
+    CHECK(result == staged_word && barriers_before_copy == 1);
+    CHECK(readback_src_stage == (VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT));
+    CHECK(readback_dst_stage == VK_PIPELINE_STAGE_TRANSFER_BIT);
+    CHECK(readback_barrier.srcAccessMask == (VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT));
+    CHECK(readback_barrier.dstAccessMask == VK_ACCESS_TRANSFER_READ_BIT);
+    CHECK(readback_barrier.buffer == source.buffer && readback_barrier.offset == 0 &&
+          readback_barrier.size == source.size);
+
+    readback.downloadDeviceSlice(source, 0, &result, sizeof(result), true);
+    CHECK(barriers_before_copy == 2 && readback_src_stage == VK_PIPELINE_STAGE_TRANSFER_BIT);
+    CHECK(readback_barrier.srcAccessMask == VK_ACCESS_TRANSFER_WRITE_BIT);
+    barriers_before_copy = 0;
+    readback.downloadDeviceSlice(source, 0, &result, sizeof(result));
+    CHECK(barriers_before_copy == 2);
     return 0;
 }

@@ -50,8 +50,14 @@ public:
     template<typename T> _VulkanBuffer& copyToDevice(Buffer<T>& buffer);
     template<typename T> void copyFromDevice(Buffer<T>& buffer);
     void uploadDeviceSlice(_VulkanBuffer& deviceBuffer, size_t dst_byte_offset, const void* src_data, size_t byte_size);
+    enum class DeviceReadbackSource { NoBarrier, TransferWrite, TransferAndComputeWrite };
     void downloadDeviceSlice(const _VulkanBuffer& deviceBuffer, size_t src_byte_offset,
-                             void* dst_data, size_t byte_size, bool after_transfer_write = false);
+                             void* dst_data, size_t byte_size, DeviceReadbackSource source);
+    void downloadDeviceSlice(const _VulkanBuffer& deviceBuffer, size_t src_byte_offset,
+                             void* dst_data, size_t byte_size, bool after_transfer_write = false) {
+        downloadDeviceSlice(deviceBuffer, src_byte_offset, dst_data, byte_size,
+                            after_transfer_write ? DeviceReadbackSource::TransferWrite : DeviceReadbackSource::NoBarrier);
+    }
     void copyFromDeviceToDevice(const _VulkanBuffer& src, _VulkanBuffer& dst);
     template<typename T> void copyFromDeviceToDevice(const Buffer<T>& src, Buffer<T>& dst);
     template<typename T> T readElement(const _VulkanBuffer& buffer, size_t index);

@@ -554,7 +554,8 @@ VkSplatSessionStatus vksplat_session_read_measured_map_v1(
         std::vector<int32_t> group_ids(count);
         const auto read = [&](auto& snapshot, const auto& buffer) {
             trainer.downloadDeviceSlice(buffer.deviceBuffer, 0, snapshot.data(),
-                snapshot.size() * sizeof(snapshot[0]), true);
+                snapshot.size() * sizeof(snapshot[0]),
+                VulkanGSPipeline::DeviceReadbackSource::TransferAndComputeWrite);
         };
         session->map_state = VkSplatSession::MapState::Failed;
         read(xyz, map.xyz_ws);
