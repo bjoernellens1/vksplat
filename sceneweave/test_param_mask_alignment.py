@@ -52,13 +52,27 @@ def ds(tmp_path):
     return sc.build_dataset(tmp_path / "ds", n_points=512, w=96, h=64, structured=True)
 
 
+@pytest.fixture()
+def make_trainer(ds, tmp_path):
+    modules = []
+
+    def create(**config):
+        mod = sc.new_trainer(ds, tmp_path / "out", **config)
+        modules.append(mod)
+        return mod
+
+    yield create
+    for mod in reversed(modules):
+        mod.cleanup()
+
+
 def _train(mod, steps, first=1):
     for s in range(first, first + steps):
         mod.train_step(s % int(mod.num_train), s)
 
 
-def test_a_append_keeps_frozen_geometry_and_explicit_masks(ds, tmp_path):
-    mod = sc.new_trainer(ds, tmp_path / "out")
+def test_a_append_keeps_frozen_geometry_and_explicit_masks(make_trainer):
+    mod = make_trainer()
     n0 = len(mod.get_splat_uids())
     mod.set_per_gaussian_param_masks(np.full(n0, PG_SH_ONLY, dtype=np.uint32))
     rng = np.random.default_rng(3)
@@ -87,8 +101,8 @@ def test_a_append_keeps_frozen_geometry_and_explicit_masks(ds, tmp_path):
     _state(mod)
 
 
-def test_b_permutation_keeps_masks_on_same_uids(ds, tmp_path):
-    mod = sc.new_trainer(ds, tmp_path / "out")
+def test_b_permutation_keeps_masks_on_same_uids(make_trainer):
+    mod = make_trainer()
     n0 = len(mod.get_splat_uids())
     rng = np.random.default_rng(5)
     masks = np.where(rng.random(n0) < 0.5, PG_SH_ONLY, PG_ALL).astype(np.uint32)
@@ -114,8 +128,8 @@ def test_b_permutation_keeps_masks_on_same_uids(ds, tmp_path):
 
 
 @pytest.mark.parametrize("method", ["compact_retracted", "remove_uids"])
-def test_compaction_keeps_masks_on_same_uids(ds, tmp_path, method):
-    mod = sc.new_trainer(ds, tmp_path / "out")
+def test_compaction_keeps_masks_on_same_uids(make_trainer, method):
+    mod = make_trainer()
     if not hasattr(mod, method):
         pytest.skip(f"{method} requires the UID compaction provider from 5bf9e2d")
     uids = mod.get_splat_uids()
@@ -141,8 +155,8 @@ def test_compaction_keeps_masks_on_same_uids(ds, tmp_path, method):
     assert drift_frozen == 0.0
 
 
-def test_c_legacy_no_masks_unchanged(ds, tmp_path):
-    mod = sc.new_trainer(ds, tmp_path / "out")
+def test_c_legacy_no_masks_unchanged(make_trainer):
+    mod = make_trainer()
     rng = np.random.default_rng(1)
     mod.append_splats_preserving_optimizer(*sc.make_batch(rng, 32, 7))
     st = mod.get_per_gaussian_param_mask_state()
@@ -163,8 +177,8 @@ def test_c_legacy_no_masks_unchanged(ds, tmp_path):
     assert not mod.get_per_gaussian_param_mask_state()["active"]
 
 
-def test_d_count_follows_snapshot_restore(ds, tmp_path):
-    mod = sc.new_trainer(ds, tmp_path / "out")
+def test_d_count_follows_snapshot_restore(make_trainer):
+    mod = make_trainer()
     n0 = len(mod.get_splat_uids())
     rng = np.random.default_rng(2)
     masks0 = np.where(np.arange(n0) % 3 == 0, PG_SH_ONLY, PG_ALL).astype(np.uint32)
@@ -172,6 +186,10 @@ def test_d_count_follows_snapshot_restore(ds, tmp_path):
     ago = mod.snapshot_ago_state()
     ram = mod.ago_offload_snapshot_to_ram()
     opt = mod.snapshot_optimizer_state()
+    for snap in (ago, opt):
+        saved_masks = snap["per_gaussian_param_masks"]
+        assert saved_masks.strides == (masks0.itemsize,)
+        np.testing.assert_array_equal(saved_masks, masks0)
     legacy = dict(opt)
     legacy.pop("per_gaussian_param_masks")
     mod.restore_optimizer_state(legacy)  # current masks stay attached to the same UID sequence
@@ -188,6 +206,7 @@ def test_d_count_follows_snapshot_restore(ds, tmp_path):
     assert np.array_equal(_state(mod)["masks"], swapped["per_gaussian_param_masks"])
     mod.append_splats_preserving_optimizer(*sc.make_batch(rng, 24, 7))
     assert _state(mod)["count"] == n0 + 24
+    np.testing.assert_array_equal(opt["per_gaussian_param_masks"], masks0)
     mod.restore_optimizer_state(opt)  # restores exact original masks and UID order
     st = _state(mod)
     assert st["count"] == n0 and (st["masks"] == masks0).all()
@@ -205,10 +224,10 @@ def test_d_count_follows_snapshot_restore(ds, tmp_path):
 
 
 @pytest.mark.parametrize("strategy", ["mcmc", "default"])
-def test_e_densify_relocate_prune_keep_count_and_inheritance(ds, tmp_path, strategy):
-    mod = sc.new_trainer(ds, tmp_path / "out", strategy=strategy, refine_start_iter=0, refine_stop_iter=100000,
-                         refine_every=2, cap_max=2000, grow_factor=1.2, reset_every=100000,
-                         grow_grad2d=0.0, prune_opa=0.05)
+def test_e_densify_relocate_prune_keep_count_and_inheritance(make_trainer, strategy):
+    mod = make_trainer(strategy=strategy, refine_start_iter=0, refine_stop_iter=100000,
+                       refine_every=2, cap_max=2000, grow_factor=1.2, reset_every=100000,
+                       grow_grad2d=0.0, prune_opa=0.05)
     n0 = len(mod.get_splat_uids())
     rng = np.random.default_rng(4)
     mod.set_per_gaussian_param_masks(np.where(rng.random(n0) < 0.5, PG_SH_ONLY, PG_ALL).astype(np.uint32))
