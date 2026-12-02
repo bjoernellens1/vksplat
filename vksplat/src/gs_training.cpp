@@ -308,12 +308,19 @@ float VulkanGSTraining::train_step_sync(size_t train_idx, int step, bool measure
     const bool probe = persplat_probe_mode_ != PerSplatProbeMode::Off;
     using Layout = DeterministicBackward::WindowLayout;
     const auto layout = persplatProbeWindowLayout();
+    VulkanGSPipeline::ScopedStrictResults strict_results(trainer, layout == Layout::Streaming);
     VulkanGSPipeline::SubmissionProbe submissions(
         trainer, probe, layout != Layout::Standard);
     const auto fences_before = probe ? PerfTimer::work_counters.fence_waits_total : 0;
     if (probe)
         persplat_probe_completed_ = false;
     begin_step(train_idx, step);
+    if (layout == Layout::Streaming) {
+        const size_t tiles = static_cast<size_t>(uniforms.grid_width) * uniforms.grid_height;
+        if (const char* reason = DeterministicBackward::streamingLayoutFallback(
+                uniforms.image_width, uniforms.image_height, buffers.num_splats, tiles))
+            throw std::invalid_argument(reason);
+    }
     const bool profile = trainer.get_ago_stage_profiling();
     {
         auto deviceGuard = DeviceGuard(&trainer);

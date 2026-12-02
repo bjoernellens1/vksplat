@@ -58,6 +58,23 @@ def test_windowed_probe_rejects_oversized_limits_without_initializing_vulkan():
         mod.start_async_opt_worker()
 
 
+def test_streaming_windowed_probe_limits_without_initializing_vulkan():
+    import vksplat
+
+    mod = vksplat.VkSplat()
+    mod.set_persplat_backward_probe("windowed_streaming")
+    mod.set_persplat_backward_probe("windowed_streaming", max_windows=2700)
+    assert mod.get_persplat_backward_probe_receipt() == {"status": "no_completed_probe_step"}
+    for limits in ({"max_windows": 0}, {"max_windows": 2701}, {"scratch_budget_bytes": 0},
+                   {"scratch_budget_bytes": 872_449}):
+        with pytest.raises(ValueError, match="scratch budget exceed"):
+            mod.set_persplat_backward_probe("windowed_streaming", **limits)
+    with pytest.raises(ValueError, match="legacy group freeze requires windowed"):
+        mod.set_persplat_backward_probe("windowed_streaming", allow_legacy_group_freeze=True)
+    with pytest.raises(vksplat.RuntimeError, match="cannot start"):
+        mod.start_async_opt_worker()
+
+
 def test_legacy_group_freeze_is_a_windowed_opt_in_without_initializing_vulkan():
     sys.path.insert(0, str(sc.ROOT))
     try:

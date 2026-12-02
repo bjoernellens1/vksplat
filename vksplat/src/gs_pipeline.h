@@ -107,6 +107,19 @@ public:
     void waitIdle() { if (device != VK_NULL_HANDLE) vkDeviceWaitIdle(device); }
     bool drainFailedSession(bool allow_append_fence = true) noexcept;
     bool requiresStrictResults() const noexcept { return strict_initialization_; }
+    class ScopedStrictResults {
+    public:
+        ScopedStrictResults(VulkanGSPipeline& pipeline, bool enabled) noexcept
+            : pipeline_(pipeline), previous_(pipeline.strict_initialization_) {
+            pipeline_.strict_initialization_ = enabled || previous_;
+        }
+        ~ScopedStrictResults() { pipeline_.strict_initialization_ = previous_; }
+        ScopedStrictResults(const ScopedStrictResults&) = delete;
+        ScopedStrictResults& operator=(const ScopedStrictResults&) = delete;
+    private:
+        VulkanGSPipeline& pipeline_;
+        const bool previous_;
+    };
     bool checksCommandBatchResults() const noexcept {
         return strict_initialization_ || submission_capture_active_;
     }

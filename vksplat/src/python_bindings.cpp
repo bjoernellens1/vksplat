@@ -801,7 +801,7 @@ public:
             throw std::runtime_error("Ordered backward replay requires the dense measured RGB-only diagnostic");
         trainer.replayRasterizeBackwardInTileOrder(uniforms, buffers, reverse);
     }
-    void set_persplat_backward_probe(const std::string& mode, size_t max_windows,
+    void set_persplat_backward_probe(const std::string& mode, std::optional<size_t> requested_windows,
                                     size_t scratch_budget_bytes, bool allow_legacy_group_freeze) {
         std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         std::lock_guard<std::mutex> async_lock(async_opt_mutex_);
@@ -809,15 +809,21 @@ public:
             throw std::runtime_error("PerSplat probe requires an inactive asynchronous optimizer and command batch");
         if (allow_legacy_group_freeze && mode != "windowed")
             throw std::invalid_argument("legacy group freeze requires windowed PerSplat");
+        const bool streaming = mode == "windowed_streaming";
         const bool extended = mode == "windowed_extended";
-        const bool windowed = mode == "windowed" || extended;
+        const bool windowed = mode == "windowed" || extended || streaming;
+        using Layout = DeterministicBackward::WindowLayout;
+        const auto layout = streaming ? Layout::Streaming : (extended ? Layout::Extended : Layout::Standard);
+        const auto limit = DeterministicBackward::windowLimit(layout);
+        const auto max_windows = requested_windows.value_or(streaming ? limit : DeterministicBackward::kMaxWindows);
         if (windowed) {
-            using Layout = DeterministicBackward::WindowLayout;
-            const auto layout = extended ? Layout::Extended : Layout::Standard;
-            if (max_windows == 0 || max_windows > DeterministicBackward::windowLimit(layout) ||
+            if (max_windows == 0 || max_windows > limit ||
                 scratch_budget_bytes == 0 || scratch_budget_bytes > DeterministicBackward::kMaxWindowScratchBytes)
                 throw std::invalid_argument("PerSplat window count and scratch budget exceed supported limits");
-            persplat_probe_mode_ = extended ? PerSplatProbeMode::ExtendedWindowed : PerSplatProbeMode::Windowed;
+            if (streaming)
+                persplat_probe_mode_ = PerSplatProbeMode::StreamingWindowed;
+            else
+                persplat_probe_mode_ = extended ? PerSplatProbeMode::ExtendedWindowed : PerSplatProbeMode::Windowed;
         } else if (mode == "legacy")
             persplat_probe_mode_ = PerSplatProbeMode::Legacy;
         else if (mode == "deterministic")
@@ -825,7 +831,8 @@ public:
         else if (mode == "off")
             persplat_probe_mode_ = PerSplatProbeMode::Off;
         else
-            throw std::invalid_argument("PerSplat probe mode must be off, legacy or deterministic, windowed, or windowed_extended");
+            throw std::invalid_argument("PerSplat probe mode must be off, legacy or deterministic, windowed, "
+                                        "windowed_extended, or windowed_streaming");
         persplat_probe_max_windows_ = windowed ? max_windows : 0;
         persplat_probe_scratch_budget_ = windowed ? scratch_budget_bytes : 0;
         persplat_probe_allow_legacy_group_freeze_ = allow_legacy_group_freeze;
@@ -880,7 +887,8 @@ public:
         if (persplat_probe_allow_legacy_group_freeze_)
             out["legacy_group_freeze_flags"] = receipt.freeze_flags;
         if (receipt.extended_windows) {
-            out["window_mode"] = "windowed_extended";
+            out["window_mode"] = persplat_probe_mode_ == PerSplatProbeMode::StreamingWindowed
+                ? "windowed_streaming" : "windowed_extended";
             out["layout_readback_slices"] = receipt.layout_readback_slices;
             out["window_chunks"] = receipt.window_chunks;
             out["window_chunk_fences"] = receipt.window_chunk_fences;
@@ -4671,8 +4679,9 @@ PYBIND11_MODULE(vksplat, m) {
              py::arg("expected_intersections"), py::arg("expected_tiles"),
              py::arg("expected_map_generation"), py::arg("reverse"))
         .def("set_persplat_backward_probe", &VkSplat::set_persplat_backward_probe,
-             "L0 only: opt in to ordered PerSplat. Group freeze is optional in bounded windowed mode.",
-             py::arg("mode"), py::arg("max_windows") = DeterministicBackward::kMaxWindows,
+             "L0 only: opt in to ordered PerSplat. windowed_streaming requires the 960x720 grid, "
+             "defaults to 2,700 whole-tile windows, and rejects unavailable ordered work.",
+             py::arg("mode"), py::arg("max_windows") = py::none(),
              py::arg("scratch_budget_bytes") = DeterministicBackward::kMaxWindowScratchBytes,
              py::kw_only(), py::arg("allow_legacy_group_freeze") = false)
         .def("get_persplat_backward_probe_receipt", &VkSplat::get_persplat_backward_probe_receipt,
