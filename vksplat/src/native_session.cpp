@@ -179,13 +179,25 @@ const char *vksplat_session_shader_name_v1(uint32_t index) {
     return index < std::size(kShaderNamesV1) ? kShaderNamesV1[index] : nullptr;
 }
 
+const char *vksplat_session_ordered_depth_shader_name_v1(uint32_t index) {
+    constexpr const char* depth_roles[] = {
+        DeterministicBackward::kOrderedDepthPartialsShader, DeterministicBackward::kOrderedDepthGatherShader,
+    };
+    constexpr size_t base_count = std::size(kShaderNamesV1);
+    if (index < base_count)
+        return kShaderNamesV1[index];
+    const auto offset = index - base_count;
+    return offset < std::size(depth_roles) ? depth_roles[offset] : nullptr;
+}
+
 VkSplatSessionStatus vksplat_session_create_vulkan_v1(
     int32_t device_ordinal, const VkSplatSpirvV1 *shaders, uint32_t shader_count, VkSplatSession **out
 ) {
     if (!out)
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
     *out = nullptr;
-    if (device_ordinal < 0 || !shaders || shader_count != std::size(kShaderNamesV1))
+    constexpr size_t base_count = std::size(kShaderNamesV1);
+    if (device_ordinal < 0 || !shaders || (shader_count != base_count && shader_count != base_count + 2))
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
 
     constexpr uint32_t kMaxShaderWords = 1u << 18;
@@ -193,7 +205,7 @@ VkSplatSessionStatus vksplat_session_create_vulkan_v1(
     uint32_t total_words = 0;
     for (uint32_t i = 0; i < shader_count; ++i) {
         const auto& shader = shaders[i];
-        if (!shader.name || std::strcmp(shader.name, kShaderNamesV1[i]) != 0 ||
+        if (!shader.name || std::strcmp(shader.name, vksplat_session_ordered_depth_shader_name_v1(i)) != 0 ||
             !shader.words || reinterpret_cast<uintptr_t>(shader.words) % alignof(uint32_t) != 0 ||
             shader.word_count < 5 || shader.word_count > kMaxShaderWords ||
             shader.word_count > kMaxTotalWords - total_words)
@@ -212,7 +224,8 @@ VkSplatSessionStatus vksplat_session_create_vulkan_v1(
         ShaderInputs inputs;
         for (uint32_t i = 0; i < shader_count; ++i) {
             const auto& shader = shaders[i];
-            inputs.emplace(kShaderNamesV1[i], std::vector<uint32_t>(shader.words, shader.words + shader.word_count));
+            inputs.emplace(vksplat_session_ordered_depth_shader_name_v1(i),
+                           std::vector<uint32_t>(shader.words, shader.words + shader.word_count));
         }
         VulkanGSPipeline::SubmissionProbe submissions(session->training.trainer, true);
         try {
@@ -856,11 +869,12 @@ VkSplatSessionStatus settleOptimizer(VkSplatSession& session, const VkSplatMeasu
             mode = Mode::ExtendedWindowed;
             break;
         case VKSPLAT_MEASURED_OPTIMIZER_STREAMING_WINDOWED:
-            mode = Mode::StreamingWindowed;
+            mode = depth ? Mode::StreamingWindowedPackedDepth : Mode::StreamingWindowed;
             break;
     }
     const bool windowed = mode != Mode::Off;
-    const bool streaming = mode == Mode::StreamingWindowed;
+    const bool streaming = input.backward_mode == VKSPLAT_MEASURED_OPTIMIZER_STREAMING_WINDOWED;
+    const bool ordered_packed_depth = mode == Mode::StreamingWindowedPackedDepth;
     const auto& camera = trainer.get_train_image(input.train_slot).camera;
     size_t expected_tiles = 0;
     if (streaming) {
@@ -971,7 +985,13 @@ VkSplatSessionStatus settleOptimizer(VkSplatSession& session, const VkSplatMeasu
                 uniforms.depth_format != 1 || uniforms.depth_pad ||
                 training.current_train_depth_buf != &frame.depth_weight.deviceBuffer ||
                 training.buffers.v_depths.deviceBuffer.buffer == VK_NULL_HANDLE ||
-                training.buffers.v_depths.deviceSize() < initial_uids.size() || backward_dispatches != 1)
+                training.buffers.v_depths.deviceSize() < initial_uids.size() ||
+                (ordered_packed_depth
+                    ? !probe.ordered_packed_depth || probe.emitter_dispatches != backward_dispatches ||
+                        probe.gather_dispatches != backward_dispatches ||
+                        probe.scratch_buffer_bytes > DeterministicBackward::kMaxWindowScratchBytes ||
+                        probe.scratch_device_bytes > DeterministicBackward::kMaxWindowScratchBytes
+                    : backward_dispatches != 1))
                 return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
             depth->depth_loss_scale = uniforms.depth_loss_scale;
             depth->depth_inv_scale = uniforms.depth_inv_scale;
@@ -1166,9 +1186,11 @@ VkSplatSessionStatus vksplat_session_optimize_train_slot_depth_v1(
     const auto end = reinterpret_cast<uintptr_t>(out);
     const bool overlaps = end >= start ? end - start < sizeof(*input) : start - end < sizeof(*out);
     const auto& step = input->step;
+    const bool streaming = step.backward_mode == VKSPLAT_MEASURED_OPTIMIZER_STREAMING_WINDOWED &&
+        session->training.trainer.hasOrderedPackedDepthShaders();
     if (overlaps || start > UINTPTR_MAX - sizeof(*input) || end > UINTPTR_MAX - sizeof(*out) ||
         !step.expected_generation || step.expected_optimizer_step >= std::numeric_limits<int>::max() - 1 ||
-        step.backward_mode != VKSPLAT_MEASURED_OPTIMIZER_CONCURRENT ||
+        (step.backward_mode != VKSPLAT_MEASURED_OPTIMIZER_CONCURRENT && !streaming) ||
         !std::isfinite(input->depth_weight) || input->depth_weight <= 0.0f ||
         !std::isfinite(input->depth_huber_delta_m) || input->depth_huber_delta_m <= 0.0f)
         return VKSPLAT_SESSION_INVALID_ARGUMENT;

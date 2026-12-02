@@ -62,8 +62,12 @@ typedef struct VkSplatSpirvV1 {
 /* Returns the compiled v1 role at index, or NULL after the last role. */
 VKSPLAT_SESSION_API const char *vksplat_session_shader_name_v1(uint32_t index);
 
+/* Returns the v1 roles plus both ordered packed-depth roles, in order. */
+VKSPLAT_SESSION_API const char *vksplat_session_ordered_depth_shader_name_v1(uint32_t index);
+
 /* Opens the requested nonnegative Vulkan device ordinal. The caller must
- * authenticate the shader bytes and supply exactly the v1 roles in order.
+ * authenticate the shader bytes and supply the exact base or ordered
+ * packed-depth v1 role list in order.
  * Names are NUL-terminated. Words are aligned and stay readable for this call.
  * The result owns its shader data. Failure leaves *out NULL. Only one C ABI
  * Vulkan session may be active at a time in this library instance. */
@@ -475,7 +479,7 @@ VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_optimize_train_slot_v1(
 );
 
 typedef struct VkSplatTrainSlotDepthOptimizeV1 {
-    VkSplatTrainSlotOptimizeV1 step; /* Only Concurrent (0) is supported. */
+    VkSplatTrainSlotOptimizeV1 step; /* Concurrent (0), or StreamingWindowed (3) with both ordered depth shaders. */
     float depth_weight;
     float depth_huber_delta_m;
 } VkSplatTrainSlotDepthOptimizeV1;
@@ -489,8 +493,9 @@ typedef struct VkSplatTrainSlotDepthOptimizeReceiptV1 {
     uint32_t depth_width, depth_height, depth_format, reserved;
 } VkSplatTrainSlotDepthOptimizeReceiptV1;
 
-/* Runs one ordinary PerSplat step using the selected resident packed-u16
- * depth slot and positive finite depth weight and Huber delta. The existing
+/* Runs one PerSplat step using the selected resident packed-u16 depth
+ * slot and positive finite depth weight and Huber delta. StreamingWindowed
+ * requires the opt-in shader role list and uses bounded ordered FP32 sums. The existing
  * global optimizer cursor prevents repeating an accepted request. Explicit
  * later work may use the same slot with the new cursor. Applied depth
  * settings are restored after the call. step.loss_l1 is the existing RGB

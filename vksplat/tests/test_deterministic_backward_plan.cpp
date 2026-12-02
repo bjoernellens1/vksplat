@@ -200,6 +200,22 @@ int main() {
     const size_t fit = windowCapacity(1516, kMaxWindowScratchBytes, align);
     assert(fit < 16384 && fit >= 16000);
     assert(scratchTotal(scratchSizes(fit, 1516, true), align) <= kMaxWindowScratchBytes);
+    const auto ordered_depth = scratchSizes(16384, 516, true, kOrderedDepthComponents);
+    assert(ordered_depth[0] == 40u * 16384);
+    const auto identity = [](size_t bytes) { return bytes; };
+    const auto depth_capacity = windowCapacity(516, kMaxWindowScratchBytes, identity,
+                                               kOrderedDepthComponents);
+    assert(depth_capacity == 15286);
+    assert(scratchTotal(scratchSizes(depth_capacity, 516, true, kOrderedDepthComponents), identity)
+           <= kMaxWindowScratchBytes);
+    assert(scratchTotal(scratchSizes(depth_capacity + 1, 516, true, kOrderedDepthComponents), identity)
+           > kMaxWindowScratchBytes);
+    const auto aligned_depth_capacity = windowCapacity(516, kMaxWindowScratchBytes, align,
+                                                       kOrderedDepthComponents);
+    assert(aligned_depth_capacity >= 12667 && aligned_depth_capacity <= depth_capacity);
+    assert(scratchTotal(scratchSizes(aligned_depth_capacity, 516, true, kOrderedDepthComponents), align)
+           <= kMaxWindowScratchBytes);
+    assert(windowCapacity(516, kMaxWindowScratchBytes, align) > aligned_depth_capacity);
     assert(windowCapacity(1516, 32, align) == 0);
     assert(windowCapacity(1516, kMaxWindowScratchBytes, [](size_t) { return SIZE_MAX; }) == 0);
     const std::array<size_t, 8> need{60, 33, 24, 0, 0, 0, 0, 4};

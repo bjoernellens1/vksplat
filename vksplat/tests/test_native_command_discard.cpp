@@ -263,6 +263,39 @@ int testStrictOrderedFallback() {
     return 0;
 }
 
+int testOrderedDepthMissingShadersCannotFallBack() {
+    VulkanGSTraining owner{};
+    try {
+        owner.trainer.initialize({}, 0, true);
+        CHECK(false && "Mock initialization must fail");
+    } catch (const std::runtime_error& original) {
+        CHECK(std::string_view(original.what()) == "Failed to create instance");
+    }
+    CHECK(!owner.trainer.hasOrderedPackedDepthShaders());
+    owner.persplat_probe_mode_ = VulkanGSTraining::PerSplatProbeMode::StreamingWindowedPackedDepth;
+    CHECK(owner.persplatProbeWindowLayout() == DeterministicBackward::WindowLayout::Streaming);
+    owner.persplat_probe_max_windows_ = DeterministicBackward::kMaxTiles;
+    owner.persplat_probe_scratch_budget_ = DeterministicBackward::kMaxWindowScratchBytes;
+    owner.config.external_strategy_mode = true;
+    owner.uniforms.depth_loss_scale = 0.5f;
+    owner.uniforms.depth_format = 1;
+    owner.buffers.num_splats = 1;
+    owner.buffers.num_indices = 1;
+    const auto backward = PerfTimer::work_counters.backward_dispatches;
+    const unsigned before_submits = submits;
+    try {
+        owner.backward_optimize(1, false, true);
+        CHECK(false && "Unbound ordered depth profile cannot execute or fall back");
+    } catch (const std::runtime_error& original) {
+        CHECK(std::string_view(original.what()) == "unsupported_raster_controls");
+    }
+    const auto& receipt = owner.trainer.perSplatProbeReceipt();
+    CHECK(std::string_view(receipt.status) == "rejected" && !receipt.ordered_packed_depth);
+    CHECK(PerfTimer::work_counters.backward_dispatches == backward && submits == before_submits);
+    CHECK(!owner.trainer.isCommandBatchInProgress());
+    return 0;
+}
+
 int testStreamingPrefixExtentRefusedBeforeDeviceWork() {
     VulkanGSTraining owner{};
     owner.persplat_probe_mode_ = VulkanGSTraining::PerSplatProbeMode::StreamingWindowed;
@@ -465,6 +498,7 @@ int main() {
     CHECK(barriers_before_copy == 2);
     CHECK(testStrictTrainingFaults() == 0);
     CHECK(testStrictOrderedFallback() == 0);
+    CHECK(testOrderedDepthMissingShadersCannotFallBack() == 0);
     CHECK(testStreamingPrefixExtentRefusedBeforeDeviceWork() == 0);
     CHECK(testGroupTailChecksReadbackWithoutChangingLegacyMode() == 0);
     CHECK(testGroupTailRetiresCommandBatchAfterFenceFault(fail_fence_wait, "Failed to wait for batch fence") == 0);

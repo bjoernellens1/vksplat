@@ -86,7 +86,8 @@ void VulkanGSTraining::rasterize_forward() {
 
 DeterministicBackward::WindowLayout VulkanGSTraining::persplatProbeWindowLayout() const {
     using Layout = DeterministicBackward::WindowLayout;
-    if (persplat_probe_mode_ == PerSplatProbeMode::StreamingWindowed)
+    if (persplat_probe_mode_ == PerSplatProbeMode::StreamingWindowed ||
+        persplat_probe_mode_ == PerSplatProbeMode::StreamingWindowedPackedDepth)
         return Layout::Streaming;
     return persplat_probe_mode_ == PerSplatProbeMode::ExtendedWindowed ? Layout::Extended : Layout::Standard;
 }
@@ -100,7 +101,8 @@ void VulkanGSTraining::rasterize_backward(bool probe) {
             trainer.executePerSplatBackwardProbe(uniforms, buffers, current_train_depth_buf,
                 persplat_probe_mode_ != PerSplatProbeMode::Legacy, config.external_strategy_mode,
                 persplat_probe_max_windows_, persplat_probe_scratch_budget_,
-                persplatProbeWindowLayout(), persplat_probe_allow_legacy_group_freeze_);
+                persplatProbeWindowLayout(), persplat_probe_allow_legacy_group_freeze_,
+                persplat_probe_mode_ == PerSplatProbeMode::StreamingWindowedPackedDepth);
         } else {
             trainer.executeRasterizeBackward(uniforms, buffers, current_train_depth_buf);
         }

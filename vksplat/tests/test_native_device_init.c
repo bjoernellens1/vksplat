@@ -14,15 +14,23 @@ bool mock_vulkan_rolled_back(unsigned failures);
 #endif
 
 int main(void) {
-    enum { shader_count = 73 };
+    enum { shader_count = 73, ordered_depth_shader_count = 75 };
     const uint32_t header[] = {0x07230203, 0x00010300, 0, 1, 0};
     const uint32_t wrong_magic[] = {0x30102030, 0x00010300, 0, 1, 0};
     const uint32_t wrong_schema[] = {0x07230203, 0x00010300, 0, 1, 1};
-    VkSplatSpirvV1 shaders[shader_count];
+    VkSplatSpirvV1 shaders[ordered_depth_shader_count];
     for (uint32_t i = 0; i < shader_count; ++i) {
         shaders[i] = (VkSplatSpirvV1){vksplat_session_shader_name_v1(i), header, 5};
         CHECK(shaders[i].name != NULL);
+        CHECK(strcmp(shaders[i].name, vksplat_session_ordered_depth_shader_name_v1(i)) == 0);
     }
+    for (uint32_t i = shader_count; i < ordered_depth_shader_count; ++i) {
+        shaders[i] = (VkSplatSpirvV1){vksplat_session_ordered_depth_shader_name_v1(i), header, 5};
+        CHECK(shaders[i].name != NULL);
+    }
+    CHECK(strcmp(shaders[73].name, "rasterize_backward_per_splat_window_depth_partials") == 0);
+    CHECK(strcmp(shaders[74].name, "deterministic_backward_window_depth_gather") == 0);
+    CHECK(vksplat_session_ordered_depth_shader_name_v1(75) == NULL);
     CHECK(strcmp(shaders[0].name, "projection_forward") == 0);
     CHECK(strcmp(shaders[shader_count - 1].name, "temporal_depth_reproject_finalize") == 0);
     CHECK(vksplat_session_shader_name_v1(shader_count) == NULL);
@@ -52,12 +60,20 @@ int main(void) {
         CHECK(out == NULL);
     }
     shaders[72] = original;
+    CHECK(vksplat_session_create_vulkan_v1(0, shaders, 74, &out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(out == NULL);
+    const VkSplatSpirvV1 weighted = shaders[74];
+    shaders[74] = shaders[73];
+    CHECK(vksplat_session_create_vulkan_v1(0, shaders, 75, &out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(out == NULL);
+    shaders[74] = weighted;
 #ifdef VKSPLAT_TEST_MOCK_VULKAN
     CHECK(mock_vulkan_instance_calls() == 0);
 #endif
     for (int retry = 0; retry < 2; ++retry) {
         out = session;
-        CHECK(vksplat_session_create_vulkan_v1(0, shaders, shader_count, &out) == VKSPLAT_SESSION_VULKAN_ERROR);
+        const uint32_t count = retry ? ordered_depth_shader_count : shader_count;
+        CHECK(vksplat_session_create_vulkan_v1(0, shaders, count, &out) == VKSPLAT_SESSION_VULKAN_ERROR);
         CHECK(out == NULL);
 #ifdef VKSPLAT_TEST_MOCK_VULKAN
         CHECK(mock_vulkan_rolled_back((unsigned)retry + 1));

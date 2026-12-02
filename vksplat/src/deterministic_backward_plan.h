@@ -15,6 +15,9 @@ constexpr size_t kMaxIntersections = 16384;
 constexpr size_t kMaxTiles = 16384;
 constexpr size_t kMaxRows = 262144;
 constexpr size_t kComponents = 9;
+constexpr size_t kOrderedDepthComponents = 10;
+constexpr const char* kOrderedDepthPartialsShader = "rasterize_backward_per_splat_window_depth_partials";
+constexpr const char* kOrderedDepthGatherShader = "deterministic_backward_window_depth_gather";
 constexpr size_t kMaxWindows = 9;
 constexpr size_t kMaxExtendedWindows = 48;
 constexpr size_t kExtendedWindowsPerBatch = 8;
@@ -222,13 +225,14 @@ inline WindowPlan partitionTiles(const std::vector<int32_t>& offsets, size_t int
     return result;
 }
 
-inline std::array<size_t, 8> scratchSizes(size_t intersections, size_t rows, bool private_count) {
+inline std::array<size_t, 8> scratchSizes(size_t intersections, size_t rows, bool private_count,
+                                         size_t components = kComponents) {
     constexpr size_t word_bytes = sizeof(uint32_t);
     const size_t lanes = intersections * word_bytes;
     const size_t bits = plan(intersections, rows, 1, 32).key_bits;
     const size_t radix_passes = (bits + 7) / 8;
     const size_t partitions = (intersections + kRadixPartition - 1) / kRadixPartition;
-    return {kComponents * lanes, lanes, lanes, lanes, lanes,
+    return {components * lanes, lanes, lanes, lanes, lanes,
             radix_passes * word_bytes * kRadix * word_bytes,
             partitions * kRadix * word_bytes, private_count ? word_bytes : 0};
 }
@@ -248,12 +252,12 @@ size_t scratchTotal(const std::array<size_t, 8>& sizes, Measure measure) {
 }
 
 template<typename Measure>
-size_t windowCapacity(size_t rows, size_t budget, Measure measure) {
+size_t windowCapacity(size_t rows, size_t budget, Measure measure, size_t components = kComponents) {
     size_t low = 0;
     size_t high = kMaxIntersections;
     while (low < high) {
         const size_t guess = (low + high + 1) / 2;
-        const auto sizes = scratchSizes(guess, rows, true);
+        const auto sizes = scratchSizes(guess, rows, true, components);
         if (scratchTotal(sizes, [](size_t bytes) { return bytes; }) <= budget &&
             scratchTotal(sizes, measure) <= budget)
             low = guess;

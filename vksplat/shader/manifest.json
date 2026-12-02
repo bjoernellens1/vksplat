@@ -145,7 +145,7 @@
             "sources": {
                 "slang/alphablend_shader.slang": "76aa16e6d914cee56f0e4fc98d409eae1cb4edce6e87f1e85bbd5c87f7902b90",
                 "slang/alphablend_shader_bwd_per_pixel.slang": "27a18abbb26eca1e9c2ceb3a1eab913dad172057667adf83c2cd9aa396c8e894",
-                "slang/alphablend_shader_bwd_per_splat.slang": "7d8507ae6f31b78e184c0957bbfe2e4253a872a88ce56ddc5fbdfb057904655a",
+                "slang/alphablend_shader_bwd_per_splat.slang": "006cf1e16c99c94234d9d87aa1640f4936cb9594cf71bd49713b93aa5adf65fc",
                 "slang/alphablend_shader_bwd_tensor.slang": "d1c5c23c61b25a2ef16909bdbf9a34e9d4419a3287a491da749c29e01909d471",
                 "slang/config.slang": "05a0eb37c73b05b789ac73a7688b3ee0d9e83cf94cbd9159049d297f96d18543",
                 "slang/utils.slang": "b1c2bcc8b05ef49b5e324a1f2e1b8e5550e37d1d4a0a41517a9383efdedd2f88"
@@ -164,7 +164,7 @@
         },
         "deterministic_backward.slang": {
             "sources": {
-                "slang/deterministic_backward.slang": "5f8081607b1de15609926b61499a6b867d412fefdd000ef54f269cef26854447"
+                "slang/deterministic_backward.slang": "05dc75991ac27f0533749c34be0507f26000b193d3e0fc8e8de885eca9a50104"
             },
             "outputs": {
                 "shader/generated/deterministic_backward_gather.spv": "69e6dce07c15dc344590e9cd9ccafec4194e2231658fce67da695af72cb1b172",

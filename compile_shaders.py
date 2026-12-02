@@ -32,6 +32,7 @@ class CompileConfig:
     slangc_path: Optional[Path] = None
     glslc_path: Optional[Path] = None
     max_workers: Optional[int] = None
+    ordered_packed_depth: bool = False
 
 
 @dataclass
@@ -341,6 +342,12 @@ class ShaderCompiler:
                 "GROUP_REDUCE_BEFORE_ATOMIC": 0, "DETERMINISTIC_PER_SPLAT": 1,
                 "DETERMINISTIC_TILE_WINDOW": 1,
             }),
+            ShaderJob("rasterize_backward_per_splat_window_depth_partials", {
+                "EXPORT_MODE": backward, "BACKWARD_MODE": 1,
+                "USE_SUBGROUP_OPERATIONS": 0, "SPLAT_BATCH_SIZE": 8,
+                "GROUP_REDUCE_BEFORE_ATOMIC": 0, "DETERMINISTIC_PER_SPLAT": 1,
+                "DETERMINISTIC_TILE_WINDOW": 1, "DETERMINISTIC_PACKED_DEPTH": 1,
+            }),
         ], ["config.slang", "utils.slang",
             "alphablend_shader_bwd_per_pixel.slang",
             "alphablend_shader_bwd_per_splat.slang",
@@ -352,6 +359,9 @@ class ShaderCompiler:
             ShaderJob("deterministic_backward_gather", {"ENTRY": 1}, fp_mode="precise"),
             ShaderJob("deterministic_backward_window_keys", {"ENTRY": 0, "DETERMINISTIC_TILE_WINDOW": 1}),
             ShaderJob("deterministic_backward_window_gather", {"ENTRY": 1, "DETERMINISTIC_TILE_WINDOW": 1}, fp_mode="precise"),
+            ShaderJob("deterministic_backward_window_depth_gather", {
+                "ENTRY": 1, "DETERMINISTIC_TILE_WINDOW": 1, "DETERMINISTIC_PACKED_DEPTH": 1,
+            }, fp_mode="precise"),
         ], []))
 
         # Tile Shaders
@@ -393,6 +403,11 @@ class ShaderCompiler:
             ShaderJob("temporal_depth_reproject_finalize", {"ENTRY": 1}),
         ], ["config.slang"]))
 
+        if not self.config.ordered_packed_depth:
+            jobs = [
+                (source, [job for job in group if not job.defines.get("DETERMINISTIC_PACKED_DEPTH")], deps)
+                for source, group, deps in jobs
+            ]
         return jobs
 
     def compile_all(self, force: bool = False) -> bool:
@@ -409,7 +424,8 @@ class ShaderCompiler:
                     continue
 
                 checksum = self._compute_checksum(self._slang_closure([source_file] + deps) if '.' in source_file else [source_file] + deps)
-                checksum_key = source_file#.rstrip('.slang')
+                ordered = any(job.defines.get("DETERMINISTIC_PACKED_DEPTH") for job in shader_jobs)
+                checksum_key = source_file + (":ordered_packed_depth" if ordered else "")
                 
                 if not force and not self._should_compile(checksum_key, checksum):
                     continue
@@ -448,6 +464,8 @@ def main():
                        help="Destination directory for compiled shaders")
     parser.add_argument("-j", "--jobs", type=int, help="Number of parallel jobs")
     parser.add_argument("--force", action="store_true", help="Force recompilation of all shaders")
+    parser.add_argument("--ordered-packed-depth", action="store_true",
+                        help="Include the opt-in ordered packed-depth shader roles")
     parser.add_argument("--manifest-only", action="store_true",
                         help="Rewrite shader/manifest.json from the files on disk without compiling")
     
@@ -459,7 +477,8 @@ def main():
         generated_dst_path=(args.dst / "generated"),
         slangc_path=args.slangc,
         glslc_path=args.glslc,
-        max_workers=args.jobs
+        max_workers=args.jobs,
+        ordered_packed_depth=args.ordered_packed_depth
     )
     additional_args = ''.join(f" {key}={value}" for (key, value) in [
         # ('-DOPTIMIZATION_LEVEL', OPTIMIZATION_LEVEL)

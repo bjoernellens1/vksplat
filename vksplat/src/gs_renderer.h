@@ -88,6 +88,7 @@ public:
         uint64_t scratch_buffer_allocations = 0;
         uint64_t layout_host_bytes = 0;
         bool extended_windows = false;
+        bool ordered_packed_depth = false;
         uint64_t layout_readback_slices = 0;
         uint64_t window_chunk_fences = 0;
         std::vector<uint32_t> window_chunks;
@@ -97,13 +98,14 @@ public:
                                     bool deterministic, bool external_strategy,
                                     size_t max_windows = 0, size_t scratch_budget = 0,
                                     DeterministicBackward::WindowLayout layout = DeterministicBackward::WindowLayout::Standard,
-                                    bool allow_legacy_group_freeze = false);
+                                    bool allow_legacy_group_freeze = false, bool ordered_packed_depth = false);
+    bool hasOrderedPackedDepthShaders() const;
     void checkStreamingRasterCapacity(const VulkanGSPipelineBuffers& buffers, size_t tiles) const;
     void checkRasterSortCapacity(const VulkanGSPipelineBuffers& buffers, size_t tiles,
                                  const VkPhysicalDeviceLimits& limits, bool streaming) const;
     bool supportsPerSplatProbeControls(const VulkanGSRendererUniforms& uniforms,
                                       const VulkanGSPipelineBuffers& buffers, bool external_strategy,
-                                      bool allow_legacy_group_freeze) const;
+                                      bool allow_legacy_group_freeze, bool ordered_packed_depth = false) const;
     const PerSplatProbeReceipt& perSplatProbeReceipt() const { return persplat_probe_receipt_; }
     // true when the backward pass of the scheduler pick `impl` is dispatched per pixel (2D) rather than per tile
     static bool backwardImplIsPerPixel(int impl) { return impl == 0; }
@@ -174,7 +176,8 @@ private:
     void executeRasterizeBackwardImpl(const VulkanGSRendererUniforms& uniforms,
                                       VulkanGSPipelineBuffers& buffers, const _VulkanBuffer* train_depth_weight_buf,
                                       BackwardTileOrder order, std::optional<uint32_t> single_tile = std::nullopt,
-                                      const DeterministicBackward::TileWindow* window = nullptr);
+                                      const DeterministicBackward::TileWindow* window = nullptr,
+                                      bool ordered_packed_depth = false);
     _VulkanBuffer ordered_backward_tile_;
     PerSplatProbeReceipt persplat_probe_receipt_;
     VulkanGSPipelineBuffers backward_radix_scratch_;
@@ -185,15 +188,18 @@ private:
                                                           DeterministicBackward::WindowLayout layout);
     void executePerSplatGather(const VulkanGSRendererUniforms& uniforms, VulkanGSPipelineBuffers& buffers,
                               const DeterministicBackward::Plan& plan,
-                              const DeterministicBackward::TileWindow* window = nullptr);
-    bool preparePerSplatProbeShaders(bool windowed = false);
-    std::array<ShaderInput, 6> backward_probe_shaders_;
+                              const DeterministicBackward::TileWindow* window = nullptr,
+                              bool ordered_packed_depth = false);
+    bool preparePerSplatProbeShaders(bool windowed = false, bool ordered_packed_depth = false);
+    std::array<ShaderInput, 8> backward_probe_shaders_;
     _ComputePipeline pipeline_backward_partials_ = _ComputePipeline(22);
     _ComputePipeline pipeline_backward_keys_ = _ComputePipeline(3);
     _ComputePipeline pipeline_backward_gather_ = _ComputePipeline(6);
     _ComputePipeline pipeline_backward_window_partials_ = _ComputePipeline(22);
     _ComputePipeline pipeline_backward_window_keys_ = _ComputePipeline(3);
     _ComputePipeline pipeline_backward_window_gather_ = _ComputePipeline(6);
+    _ComputePipeline pipeline_backward_window_depth_partials_ = _ComputePipeline(22);
+    _ComputePipeline pipeline_backward_window_depth_gather_ = _ComputePipeline(7);
 
     enum class RasterBackwardImpl {
         PerPixel = 0,

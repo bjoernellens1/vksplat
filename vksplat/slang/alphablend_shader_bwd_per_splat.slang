@@ -304,14 +304,19 @@ void main(
       #endif
       #if DETERMINISTIC_PER_SPLAT
         // Distinct active threads cover disjoint sorted intersection ordinals.
-        // Binding 8 holds cleared nine-lane records in this RGB-only probe.
+        // Binding 8 holds cleared partial records in sorted-intersection order.
+        #if DETERMINISTIC_PACKED_DEPTH
+          #define PARTIAL_COMPONENTS 10u
+        #else
+          #define PARTIAL_COMPONENTS 9u
+        #endif
         #if DETERMINISTIC_TILE_WINDOW
           #define _PARTIAL_ORDINAL (uint(splat_gid) - window.first_intersection)
         #else
           #define _PARTIAL_ORDINAL uint(splat_gid)
         #endif
         #define _GRADIENT_ADD(buffer, address, lane, value) \
-            _ATOMIC_ADD(out_v_xy_vs, 9u * _PARTIAL_ORDINAL + lane, value)
+            _ATOMIC_ADD(out_v_xy_vs, PARTIAL_COMPONENTS * _PARTIAL_ORDINAL + lane, value)
       #else
         #define _GRADIENT_ADD(buffer, address, lane, value) _ATOMIC_ADD(buffer, address, value)
       #endif
@@ -325,7 +330,13 @@ void main(
                 _GRADIENT_ADD(out_v_inv_cov_vs_opacity, 4*splat_id+2, 4, v_inv_cov_vs_opacity.z);
                 _GRADIENT_ADD(out_v_inv_cov_vs_opacity, 4*splat_id+3, 5, v_inv_cov_vs_opacity.w);
                 if (depth_enabled) {
+                  #if DETERMINISTIC_PACKED_DEPTH
+                    // One emitter owns this ordinal and processes all tile pixels.
+                    out_v_xy_vs.Store((PARTIAL_COMPONENTS * _PARTIAL_ORDINAL + 9u) * sizeof(float),
+                                      reinterpret<uint32_t>(v_depth));
+                  #else
                     _ATOMIC_ADD(out_v_depths, splat_id, v_depth);
+                  #endif
                 }
             }
             if (freeze != 2) {
@@ -342,6 +353,7 @@ void main(
         }
         #undef _GRADIENT_ADD
         #undef _PARTIAL_ORDINAL
+        #undef PARTIAL_COMPONENTS
 
     }  // for (int i = 0; i < rounds; i++)
 
