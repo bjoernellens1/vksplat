@@ -4558,6 +4558,11 @@ public:
     void cleanup() {
         stop_async_opt_worker();
         std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        if (trainer.isCommandBatchInProgress())
+            throw std::runtime_error("Cannot clean up with an open Vulkan command batch");
+        // Python can submit more work after the append, so its fence alone is insufficient.
+        if (!trainer.drainFailedSession(/*allow_append_fence=*/false))
+            throw std::runtime_error("Unable to confirm Vulkan queue retirement during cleanup");
         trainer.cleanupBuffers(buffers);
         trainer.cleanup();
     }

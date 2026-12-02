@@ -316,12 +316,12 @@ void VulkanGSPipeline::settleAppendRecording() {
 }
 
 
-bool VulkanGSPipeline::drainFailedSession() noexcept {
+bool VulkanGSPipeline::drainFailedSession(bool allow_append_fence) noexcept {
     if (device == VK_NULL_HANDLE)
         return true;
     const auto retired = [](VkResult result) { return result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST; };
     return retired(vkDeviceWaitIdle(device)) || retired(vkQueueWaitIdle(command_queue)) ||
-        (append_pending && retired(vkWaitForFences(device, 1, &append_fence, VK_TRUE, UINT64_MAX)));
+        (allow_append_fence && append_pending && retired(vkWaitForFences(device, 1, &append_fence, VK_TRUE, UINT64_MAX)));
 }
 
 

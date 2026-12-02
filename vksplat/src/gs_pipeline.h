@@ -98,7 +98,7 @@ public:
     };
     void endCommandBatch(bool use_fence = true);
     void waitIdle() { if (device != VK_NULL_HANDLE) vkDeviceWaitIdle(device); }
-    bool drainFailedSession() noexcept;
+    bool drainFailedSession(bool allow_append_fence = true) noexcept;
     bool checksCommandBatchResults() const noexcept {
         return strict_initialization_ || submission_capture_active_;
     }
