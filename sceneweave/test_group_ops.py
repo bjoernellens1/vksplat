@@ -208,6 +208,40 @@ def test_compact_without_retracted_groups_is_identity(tmp_path):
         assert np.array_equal(before[k], after[k]), k
 
 
+def test_compact_preserves_ago_telemetry_by_uid_with_untrained_births(tmp_path):
+    mod = _build(tmp_path, groups=(10, 13, 11))
+    try:
+        mod.set_ago_telemetry_enabled(True)
+        snapshot = mod.snapshot_ago_state()
+        n = len(snapshot["splat_uids"])
+        old_rows = np.arange(1, 8 * n + 1, dtype=np.float32).reshape(n, 8)
+        snapshot["ago_telemetry"] = old_rows.reshape(-1)
+        old_masks = np.where(np.arange(n) % 2, 48, 63).astype(np.uint32)
+        snapshot["per_gaussian_param_masks"] = old_masks
+        mod.restore_ago_state(snapshot)
+
+        # Appending without training leaves new splats beyond the telemetry buffer.
+        born = 9
+        mod.append_splats_preserving_optimizer(*sc.make_batch(np.random.default_rng(11), born, 14))
+        uids = np.asarray(mod.get_splat_uids()).copy()
+        survive = np.asarray(mod.get_splat_group_ids()) != 13
+        assert np.count_nonzero(~survive) == 48 and survive[-born:].all()
+        expected = np.concatenate((old_rows, np.zeros((born, 8), dtype=np.float32)))
+        expected_masks = np.concatenate((old_masks, np.full(born, 63, dtype=np.uint32)))
+
+        mod.retract_group_sparse(13)
+        index_map = np.asarray(mod.compact_retracted())
+        after = mod.snapshot_ago_state()
+
+        np.testing.assert_array_equal(index_map[survive], np.arange(survive.sum()))
+        np.testing.assert_array_equal(index_map[~survive], -1)
+        np.testing.assert_array_equal(after["splat_uids"], uids[survive])
+        np.testing.assert_array_equal(after["per_gaussian_param_masks"], expected_masks[survive])
+        np.testing.assert_array_equal(after["ago_telemetry"].reshape(-1, 8), expected[survive])
+    finally:
+        mod.cleanup()
+
+
 def _body(text, signature):
     start = text.index(signature)
     depth, i = 0, text.index("{", start)

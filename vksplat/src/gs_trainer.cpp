@@ -6237,7 +6237,7 @@ std::vector<int32_t> VulkanGSTrainer::compact_retracted(VulkanGSPipelineBuffers&
     uploadDeviceSlice(group_op_rows.deviceBuffer, 0, keep.data(), new_n * sizeof(uint32_t));
 
     // (buffer, 32-bit words per splat, SH block layout) of every per-splat buffer
-    const std::vector<std::tuple<_VulkanBuffer*, uint32_t, bool>> targets = {
+    std::vector<std::tuple<_VulkanBuffer*, uint32_t, bool>> targets = {
         {&buffers.sh_coeffs.deviceBuffer, 0, true}, {&buffers.g_sh_coeffs_1.deviceBuffer, 0, true},
         {&buffers.g_sh_coeffs_2.deviceBuffer, 0, true}, {&buffers.xyz_ws.deviceBuffer, 3, false},
         {&buffers.rotations.deviceBuffer, 4, false}, {&buffers.scales_opacs.deviceBuffer, 4, false},
@@ -6247,6 +6247,19 @@ std::vector<int32_t> VulkanGSTrainer::compact_retracted(VulkanGSPipelineBuffers&
         {&buffers.g_rotations.deviceBuffer, 8, false}, {&buffers.g_scales_opacs.deviceBuffer, 8, false},
         {&buffers.default_grad.deviceBuffer, 2, false}, {&buffers.default_radii.deviceBuffer, 1, false},
     };
+    if (ago_telemetry_enabled_) {
+        // Appends can add rows before the next optimizer step allocates their counters.
+        // Pad those source rows with zeros before gathering an arbitrary survivor set.
+        if (ago_telemetry_buf_.deviceSize() < 8 * old_n) {
+            DEVICE_GUARD;
+            if (ago_telemetry_buf_.deviceSize() != 0) {
+                bufferMemoryBarrier({{ago_telemetry_buf_.deviceBuffer, TRANSFER_COMPUTE_SHADER_READ_WRITE}},
+                                    TRANSFER_READ_WRITE);
+            }
+            resizeAndCopyDeviceBuffer(ago_telemetry_buf_, 8 * old_n, true);
+        }
+        targets.emplace_back(&ago_telemetry_buf_.deviceBuffer, 8, false);
+    }
     auto new_bytes_of = [&](uint32_t words, bool sh) {
         return sh ? _CEIL_ROUND(new_n, SH_REORDER_SIZE) * 12 * 4 * sizeof(float) : new_n * words * sizeof(uint32_t);
     };
@@ -6265,8 +6278,10 @@ std::vector<int32_t> VulkanGSTrainer::compact_retracted(VulkanGSPipelineBuffers&
             if (db->buffer == VK_NULL_HANDLE || new_bytes > db->size)
                 continue;  // never sized for all splats (e.g. unused densification statistics)
             const size_t padded = _CEIL_ROUND(new_n, SH_REORDER_SIZE);
+            const auto source_scope = db == &ago_telemetry_buf_.deviceBuffer
+                ? TRANSFER_COMPUTE_SHADER_READ_WRITE : COMPUTE_SHADER_READ_WRITE;
             bufferMemoryBarrier({
-                { *db, COMPUTE_SHADER_READ_WRITE },
+                { *db, source_scope },
                 { compact_scratch.deviceBuffer, COMPUTE_SHADER_READ },
                 { group_op_rows.deviceBuffer, TRANSFER_WRITE },
             }, TRANSFER_READ_WRITE);
@@ -6289,6 +6304,10 @@ std::vector<int32_t> VulkanGSTrainer::compact_retracted(VulkanGSPipelineBuffers&
         }
         barrierAllGaussParams(buffers);
         bufferMemoryBarrier({{ buffers.group_ids.deviceBuffer, COMPUTE_SHADER_WRITE }}, COMPUTE_SHADER_READ);
+        if (ago_telemetry_enabled_) {
+            bufferMemoryBarrier({{ago_telemetry_buf_.deviceBuffer, COMPUTE_SHADER_WRITE}},
+                                TRANSFER_COMPUTE_SHADER_READ_WRITE);
+        }
     }
 
     auto remap = [&](std::vector<int32_t>& v) {
