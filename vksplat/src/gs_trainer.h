@@ -305,6 +305,7 @@ public:
     };
     void set_per_gaussian_param_masks(const uint32_t* masks, size_t count);
     void clear_per_gaussian_param_masks();
+    void refreshActiveIndicesFromParamMasks(size_t total_splats);
     void reset_work_elimination_counters();
     bool has_per_gaussian_param_masks() const { return per_gaussian_param_mask_count_ > 0u; }
     size_t get_per_gaussian_param_mask_count() const { return per_gaussian_param_mask_count_; }

@@ -1545,6 +1545,16 @@ public:
         }
     }
 
+    py::array_t<uint32_t> get_per_gaussian_param_masks() const {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        const auto& pg_masks = trainer.get_per_gaussian_param_masks_host();
+        return py::array_t<uint32_t>(
+            { static_cast<py::ssize_t>(pg_masks.size()) },
+            { static_cast<py::ssize_t>(sizeof(uint32_t)) },
+            pg_masks.data()
+        );
+    }
+
     py::dict set_active_indices(
         py::array_t<uint32_t, py::array::c_style | py::array::forcecast> indices
     ) {
@@ -5010,6 +5020,8 @@ PYBIND11_MODULE(vksplat, m) {
         .def("clear_per_gaussian_param_masks", &VkSplat::clear_per_gaussian_param_masks,
              "Disable per-Gaussian parameter-permission bitmasking (restores default full-mask path)",
              py::arg("clear_active_indices") = false)
+        .def("get_per_gaussian_param_masks", &VkSplat::get_per_gaussian_param_masks,
+             "Return host mirror of per-Gaussian parameter-permission bitmasks uint32[N] without GPU sync")
         .def("set_active_indices", &VkSplat::set_active_indices,
              "Upload compact active_indices uint32[K] for W31.5 active-set backward optimizer dispatch",
              py::arg("indices"))

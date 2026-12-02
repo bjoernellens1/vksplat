@@ -1292,13 +1292,32 @@ void VulkanGSTrainer::set_per_gaussian_param_masks(const uint32_t* masks, size_t
     HOST_GUARD;
     resizeDeviceBuffer(per_gaussian_param_masks_buf_, count);
     uploadDeviceSlice(per_gaussian_param_masks_buf_.deviceBuffer, 0, masks, count * sizeof(uint32_t));
-    per_gaussian_param_masks_host_.assign(masks, masks + count);
+    if (masks != per_gaussian_param_masks_host_.data()) {
+        per_gaussian_param_masks_host_.assign(masks, masks + count);
+    } else if (per_gaussian_param_masks_host_.size() != count) {
+        per_gaussian_param_masks_host_.resize(count);
+    }
     per_gaussian_param_mask_count_ = count;
 }
 
 void VulkanGSTrainer::clear_per_gaussian_param_masks() {
     per_gaussian_param_mask_count_ = 0u;
     per_gaussian_param_masks_host_.clear();
+}
+
+void VulkanGSTrainer::refreshActiveIndicesFromParamMasks(size_t total_splats) {
+    std::vector<uint32_t> active;
+    active.reserve(total_splats);
+    const size_t n_masked = std::min(per_gaussian_param_masks_host_.size(), total_splats);
+    for (size_t i = 0; i < n_masked; ++i) {
+        if (per_gaussian_param_masks_host_[i] != 0u) {
+            active.push_back(static_cast<uint32_t>(i));
+        }
+    }
+    for (size_t i = n_masked; i < total_splats; ++i) {
+        active.push_back(static_cast<uint32_t>(i));
+    }
+    set_active_indices_gpu(active, total_splats);
 }
 
 void VulkanGSTrainer::reset_work_elimination_counters() {
@@ -3452,6 +3471,11 @@ void VulkanGSTrainer::executeDefaultPostBackward(
             }
         }
 
+        const bool had_active_dispatch =
+            use_active_index_dispatch_ &&
+            !use_ago_indirect_dispatch_ &&
+            (active_set_generation_ == map_generation_);
+
         auto syncHostMetadataSize = [&](size_t expected_n) {
             if (!splat_group_ids.empty() && splat_group_ids.size() != expected_n)
                 splat_group_ids.resize(expected_n, -1);
@@ -3463,6 +3487,8 @@ void VulkanGSTrainer::executeDefaultPostBackward(
                 splat_anchors_host.resize(8 * expected_n, 0.0f);
             if (use_local_cell_credits_ && splat_cell_ids.size() != expected_n)
                 splat_cell_ids.resize(expected_n, -1);
+            if (!per_gaussian_param_masks_host_.empty() && per_gaussian_param_masks_host_.size() != expected_n)
+                per_gaussian_param_masks_host_.resize(expected_n, 63u);
         };
 
         if (num_dupli + num_split > 0) {
@@ -3500,7 +3526,7 @@ void VulkanGSTrainer::executeDefaultPostBackward(
                 splat_uids[base_n + static_cast<size_t>(k)] = next_splat_uid_++;
             }
             if (splat_group_ids.empty() && splat_entity_ids.empty() && splat_states.empty() &&
-                splat_anchors_host.empty() && !use_local_cell_credits_)
+                splat_anchors_host.empty() && !use_local_cell_credits_ && per_gaussian_param_masks_host_.empty())
                 return;
             syncHostMetadataSize(base_n);
             copyFromDevice(buffers._temp_indices);
@@ -3516,6 +3542,7 @@ void VulkanGSTrainer::executeDefaultPostBackward(
             if (!splat_entity_ids.empty()) extendScalar(splat_entity_ids, int32_t(-1));
             if (!splat_states.empty()) extendScalar(splat_states, uint32_t(5u));
             if (use_local_cell_credits_) extendScalar(splat_cell_ids, int32_t(-1));
+            if (!per_gaussian_param_masks_host_.empty()) extendScalar(per_gaussian_param_masks_host_, uint32_t(63u));
             if (!splat_anchors_host.empty()) {
                 splat_anchors_host.resize(8 * (base_n + static_cast<size_t>(count)), 0.0f);
                 for (int k = 0; k < count && (size_t)k < buffers._temp_indices.size(); ++k) {
@@ -3672,7 +3699,8 @@ void VulkanGSTrainer::executeDefaultPostBackward(
 
         if (num_prune > 0) {
             if (!splat_group_ids.empty() || !splat_entity_ids.empty() || !splat_states.empty() ||
-                !splat_anchors_host.empty() || use_local_cell_credits_ || !splat_uids.empty()) {
+                !splat_anchors_host.empty() || use_local_cell_credits_ || !splat_uids.empty() ||
+                !per_gaussian_param_masks_host_.empty()) {
                 syncHostMetadataSize(num_splats);
                 copyFromDevice(buffers.default_keep_mask);
                 auto filterScalar = [&](auto& vec, auto fill) {
@@ -3691,6 +3719,7 @@ void VulkanGSTrainer::executeDefaultPostBackward(
                 if (!splat_uids.empty()) filterScalar(splat_uids, uint64_t(0u));
                 if (!splat_states.empty()) filterScalar(splat_states, uint32_t(5u));
                 if (use_local_cell_credits_) filterScalar(splat_cell_ids, int32_t(-1));
+                if (!per_gaussian_param_masks_host_.empty()) filterScalar(per_gaussian_param_masks_host_, uint32_t(63u));
                 if (!splat_anchors_host.empty()) {
                     std::vector<float> kept_anc(8 * num_keep, 0.0f);
                     size_t dst_k = 0;
@@ -3808,6 +3837,17 @@ void VulkanGSTrainer::executeDefaultPostBackward(
                 bufferMemoryBarrier({
                     { buffers.splat_cell_ids.deviceBuffer, TRANSFER_WRITE },
                 }, COMPUTE_SHADER_READ_WRITE);
+            }
+            if (!per_gaussian_param_masks_host_.empty()) {
+                per_gaussian_param_masks_host_.resize(buffers.num_splats, 63u);
+                if (buffers.num_splats > 0) {
+                    set_per_gaussian_param_masks(per_gaussian_param_masks_host_.data(), buffers.num_splats);
+                    if (had_active_dispatch) {
+                        refreshActiveIndicesFromParamMasks(buffers.num_splats);
+                    }
+                } else {
+                    clear_per_gaussian_param_masks();
+                }
             }
         }
 
@@ -4033,9 +4073,13 @@ void VulkanGSTrainer::executeMCMCStrategyPass(
                 }
             );
 
-            // MC-1: Update splat_group_ids, splat_entity_ids, splat_uids, splat_states, splat_anchors_host, splat_cell_ids for relocated dead splats
+            // MC-1: Update splat_group_ids, splat_entity_ids, splat_uids, splat_states, splat_anchors_host, splat_cell_ids, per_gaussian_param_masks for relocated dead splats
+            const bool had_active_dispatch_reloc =
+                use_active_index_dispatch_ &&
+                !use_ago_indirect_dispatch_ &&
+                (active_set_generation_ == map_generation_);
             bumpMapGeneration();
-            if (!splat_group_ids.empty() || !splat_states.empty() || use_local_cell_credits_ || !splat_uids.empty()) {
+            if (!splat_group_ids.empty() || !splat_states.empty() || use_local_cell_credits_ || !splat_uids.empty() || !per_gaussian_param_masks_host_.empty()) {
                 copyFromDevice(buffers.mcmc_index_map);
                 if (!splat_group_ids.empty() && splat_group_ids.size() < num_splats)
                     splat_group_ids.resize(num_splats, -1);
@@ -4053,11 +4097,14 @@ void VulkanGSTrainer::executeMCMCStrategyPass(
                     splat_anchors_host.resize(8 * num_splats, 0.0f);
                 if (use_local_cell_credits_ && splat_cell_ids.size() < num_splats)
                     splat_cell_ids.resize(num_splats, -1);
+                if (!per_gaussian_param_masks_host_.empty() && per_gaussian_param_masks_host_.size() < num_splats)
+                    per_gaussian_param_masks_host_.resize(num_splats, 63u);
                 std::vector<int32_t> old_gids = splat_group_ids;
                 std::vector<int32_t> old_eids = splat_entity_ids;
                 std::vector<uint32_t> old_sts = splat_states;
                 std::vector<float> old_anc = splat_anchors_host;
                 std::vector<int32_t> old_cids = splat_cell_ids;
+                std::vector<uint32_t> old_masks = per_gaussian_param_masks_host_;
                 for (size_t i = 0; i < num_splats && i < buffers.mcmc_index_map.size(); ++i) {
                     int32_t src = buffers.mcmc_index_map[i];
                     if (src >= 0 && (size_t)src < num_splats && (size_t)src != i) {
@@ -4083,6 +4130,9 @@ void VulkanGSTrainer::executeMCMCStrategyPass(
                         if (use_local_cell_credits_) {
                             splat_cell_ids[i] = old_cids[src];
                         }
+                        if (!per_gaussian_param_masks_host_.empty()) {
+                            per_gaussian_param_masks_host_[i] = old_masks[src];
+                        }
                     }
                 }
                 if (!splat_group_ids.empty()) {
@@ -4101,6 +4151,15 @@ void VulkanGSTrainer::executeMCMCStrategyPass(
                     buffers.splat_cell_ids.assign(splat_cell_ids.begin(), splat_cell_ids.begin() + num_splats);
                     copyToDevice(buffers.splat_cell_ids);
                     splat_cell_ids_dirty_ = false;
+                }
+                if (!per_gaussian_param_masks_host_.empty()) {
+                    if (per_gaussian_param_masks_host_.size() > num_splats) {
+                        per_gaussian_param_masks_host_.resize(num_splats);
+                    }
+                    set_per_gaussian_param_masks(per_gaussian_param_masks_host_.data(), num_splats);
+                    if (had_active_dispatch_reloc) {
+                        refreshActiveIndicesFromParamMasks(num_splats);
+                    }
                 }
             }
             mcmc_relocated_count += (size_t)num_relocate;
@@ -4167,7 +4226,7 @@ void VulkanGSTrainer::executeMCMCStrategyPass(
                 pipeline_mcmc.compute_probs,
                 {
                     buffers.scales_opacs.deviceBuffer,
-                    buffers.mcmc_sample_probs.deviceBuffer,
+                    resizeDeviceBuffer(buffers.mcmc_sample_probs, num_splats),
                     buffers.group_ids.deviceBuffer,
                     buffers.group_state.deviceBuffer,
                     buffers.splat_state.deviceBuffer,
@@ -4258,7 +4317,11 @@ void VulkanGSTrainer::executeMCMCStrategyPass(
                 for (size_t k = 0; k < num_add; ++k) {
                     splat_uids[num_splats + k] = next_splat_uid_++;
                 }
-                if (!splat_group_ids.empty() || !splat_states.empty() || use_local_cell_credits_) {
+                const bool had_active_dispatch_add =
+                    use_active_index_dispatch_ &&
+                    !use_ago_indirect_dispatch_ &&
+                    (active_set_generation_ == map_generation_);
+                if (!splat_group_ids.empty() || !splat_states.empty() || use_local_cell_credits_ || !per_gaussian_param_masks_host_.empty()) {
                     copyFromDevice(buffers.mcmc_index_map);
                     if (!splat_group_ids.empty()) {
                         if (splat_group_ids.size() < num_splats)
@@ -4285,6 +4348,11 @@ void VulkanGSTrainer::executeMCMCStrategyPass(
                             splat_cell_ids.resize(num_splats, -1);
                         splat_cell_ids.resize(new_num_splats, -1);
                     }
+                    if (!per_gaussian_param_masks_host_.empty()) {
+                        if (per_gaussian_param_masks_host_.size() < num_splats)
+                            per_gaussian_param_masks_host_.resize(num_splats, 63u);
+                        per_gaussian_param_masks_host_.resize(new_num_splats, 63u);
+                    }
                     for (size_t k = 0; k < num_add && k < buffers.mcmc_index_map.size(); ++k) {
                         int32_t src = buffers.mcmc_index_map[k];
                         if (src >= 0 && (size_t)src < num_splats) {
@@ -4305,6 +4373,9 @@ void VulkanGSTrainer::executeMCMCStrategyPass(
                                 splat_cell_ids[num_splats + k] = cid;
                                 if (cid >= 0 && static_cast<size_t>(cid) < cell_credits_host.size())
                                     cell_credits_host[cid] = std::max<int32_t>(0, cell_credits_host[cid] - 1);
+                            }
+                            if (!per_gaussian_param_masks_host_.empty()) {
+                                per_gaussian_param_masks_host_[num_splats + k] = per_gaussian_param_masks_host_[src];
                             }
                         }
                     }
@@ -4380,6 +4451,12 @@ void VulkanGSTrainer::executeMCMCStrategyPass(
                 }
                 buffers.num_splats = new_num_splats;
                 bumpMapGeneration();
+                if (!per_gaussian_param_masks_host_.empty()) {
+                    set_per_gaussian_param_masks(per_gaussian_param_masks_host_.data(), new_num_splats);
+                    if (had_active_dispatch_add) {
+                        refreshActiveIndicesFromParamMasks(new_num_splats);
+                    }
+                }
                 mcmc_added_count += num_add;
             } else {
                 num_add = 0;
@@ -4468,6 +4545,10 @@ void VulkanGSTrainer::executeMortonSorting(
     // PerfTimer::Timer<PerfTimer::MortonSorting> timer(this);
     DEVICE_GUARD;
 
+    const bool had_active_dispatch_sort =
+        use_active_index_dispatch_ &&
+        !use_ago_indirect_dispatch_ &&
+        (active_set_generation_ == map_generation_);
     bumpMapGeneration();
     uint32_t num_splats = (uint32_t)buffers.num_splats;
 
@@ -4562,9 +4643,10 @@ void VulkanGSTrainer::executeMortonSorting(
     applyIndex(buffers.default_grad, 2);
     barrierAllGaussParams(buffers);
 
-    // MC-1: Permute splat_group_ids, splat_entity_ids, splat_uids, splat_states, splat_anchors_host, and splat_cell_ids to match Morton-sorted order
+    // MC-1: Permute splat_group_ids, splat_entity_ids, splat_uids, splat_states, splat_anchors_host, splat_cell_ids, and per_gaussian_param_masks to match Morton-sorted order
     if (!splat_group_ids.empty() || !splat_entity_ids.empty() || !splat_states.empty() ||
-        !splat_anchors_host.empty() || use_local_cell_credits_ || !splat_uids.empty()) {
+        !splat_anchors_host.empty() || use_local_cell_credits_ || !splat_uids.empty() ||
+        !per_gaussian_param_masks_host_.empty()) {
         copyFromDevice(buffers.sorted_gauss_idx());
         const auto& idx_buf = buffers.sorted_gauss_idx();
         auto permuteScalar = [&](auto& vec, auto fill) {
@@ -4616,6 +4698,15 @@ void VulkanGSTrainer::executeMortonSorting(
                 copyToDevice(buffers.splat_cell_ids);
             }
             splat_cell_ids_dirty_ = false;
+        }
+        if (!per_gaussian_param_masks_host_.empty()) {
+            permuteScalar(per_gaussian_param_masks_host_, uint32_t(63u));
+            if (num_splats > 0) {
+                set_per_gaussian_param_masks(per_gaussian_param_masks_host_.data(), num_splats);
+                if (had_active_dispatch_sort) {
+                    refreshActiveIndicesFromParamMasks(num_splats);
+                }
+            }
         }
     }
 
@@ -6451,6 +6542,34 @@ size_t VulkanGSTrainer::append_splats_preserving_optimizer(
     const size_t g_first = old_n / R, g_last = (new_n - 1) / R;
     const size_t sh_vec4 = (R > 1 ? ((g_last - g_first + 1) * R - old_n % R) : n_add) * kShVec4;
 
+    std::vector<uint32_t> add_sst(n_add, 0xFFFFFFFFu);
+    if (new_splat_states != nullptr) {
+        std::memcpy(add_sst.data(), new_splat_states, n_add * sizeof(uint32_t));
+    } else if (!splat_states.empty()) {
+        // Defer grouped splats (gid >= 0) to group_state (0xFFFFFFFFu = LEGACY_GROUP) so
+        // NORMAL measured groups (e.g., NEW_RESIDUAL=3) are NEVER frozen as PREDICTED_UNOBSERVED (0u),
+        // while IMAGINED groups (group_state==1) stay frozen until explicitly unlocked per-splat.
+        for (size_t i = 0; i < n_add; ++i)
+            add_sst[i] = (add_gids[i] >= 0) ? 0xFFFFFFFFu : 5u;
+    }
+
+    const bool has_pg_masks = !per_gaussian_param_masks_host_.empty();
+    std::vector<uint32_t> add_pgm;
+    if (has_pg_masks) {
+        add_pgm.resize(n_add, 63u);
+        for (size_t i = 0; i < n_add; ++i) {
+            if (add_sst[i] != 0xFFFFFFFFu) {
+                const uint32_t base = add_sst[i] & 0xFFFFu;
+                if (base == 0u || base == 4u)
+                    add_pgm[i] = 0u;
+            }
+        }
+    }
+    const bool inline_pg_mask_copy =
+        has_pg_masks &&
+        (per_gaussian_param_masks_host_.size() >= old_n) &&
+        (per_gaussian_param_masks_buf_.deviceSize() >= old_n);
+
     const size_t off_xyz = 0;
     const size_t off_rot = off_xyz + 3 * n_add * sizeof(float);
     const size_t off_so = off_rot + 4 * n_add * sizeof(float);
@@ -6463,22 +6582,22 @@ size_t VulkanGSTrainer::append_splats_preserving_optimizer(
         (active_set_generation_ == map_generation_) &&
         (static_cast<size_t>(active_splat_count_) <= old_n);
     const uint32_t old_active_count = active_splat_count_;
+    std::vector<uint32_t> add_active;
+    if (preserve_active_idx) {
+        add_active.reserve(n_add);
+        for (size_t k = 0; k < n_add; ++k) {
+            if (!has_pg_masks || add_pgm[k] != 0u) {
+                add_active.push_back(static_cast<uint32_t>(old_n + k));
+            }
+        }
+    }
     const size_t off_act = off_cid + cid_bytes;
-    const size_t act_bytes = preserve_active_idx ? n_add * sizeof(uint32_t) : 0;
-    const size_t off_sh = off_act + act_bytes;
+    const size_t act_bytes = add_active.size() * sizeof(uint32_t);
+    const size_t off_pgm = off_act + act_bytes;
+    const size_t pgm_bytes = inline_pg_mask_copy ? n_add * sizeof(uint32_t) : 0;
+    const size_t off_sh = off_pgm + pgm_bytes;
     const size_t sh_bytes = (new_sh_coeffs != nullptr) ? (sh_vec4 * 4 * sizeof(float)) : 0;
     const size_t staging_bytes = off_sh + sh_bytes;
-
-    std::vector<uint32_t> add_sst(n_add, 0xFFFFFFFFu);
-    if (new_splat_states != nullptr) {
-        std::memcpy(add_sst.data(), new_splat_states, n_add * sizeof(uint32_t));
-    } else if (!splat_states.empty()) {
-        // Defer grouped splats (gid >= 0) to group_state (0xFFFFFFFFu = LEGACY_GROUP) so
-        // NORMAL measured groups (e.g., NEW_RESIDUAL=3) are NEVER frozen as PREDICTED_UNOBSERVED (0u),
-        // while IMAGINED groups (group_state==1) stay frozen until explicitly unlocked per-splat.
-        for (size_t i = 0; i < n_add; ++i)
-            add_sst[i] = (add_gids[i] >= 0) ? 0xFFFFFFFFu : 5u;
-    }
 
     uint8_t* stage = beginAppendRecording(staging_bytes);
     const VkCommandBuffer cb = appendCommandBuffer();
@@ -6499,11 +6618,11 @@ size_t VulkanGSTrainer::append_splats_preserving_optimizer(
     std::memcpy(stage + off_sst, add_sst.data(), n_add * sizeof(uint32_t));
     if (use_local_cell_credits_)
         std::fill_n(reinterpret_cast<int32_t*>(stage + off_cid), n_add, -1);
-    if (preserve_active_idx) {
-        uint32_t* st_act = reinterpret_cast<uint32_t*>(stage + off_act);
-        for (size_t k = 0; k < n_add; ++k) {
-            st_act[k] = static_cast<uint32_t>(old_n + k);
-        }
+    if (!add_active.empty()) {
+        std::memcpy(stage + off_act, add_active.data(), act_bytes);
+    }
+    if (inline_pg_mask_copy) {
+        std::memcpy(stage + off_pgm, add_pgm.data(), pgm_bytes);
     }
 
     struct Vec4 { float v[4]; };
@@ -6574,8 +6693,8 @@ size_t VulkanGSTrainer::append_splats_preserving_optimizer(
     grow(buffers.splat_state, new_n, false);
     if (use_local_cell_credits_)
         grow(buffers.splat_cell_ids, new_n, false);
-    if (preserve_active_idx) {
-        const size_t active_new_elems = static_cast<size_t>(old_active_count) + n_add;
+    if (preserve_active_idx && !add_active.empty()) {
+        const size_t active_new_elems = static_cast<size_t>(old_active_count) + add_active.size();
         const size_t active_copy_bytes = static_cast<size_t>(old_active_count) * sizeof(uint32_t);
         const size_t active_new_bytes = active_new_elems * sizeof(uint32_t);
         _VulkanBuffer& adb = active_indices_buf_.deviceBuffer;
@@ -6594,6 +6713,8 @@ size_t VulkanGSTrainer::append_splats_preserving_optimizer(
         }
         adb.size = active_new_bytes;
     }
+    if (inline_pg_mask_copy)
+        grow(per_gaussian_param_masks_buf_, new_n, false);
     if (!splat_anchors_host.empty())
         grow(buffers.splat_anchor, 8 * new_n, true);
     // optimizer moments and densification statistics of existing splats are preserved, new ones start at zero
@@ -6630,9 +6751,13 @@ size_t VulkanGSTrainer::append_splats_preserving_optimizer(
         VkBufferCopy region{off_cid, old_n * sizeof(int32_t), n_add * sizeof(int32_t)};
         vkCmdCopyBuffer(cb, src, buffers.splat_cell_ids.deviceBuffer.buffer, 1, &region);
     }
-    if (preserve_active_idx) {
-        VkBufferCopy region{off_act, static_cast<size_t>(old_active_count) * sizeof(uint32_t), n_add * sizeof(uint32_t)};
+    if (preserve_active_idx && !add_active.empty()) {
+        VkBufferCopy region{off_act, static_cast<size_t>(old_active_count) * sizeof(uint32_t), act_bytes};
         vkCmdCopyBuffer(cb, src, active_indices_buf_.deviceBuffer.buffer, 1, &region);
+    }
+    if (inline_pg_mask_copy) {
+        VkBufferCopy region{off_pgm, old_n * sizeof(uint32_t), pgm_bytes};
+        vkCmdCopyBuffer(cb, src, per_gaussian_param_masks_buf_.deviceBuffer.buffer, 1, &region);
     }
     if (!sh_regions.empty()) {
         vkCmdCopyBuffer(cb, src, buffers.sh_coeffs.deviceBuffer.buffer, (uint32_t)sh_regions.size(), sh_regions.data());
@@ -6668,10 +6793,21 @@ size_t VulkanGSTrainer::append_splats_preserving_optimizer(
         splat_cell_ids.resize(new_n, -1);
         splat_cell_ids_dirty_ = false;
     }
+    if (has_pg_masks) {
+        if (per_gaussian_param_masks_host_.size() < old_n)
+            per_gaussian_param_masks_host_.resize(old_n, 63u);
+        per_gaussian_param_masks_host_.resize(new_n, 63u);
+        std::memcpy(per_gaussian_param_masks_host_.data() + old_n, add_pgm.data(), n_add * sizeof(uint32_t));
+        if (inline_pg_mask_copy) {
+            per_gaussian_param_mask_count_ = new_n;
+        } else {
+            set_per_gaussian_param_masks(per_gaussian_param_masks_host_.data(), new_n);
+        }
+    }
     buffers.num_splats = new_n;
     bumpMapGeneration();
     if (preserve_active_idx) {
-        active_splat_count_ = static_cast<uint32_t>(static_cast<size_t>(old_active_count) + n_add);
+        active_splat_count_ = static_cast<uint32_t>(static_cast<size_t>(old_active_count) + add_active.size());
         use_active_index_dispatch_ = (new_n > 0 && static_cast<size_t>(active_splat_count_) < new_n);
         active_set_generation_ = map_generation_;
     }
