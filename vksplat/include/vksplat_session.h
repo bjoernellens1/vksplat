@@ -34,6 +34,7 @@ enum {
     VKSPLAT_SESSION_OPTIMIZER_QUARANTINED = 10,
     VKSPLAT_SESSION_STALE_OPTIMIZER_CURSOR = 11,
     VKSPLAT_SESSION_RENDER_QUARANTINED = 12,
+    VKSPLAT_SESSION_CHECKPOINT_QUARANTINED = 13,
 };
 
 VKSPLAT_SESSION_API uint32_t vksplat_session_abi_version(void);
@@ -399,6 +400,50 @@ VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_read_measured_adam_v1(
 VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_read_adam_at_cursor_v1(
     VkSplatSession *session, uint64_t expected_generation, uint32_t expected_optimizer_step,
     const VkSplatMeasuredAdamOutputV1 *output
+);
+
+typedef int32_t (*VkSplatCheckpointReadAtV1)(void* context, uint64_t offset, uint8_t* output, uint64_t byte_count);
+typedef int32_t (*VkSplatCheckpointWriteV1)(void* context, const uint8_t* input, uint64_t byte_count);
+typedef int32_t (*VkSplatCheckpointVerifySlotV1)(void* context, uint64_t train_slot,
+                                                 const char* source_id, uint32_t source_id_bytes);
+
+typedef struct VkSplatMeasuredCheckpointInfoV1 {
+    uint64_t native_bytes;
+    uint64_t map_generation;
+    uint64_t live_splats;
+    uint64_t train_slots;
+    uint64_t validation_slots;
+    uint64_t last_append_slot;
+    uint64_t last_optimized_slot;
+    uint64_t last_optimized_append_slot;
+    uint64_t last_optimized_generation;
+    uint64_t last_uid;
+    uint64_t next_uid;
+    uint64_t last_timestamp_bits;
+    uint32_t optimizer_step;
+    uint32_t muted_seed_splats;
+    float world_to_normalized_row_major[16];
+    float scene_scale;
+    uint32_t reserved;
+} VkSplatMeasuredCheckpointInfoV1;
+
+/* Checkpoint callbacks return zero on success and must not re-enter the session.
+ * Reads and writes request at most 1 MiB per callback. The reader must supply
+ * stable, authenticated bytes on both passes. The verifier is called once per
+ * slot in order during typed preflight, before restore uploads any state.
+ * Restore takes a fresh unpublished, muted seed candidate. Failures leave the
+ * output descriptor untouched. Release a CHECKPOINT_QUARANTINED candidate. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_checkpoint_info_v1(
+    VkSplatSession *session, uint64_t expected_generation, uint32_t expected_optimizer_step,
+    VkSplatMeasuredCheckpointInfoV1 *out
+);
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_write_checkpoint_v1(
+    VkSplatSession *session, uint64_t expected_generation, uint32_t expected_optimizer_step,
+    VkSplatCheckpointWriteV1 write, void* context
+);
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_restore_checkpoint_v1(
+    VkSplatSession *candidate, uint64_t native_bytes, VkSplatCheckpointReadAtV1 read_at,
+    VkSplatCheckpointVerifySlotV1 verify_slot, void* context, VkSplatMeasuredCheckpointInfoV1 *out
 );
 
 #ifdef __cplusplus

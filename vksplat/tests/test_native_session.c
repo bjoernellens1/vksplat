@@ -1,10 +1,59 @@
 #include "vksplat_session.h"
 
 #include <stdio.h>
+#include <string.h>
 
 #define CHECK(condition) do { \
     if (!(condition)) { fprintf(stderr, "Failed: %s\n", #condition); return 1; } \
 } while (0)
+
+static int32_t checkpoint_write(void *context, const uint8_t *bytes, uint64_t count) {
+    (void)bytes;
+    (void)count;
+    ++*(unsigned *)context;
+    return 1;
+}
+
+static int32_t checkpoint_read(void *context, uint64_t offset, uint8_t *bytes, uint64_t count) {
+    (void)offset;
+    (void)bytes;
+    (void)count;
+    ++*(unsigned *)context;
+    return 1;
+}
+
+static int32_t checkpoint_verify_slot(void *context, uint64_t slot, const char *id, uint32_t length) {
+    (void)slot;
+    (void)id;
+    (void)length;
+    ++*(unsigned *)context;
+    return 1;
+}
+
+static int check_checkpoint_refusal(VkSplatSession *session) {
+    _Static_assert(sizeof(VkSplatMeasuredCheckpointInfoV1) == 176, "Unexpected checkpoint C layout");
+    VkSplatMeasuredCheckpointInfoV1 output;
+    memset(&output, 0x5a, sizeof(output));
+    unsigned char before[sizeof(output)];
+    memcpy(before, &output, sizeof(output));
+    unsigned calls = 0;
+    CHECK(vksplat_session_checkpoint_info_v1(NULL, 1, 1, &output) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_checkpoint_info_v1(session, 0, 1, &output) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_checkpoint_info_v1(session, 1, 0, &output) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_checkpoint_info_v1(session, 1, 1, &output) == VKSPLAT_SESSION_BAD_STATE);
+    CHECK(vksplat_session_write_checkpoint_v1(session, 1, 1, NULL, &calls) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_write_checkpoint_v1(session, 1, 1, checkpoint_write, &calls) == VKSPLAT_SESSION_BAD_STATE);
+    CHECK(vksplat_session_restore_checkpoint_v1(session, 1, NULL, checkpoint_verify_slot, &calls, &output) ==
+          VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_restore_checkpoint_v1(session, 1, checkpoint_read, NULL, &calls, &output) ==
+          VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_restore_checkpoint_v1(session, 0, checkpoint_read, checkpoint_verify_slot, &calls, &output) ==
+          VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_restore_checkpoint_v1(session, 1, checkpoint_read, checkpoint_verify_slot, &calls, &output) ==
+          VKSPLAT_SESSION_BAD_STATE);
+    CHECK(calls == 0 && memcmp(before, &output, sizeof(output)) == 0);
+    return 0;
+}
 
 int main(void) {
     VkSplatSession *first = NULL;
@@ -20,6 +69,7 @@ int main(void) {
     CHECK(vksplat_session_get_map_generation(first, NULL) == VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(vksplat_session_get_map_generation(first, &generation) == VKSPLAT_SESSION_OK);
     CHECK(generation == 1);
+    CHECK(check_checkpoint_refusal(first) == 0);
     VkSplatMeasuredOptimizeV1 optimization = {1, 0, 1, VKSPLAT_MEASURED_OPTIMIZER_WINDOWED};
     VkSplatMeasuredOptimizeReceiptV1 optimizer_receipt = {0};
     optimizer_receipt.queue_submissions = 99;

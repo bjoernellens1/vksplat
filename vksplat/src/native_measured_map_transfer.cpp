@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 
@@ -64,9 +65,16 @@ bool validMeasuredMapState(const MeasuredMapState& state) {
         }
     }
     for (size_t i = 0; i < rows; ++i) {
-        float opacity;
-        std::memcpy(&opacity, state.device[ScalesOpacity].data() + (4 * i + 3) * sizeof(float), sizeof(float));
-        if (opacity < 0.f || opacity > 1.f || (i < state.muted_seed_splats && opacity != 0.f))
+        float scales_opacity[4], rotation[4];
+        std::memcpy(scales_opacity, state.device[ScalesOpacity].data() + i * sizeof(scales_opacity),
+                    sizeof(scales_opacity));
+        std::memcpy(rotation, state.device[Rotations].data() + i * sizeof(rotation), sizeof(rotation));
+        const float norm2 = rotation[0] * rotation[0] + rotation[1] * rotation[1] +
+            rotation[2] * rotation[2] + rotation[3] * rotation[3];
+        const float opacity = scales_opacity[3];
+        if (scales_opacity[0] <= 0.f || scales_opacity[1] <= 0.f || scales_opacity[2] <= 0.f ||
+            !std::isfinite(norm2) || norm2 < std::numeric_limits<float>::min() ||
+            opacity < 0.f || opacity > 1.f || (i < state.muted_seed_splats && opacity != 0.f))
             return false;
         int32_t group;
         std::memcpy(&group, state.device[GroupIds].data() + i * sizeof(group), sizeof(group));

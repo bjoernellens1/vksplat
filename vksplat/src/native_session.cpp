@@ -2,6 +2,7 @@
 
 #include "gs_training.h"
 #include "native_optimizer_cursor.h"
+#include "native_measured_checkpoint_codec.h"
 #include "native_render_state.h"
 #include "perf_timer.h"
 
@@ -1086,6 +1087,190 @@ VkSplatSessionStatus vksplat_session_render_calibrated_camera_v1(
         training.uniforms = view;
         training.current_train_depth_buf = nullptr;
     }, &limits);
+}
+
+namespace {
+using namespace vksplat::native;
+
+VkSplatMeasuredCheckpointInfoV1 residentCheckpointInfo(VkSplatSession& session) {
+    auto& trainer = session.training.trainer;
+    const auto& uids = trainer.get_splat_uids();
+    VkSplatMeasuredCheckpointInfoV1 info{};
+    info.map_generation = trainer.get_map_generation();
+    info.live_splats = session.training.buffers.num_splats;
+    info.train_slots = trainer.num_train();
+    info.validation_slots = trainer.num_val();
+    info.last_append_slot = session.last_measured_append_slot;
+    info.last_optimized_slot = session.optimizer.last_optimized_slot;
+    info.last_optimized_append_slot = session.optimizer.last_optimized_append_slot;
+    info.last_optimized_generation = session.optimizer.last_optimized_generation;
+    info.last_uid = uids.empty() ? 0 : uids.back();
+    info.next_uid = trainer.get_next_splat_uid();
+    std::memcpy(&info.last_timestamp_bits, &session.last_frame_timestamp_s, sizeof(info.last_timestamp_bits));
+    info.optimizer_step = session.optimizer.committed_step;
+    info.muted_seed_splats = static_cast<uint32_t>(session.muted_seed_splats);
+    info.scene_scale = trainer.get_scene_scale();
+    if (!copy_finite_row_major(trainer.get_dataparser_transform(), info.world_to_normalized_row_major) ||
+        uids.size() != info.live_splats || trainer.get_ago_last_step() != static_cast<int>(info.optimizer_step) + 1)
+        throw std::invalid_argument("Measured checkpoint live owner does not match the settled boundary");
+    info.native_bytes = checkpointPrefixSize(info.live_splats);
+    for (size_t slot = 0; slot < info.train_slots; ++slot) {
+        const auto& image = trainer.get_train_image(slot);
+        const auto bytes = checkpointSlotSize(image.image_path.size(), image.camera.w, image.camera.h);
+        if (bytes > UINT64_MAX - info.native_bytes)
+            throw std::invalid_argument("Measured checkpoint exceeds the native byte range");
+        info.native_bytes += bytes;
+    }
+    if (!validCheckpointBoundary(info))
+        throw std::invalid_argument("Measured checkpoint requires a complete settled boundary");
+    return info;
+}
+
+template<typename Capture>
+auto captureForCheckpoint(VkSplatSession& session, Capture capture) {
+    session.map_state = VkSplatSession::MapState::Failed;
+    session.requires_full_queue_drain = true;
+    auto state = capture();
+    session.requires_full_queue_drain = false;
+    session.map_state = VkSplatSession::MapState::Seeded;
+    return state;
+}
+
+VkSplatSessionStatus checkpointFailure(const VkSplatSession& session, VkSplatSessionStatus fallback) {
+    return session.map_state == VkSplatSession::MapState::Failed ? VKSPLAT_SESSION_CHECKPOINT_QUARANTINED : fallback;
+}
+}  // namespace
+
+VkSplatSessionStatus vksplat_session_checkpoint_info_v1(
+    VkSplatSession* session, uint64_t expected_generation, uint32_t expected_optimizer_step,
+    VkSplatMeasuredCheckpointInfoV1* out
+) {
+    if (!session || !expected_generation || !expected_optimizer_step || !aligned(out))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    if (session->map_state == VkSplatSession::MapState::Failed)
+        return VKSPLAT_SESSION_CHECKPOINT_QUARANTINED;
+    auto& trainer = session->training.trainer;
+    if (session->map_state != VkSplatSession::MapState::Seeded || !session->muted_seed_splats ||
+        !MeasuredMapTransfer::settledProfile(trainer) || !session->optimizer.committed_step)
+        return VKSPLAT_SESSION_BAD_STATE;
+    const auto status = session->optimizer.check_snapshot(expected_generation, trainer.get_map_generation(),
+                                                           expected_optimizer_step);
+    if (status != VKSPLAT_SESSION_OK)
+        return status;
+    try {
+        *out = residentCheckpointInfo(*session);
+        return VKSPLAT_SESSION_OK;
+    } catch (const std::invalid_argument&) {
+        return VKSPLAT_SESSION_BAD_STATE;
+    } catch (const std::bad_alloc&) {
+        return VKSPLAT_SESSION_OUT_OF_MEMORY;
+    } catch (...) {
+        return VKSPLAT_SESSION_INTERNAL_ERROR;
+    }
+}
+
+VkSplatSessionStatus vksplat_session_write_checkpoint_v1(
+    VkSplatSession* session, uint64_t expected_generation, uint32_t expected_optimizer_step,
+    VkSplatCheckpointWriteV1 write, void* context
+) {
+    if (!write)
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    VkSplatMeasuredCheckpointInfoV1 info{};
+    const auto status = vksplat_session_checkpoint_info_v1(session, expected_generation, expected_optimizer_step, &info);
+    if (status != VKSPLAT_SESSION_OK)
+        return status;
+    try {
+        CheckpointWriter writer(info.native_bytes, write, context);
+        auto& trainer = session->training.trainer;
+        {
+            const auto map = captureForCheckpoint(*session, [&] {
+                return MeasuredMapTransfer::capture(trainer, session->training.buffers, session->muted_seed_splats);
+            });
+            writeCheckpointPrefix(writer, info, map);
+        }
+        for (size_t slot = 0; slot < info.train_slots; ++slot) {
+            const auto state = captureForCheckpoint(*session, [&] {
+                return MeasuredTrainSlotTransfer::capture(trainer, slot);
+            });
+            writeCheckpointSlot(writer, state);
+        }
+        return writer.position() == info.native_bytes ? VKSPLAT_SESSION_OK : VKSPLAT_SESSION_INTERNAL_ERROR;
+    } catch (const CheckpointWriteError&) {
+        return VKSPLAT_SESSION_INTERNAL_ERROR;
+    } catch (const std::bad_alloc&) {
+        return checkpointFailure(*session, VKSPLAT_SESSION_OUT_OF_MEMORY);
+    } catch (const std::invalid_argument&) {
+        return checkpointFailure(*session, VKSPLAT_SESSION_BAD_STATE);
+    } catch (...) {
+        return checkpointFailure(*session, VKSPLAT_SESSION_INTERNAL_ERROR);
+    }
+}
+
+VkSplatSessionStatus vksplat_session_restore_checkpoint_v1(
+    VkSplatSession* candidate, uint64_t native_bytes, VkSplatCheckpointReadAtV1 read_at,
+    VkSplatCheckpointVerifySlotV1 verify_slot, void* context, VkSplatMeasuredCheckpointInfoV1* out
+) {
+    if (!candidate || !native_bytes || !read_at || !verify_slot || !aligned(out))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    if (candidate->map_state == VkSplatSession::MapState::Failed)
+        return VKSPLAT_SESSION_CHECKPOINT_QUARANTINED;
+    auto& training = candidate->training;
+    auto& trainer = training.trainer;
+    if (candidate->map_state != VkSplatSession::MapState::Seeded || !candidate->muted_seed_splats ||
+        !MeasuredMapTransfer::settledProfile(trainer) || trainer.num_train() || trainer.num_val() != 1 ||
+        candidate->optimizer.committed_step || trainer.get_ago_last_step() ||
+        training.buffers.num_splats != candidate->muted_seed_splats)
+        return VKSPLAT_SESSION_BAD_STATE;
+
+    try {
+        VkPhysicalDeviceProperties2 properties{};
+        properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        trainer.readPhysicalDeviceIdentity(properties);
+        const size_t max_buffer_bytes = properties.properties.limits.maxStorageBufferRange;
+        CheckpointReader reader(native_bytes, read_at, context);
+        const auto prefix = readCheckpointPrefix(reader, max_buffer_bytes);
+        const auto& info = prefix.info;
+        float native_basis[16];
+        const float native_scene_scale = trainer.get_scene_scale();
+        if (!copy_finite_row_major(trainer.get_dataparser_transform(), native_basis) ||
+            std::memcmp(native_basis, info.world_to_normalized_row_major, sizeof(native_basis)) != 0 ||
+            std::memcmp(&native_scene_scale, &info.scene_scale, sizeof(float)) != 0 ||
+            candidate->muted_seed_splats != info.muted_seed_splats)
+            return VKSPLAT_SESSION_BAD_STATE;
+        const auto first_slot = reader.position();
+        verifyCheckpointSlots(reader, info.train_slots, max_buffer_bytes, verify_slot, context);
+        reader.seek(first_slot);
+
+        candidate->map_state = VkSplatSession::MapState::Failed;
+        candidate->requires_full_queue_drain = true;
+        for (size_t slot = 0; slot < info.train_slots; ++slot)
+            MeasuredTrainSlotTransfer::upload(trainer, readCheckpointSlot(reader, slot, max_buffer_bytes));
+        if (reader.remaining() != 0)
+            throw std::runtime_error("Native checkpoint changed between preflight and transfer");
+        MeasuredMapTransfer::upload(trainer, training.buffers, candidate->muted_seed_splats, prefix.map);
+        candidate->last_measured_append_slot = info.last_append_slot;
+        candidate->optimizer.committed_step = info.optimizer_step;
+        candidate->optimizer.last_optimized_slot = info.last_optimized_slot;
+        candidate->optimizer.last_optimized_generation = info.last_optimized_generation;
+        candidate->optimizer.last_optimized_append_slot = info.last_optimized_append_slot;
+        std::memcpy(&candidate->last_frame_timestamp_s, &info.last_timestamp_bits, sizeof(info.last_timestamp_bits));
+        training.begin_step(info.last_optimized_slot, static_cast<int>(info.optimizer_step));
+        const auto settled = residentCheckpointInfo(*candidate);
+        if (std::memcmp(&settled, &info, sizeof(info)) != 0)
+            throw std::runtime_error("Measured checkpoint settled boundary differs");
+        *out = settled;
+        candidate->requires_full_queue_drain = false;
+        candidate->map_state = VkSplatSession::MapState::Seeded;
+        return VKSPLAT_SESSION_OK;
+    } catch (const CheckpointStorageLimit&) {
+        return checkpointFailure(*candidate, VKSPLAT_SESSION_BAD_STATE);
+    } catch (const std::invalid_argument&) {
+        return checkpointFailure(*candidate, VKSPLAT_SESSION_INVALID_ARGUMENT);
+    } catch (const std::bad_alloc&) {
+        return checkpointFailure(*candidate, VKSPLAT_SESSION_OUT_OF_MEMORY);
+    } catch (...) {
+        return checkpointFailure(*candidate, VKSPLAT_SESSION_INTERNAL_ERROR);
+    }
 }
 
 #ifdef VKSPLAT_C7B_TRANSPORT_FIXTURE

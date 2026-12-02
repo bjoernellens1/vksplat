@@ -39,8 +39,6 @@ struct MeasuredMapTransfer {
     // The device is restored before the trainer's map identity is published.
     static void upload(VulkanGSTrainer& candidate, VulkanGSPipelineBuffers& buffers,
                        size_t expected_muted_seed_splats, const MeasuredMapState& state);
-private:
-    friend struct MeasuredTrainSlotTransfer;
     static bool settledProfile(const VulkanGSTrainer& trainer);
 };
 

@@ -218,6 +218,7 @@ public:
         VulkanGSRendererUniforms &uniforms
     ) const;
     float get_world_to_normalized_scale() const;
+    float get_scene_scale() const { return scene_scale; }
     void get_train_camera(size_t idx, VulkanGSRendererUniforms &uniforms) const;
     size_t train_tile_count(size_t idx) const;  // raster tiles of training view idx
     void get_val_camera(size_t idx, VulkanGSRendererUniforms &uniforms) const;

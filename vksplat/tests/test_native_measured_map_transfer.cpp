@@ -3,6 +3,7 @@
 #include "native_measured_map_transfer.h"
 #include "gs_trainer.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <limits>
@@ -27,7 +28,19 @@ int main() {
     const int32_t groups[] = {-1, -1, -1, -1, 3, 3};
     std::memcpy(state.device[GroupIds].data(), groups, sizeof(groups));
     state.device[SplatState].assign(sizes[SplatState], 0xff);
+    const float rotation[4] = {1.f, 0.f, 0.f, 0.f};
+    const float scales_opacity[4] = {1e-4f, 1e-4f, 1e-4f, 0.f};
+    for (size_t i = 0; i < state.uids.size(); ++i) {
+        std::memcpy(state.device[Rotations].data() + i * sizeof(rotation), rotation, sizeof(rotation));
+        std::memcpy(state.device[ScalesOpacity].data() + i * sizeof(scales_opacity), scales_opacity, sizeof(scales_opacity));
+    }
     assert(validMeasuredMapState(state));
+    auto unusable = state;
+    std::fill_n(unusable.device[Rotations].begin(), sizeof(rotation), 0);
+    assert(!validMeasuredMapState(unusable));
+    unusable = state;
+    std::fill_n(unusable.device[ScalesOpacity].begin(), sizeof(float), 0);
+    assert(!validMeasuredMapState(unusable));
 
     auto invalid = state;
     invalid.device[AdamScalesOpacity].pop_back();
