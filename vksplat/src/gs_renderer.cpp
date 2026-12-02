@@ -22,8 +22,7 @@ VulkanGSRenderer::VulkanGSRenderer()
 }
 
 VulkanGSRenderer::~VulkanGSRenderer() {
-    if (commandBatchInProgress)
-        endCommandBatch(false);
+    closeCommandBatchForTeardown();
     cleanup();
 }
 

@@ -97,6 +97,7 @@ public:
         VulkanGSPipeline* pipeline_;
     };
     void endCommandBatch(bool use_fence = true);
+    void discardCommandBatch() noexcept;
     void waitIdle() { if (device != VK_NULL_HANDLE) vkDeviceWaitIdle(device); }
     bool drainFailedSession(bool allow_append_fence = true) noexcept;
     bool checksCommandBatchResults() const noexcept {
@@ -207,8 +208,10 @@ protected:
     bool strict_initialization_ = false;
     void checkInitialization(bool success, const char* message);
     void checkCommandBatchResult(VkResult result, const char* message);
+    void closeCommandBatchForTeardown();
 
     bool commandBatchInProgress = false;
+    bool discardedCommandResetFailed_ = false;
     uint32_t timestampNumWritten = 0;
     uint32_t timestampStackDepth = 0;
     std::vector<std::function<void(const std::vector<std::pair<size_t, double>>&)>> timerCallbacks;
@@ -420,6 +423,7 @@ private:
 class [[nodiscard]] DeviceGuard {
     VulkanGSPipeline* pipeline;
     bool cbip;
+    int exceptions_on_entry = std::uncaught_exceptions();
     const char* debugInfo1 = nullptr;
     int debugInfo2 = -1;
 public:
@@ -437,9 +441,11 @@ public:
         }
     }
     ~DeviceGuard() noexcept(false) {
-        if (pipeline->checksCommandBatchResults() && std::uncaught_exceptions() != 0 &&
-            !pipeline->isCommandBatchInProgress())
+        if (pipeline->checksCommandBatchResults() && std::uncaught_exceptions() > exceptions_on_entry) {
+            if (!cbip)
+                pipeline->discardCommandBatch();
             return;
+        }
         // printf("DeviceGuard destructor\n");
         if (!cbip) {
             pipeline->endCommandBatch();
@@ -458,6 +464,7 @@ public:
 class [[nodiscard]] HostGuard {
     VulkanGSPipeline* pipeline;
     bool cbip;
+    int exceptions_on_entry = std::uncaught_exceptions();
     const char* debugInfo1 = nullptr;
     int debugInfo2 = -1;
 public:
@@ -475,8 +482,7 @@ public:
         }
     }
     ~HostGuard() noexcept(false) {
-        if (pipeline->checksCommandBatchResults() && std::uncaught_exceptions() != 0 &&
-            !pipeline->isCommandBatchInProgress())
+        if (pipeline->checksCommandBatchResults() && std::uncaught_exceptions() > exceptions_on_entry)
             return;
         // printf("HostGuard destructor\n");
         if (cbip) {

@@ -65,8 +65,7 @@ VulkanGSPipeline::VulkanGSPipeline() :
 }
 
 VulkanGSPipeline::~VulkanGSPipeline() {
-    if (commandBatchInProgress)
-        endCommandBatch(false);
+    closeCommandBatchForTeardown();
     cleanup();
 }
 
@@ -216,6 +215,7 @@ void VulkanGSPipeline::initialize(int device_id, bool strict) {
     createQueryPools();
 
     commandBatchInProgress = false;
+    discardedCommandResetFailed_ = false;
 }
 
 
@@ -875,6 +875,8 @@ void VulkanGSPipeline::checkCommandBatchResult(VkResult result, const char* mess
 }
 
 void VulkanGSPipeline::beginCommandBatch() {
+    if (discardedCommandResetFailed_)
+        throw std::runtime_error("Command buffer unavailable after discarding a recording");
     if (commandBatchInProgress)
         _THROW_ERROR("Command batch already in progress");
     PerfTimer::hostToc();
@@ -888,7 +890,13 @@ void VulkanGSPipeline::beginCommandBatch() {
     commandBatchInProgress = true;
 
     vkCmdResetQueryPool(command_buffer, timestamp_query_pool, 0, kTimestampQueryCount);
-    PerfTimer::popMarkers(this);
+    try {
+        PerfTimer::popMarkers(this);
+    } catch (...) {
+        if (checksCommandBatchResults())
+            discardCommandBatch();
+        throw;
+    }
     submission_query_recorded_ = submission_capture_active_ &&
         submission_capture_.submissions.size() < kMaxCapturedSubmissions;
     if (submission_query_recorded_) {
@@ -897,13 +905,40 @@ void VulkanGSPipeline::beginCommandBatch() {
     }
 }
 
+void VulkanGSPipeline::discardCommandBatch() noexcept {
+    if (!commandBatchInProgress)
+        return;
+    // This state is cleared by endCommandBatch before submitting to the queue.
+    commandBatchInProgress = false;
+    submission_query_recorded_ = false;
+    timestampNumWritten = 0;
+    timestampStackDepth = 0;
+    PerfTimer::discardIncompleteBatch();
+    discardedCommandResetFailed_ = vkResetCommandBuffer(command_buffer, 0) != VK_SUCCESS;
+}
+
+void VulkanGSPipeline::closeCommandBatchForTeardown() {
+    if (!commandBatchInProgress)
+        return;
+    if (checksCommandBatchResults())
+        discardCommandBatch();
+    else
+        endCommandBatch(false);
+}
+
 void VulkanGSPipeline::endCommandBatch(bool use_fence) {
     if (!commandBatchInProgress)
         _THROW_ERROR("No command batch in progress");
 
-    if (timestampNumWritten > 0) {
-        while (timestampStackDepth > 0)
-            PerfTimer::pushMarker(this);
+    try {
+        if (timestampNumWritten > 0) {
+            while (timestampStackDepth > 0)
+                PerfTimer::pushMarker(this);
+        }
+    } catch (...) {
+        if (checksCommandBatchResults())
+            discardCommandBatch();
+        throw;
     }
     
     if (submission_query_recorded_)
