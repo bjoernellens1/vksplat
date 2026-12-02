@@ -43,7 +43,7 @@ public:
         VkQueue queue,
         uint32_t queue_family_index,
         uint32_t ring_slots = kDefaultRingSlots
-    ) noexcept;
+    );
 
     void set_record_callback(RecordCallback cb) { record_cb_ = std::move(cb); }
     void set_teardown_drain_callback(TeardownDrainCallback cb) { teardown_drain_cb_ = std::move(cb); }

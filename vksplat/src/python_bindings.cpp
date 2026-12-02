@@ -3,8 +3,9 @@
 #include <pybind11/stl.h>
 #include "gs_renderer.h"
 #include "buffer.h"
-#include "gs_trainer.h"
+#include "gs_training.h"
 #include "ago/core/scheduler.h"
+#include "ago/runtime/async_opt_slot_queue.h"
 #include "ago/runtime/gpu_executor.h"
 #ifdef VKSPLAT_HAS_RUST_CONTROL_PLANE
 #include "ago/core/rust_control_plane_ffi.h"
@@ -15,12 +16,13 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
-#include <deque>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #ifdef __linux__
 #include <unistd.h>
@@ -28,13 +30,8 @@
 
 namespace py = pybind11;
 
-class VkSplat {
+class VkSplat : public VulkanGSTraining {
 public:
-    // VulkanGSRenderer trainer;
-    VulkanGSTrainer trainer;
-    VulkanGSRendererUniforms uniforms;
-    VulkanGSPipelineBuffers buffers;
-    TrainerConfig config;
     std::unique_ptr<vksplat::ago::AgoScheduler> ago_scheduler_;
     std::string ago_scheduler_backend_ = "cpp";
     bool ago_scheduler_use_gpu_exec_ = false;
@@ -49,9 +46,6 @@ public:
     };
     std::unique_ptr<AgoRustControlPlane, AgoRustCpDeleter> ago_rust_cp_;
 #endif
-    bool isect_capacity_forced = false;  // test hook: skip the proactive capacity growth once
-    size_t last_isects = 0;  // intersection count of the last gated step (sizes the next batch)
-    const _VulkanBuffer* current_train_depth_buf = nullptr;  // active frame's depth+weight GPU buffer when D1 depth loss is enabled
 
     // Component 5: Dedicated C++ Vulkan background optimizer thread + bounded slot ring buffer.
     // Lock order invariant (deadlock-free):
@@ -63,7 +57,7 @@ public:
     std::condition_variable async_opt_cv_;
     std::condition_variable async_opt_drained_cv_;
     std::thread async_opt_thread_;
-    std::deque<int> async_opt_queue_;
+    vksplat::ago::AsyncOptSlotQueue async_opt_queue_;
     bool async_opt_running_ = false;
     bool async_opt_stop_requested_ = false;
     bool async_opt_in_flight_ = false;
@@ -71,7 +65,6 @@ public:
     size_t async_opt_batch_size_ = 2u;
     int async_opt_next_step_ = 0;
     uint64_t async_opt_completed_steps_ = 0u;
-    uint64_t async_opt_dropped_slots_ = 0u;
     double async_opt_last_loss_ = 0.0;
     double async_opt_total_step_ms_ = 0.0;
     std::string async_opt_last_error_;
@@ -176,83 +169,16 @@ public:
         mod.attr("check")(spirv_dir);
     }
 
-    void initialize(std::string spirv_dir, int device_id) {
+    void initialize(std::string spirv_dir, int device_id, bool trace_gpu_submissions = false) {
+        require_outside_gaussian_publication();
         trainer.require_live_device();
         check_shader_freshness(spirv_dir);
+        trainer.requestSubmissionTimestamps(trace_gpu_submissions);
         buffers.num_splats = 0;
 
-        std::vector<std::string> spirv_paths = {
-            "projection_forward",
-            "generate_keys",
-            "step_gate",
-            "sparse_tile_residual",
-            "sparse_tile_select",
-            "compute_tile_ranges",
-            "rasterize_forward",
-            "rasterize_forward_depth",
-            "rasterize_backward_0",
-            "rasterize_backward_1",
-            "rasterize_backward_2",
-            "rasterize_backward_3",
-            "rasterize_backward_4",
-            "cumsum_single_pass",
-            "cumsum_block_scan",
-            "cumsum_scan_block_sums",
-            "cumsum_add_block_offsets",
-            "radix_sort/upsweep",
-            "radix_sort/spine",
-            "radix_sort/downsweep",
-            "ssim_stats",
-            "ssim_grad",
-            "ssim_stats_ds2",
-            "ssim_grad_ds2",
-            "fused_projection_backward_optimizer",
-            "sum",
-            "where",
-            "default_update_state",
-            "default_compute_grow_mask",
-            "default_duplicate",
-            "default_split",
-            "default_compute_prune_mask",
-            "default_prune",
-            "default_prune_mean",
-            "default_prune_sh",
-            "default_reset_opa",
-            "mcmc_inject_noise",
-            "mcmc_compute_probs",
-            "mcmc_compute_relocation_index_map",
-            "mcmc_compute_relocation",
-            "mcmc_update_relocation",
-            "mcmc_compute_add_index_map",
-            "mcmc_compute_add",
-            "mcmc_update_add",
-            "mcmc_mask_retracted_group",
-            "mcmc_clamp_scales",
-            "mcmc_update_group_rows",
-            "mcmc_compact_gather",
-            "mcmc_compact_gather_sh",
-            "mcmc_decay_opacity_rows",
-            "mcmc_rayguard_observe",
-            "mcmc_rayguard_apply",
-            "mcmc_rayguard_remap",
-            "morton_sort_compute_stats",
-            "morton_sort_generate_keys",
-            "morton_sort_apply_indices",
-            "morton_sort_apply_indices_sh",
-            "morton_sort_update_buffer",
-            "morton_sort_update_buffer_sh",
-            "appearance_init",
-            "ago_select_active_set",
-            "ago_gain_histogram",
-            "ago_histogram_cutoff",
-            "ago_select_active_set_indirect",
-            "ago_region_vector_priority",
-            "temporal_depth_reproject_scatter",
-            "temporal_depth_reproject_finalize",
-        };
-        std::map<std::string, std::string> spirv_paths_dict;
-        for (std::string name : spirv_paths) {
-            spirv_paths_dict[name] = 
+        ShaderInputs spirv_paths_dict;
+        for (const std::string name : kShaderNamesV1) {
+            spirv_paths_dict[name] =
                 (name.find('/') == std::string::npos) ?
                 spirv_dir + "generated/" + name + ".spv" :
                 spirv_dir + name + ".spv";
@@ -262,9 +188,11 @@ public:
         trainer.resetSyncCounters();
 
         PerfTimer::reset();
+        persplat_probe_completed_ = false;
     }
 
     py::dict set_train_config(py::dict train_config) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
 
         config.output_dir = train_config["output_dir"].cast<std::string>();
         config.output_ply = train_config["output_ply"].cast<std::string>();
@@ -416,6 +344,19 @@ public:
     // Device-resident structural group state (test/diagnostic readback, one-off copy)
     py::array_t<int32_t> get_device_group_ids() {
         return buffer_to_array<int32_t, int32_t>(buffers.group_ids);
+    }
+    py::array_t<int32_t> read_device_group_tail_checked(size_t first_row, uint64_t expected_generation) {
+        require_outside_gaussian_publication();
+        std::vector<int32_t> groups;
+        {
+            py::gil_scoped_release release;
+            std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+            std::lock_guard<std::mutex> async_lock(async_opt_mutex_);
+            if (async_opt_running_ || async_opt_in_flight_)
+                throw std::runtime_error("Checked group readback requires an idle optimizer");
+            groups = trainer.read_device_group_tail_checked(buffers, first_row, expected_generation);
+        }
+        return py::array_t<int32_t>({groups.size()}, {sizeof(int32_t)}, groups.data());
     }
     py::array_t<uint32_t> get_device_group_state() {
         return buffer_to_array<uint32_t, uint32_t>(buffers.group_state);
@@ -794,9 +735,265 @@ public:
         d["map_generation"] = rc.map_generation;
         return d;
     }
+    VulkanGSTrainer::CheckedC7bReceipt c7b_opacity_request(
+        uint64_t uid, uint64_t expected_generation, int32_t expected_group,
+        std::optional<uint32_t> expected_opacity_bits
+    ) {
+        require_outside_gaussian_publication();
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        std::lock_guard<std::mutex> async_lock(async_opt_mutex_);
+        if (async_opt_running_ || async_opt_in_flight_) {
+            VulkanGSTrainer::CheckedC7bReceipt refusal;
+            refusal.proposed = refusal.skipped_protected = 1;
+            refusal.map_generation = trainer.get_map_generation();
+            return refusal;
+        }
+        return trainer.checked_c7b_opacity_by_uid(buffers, uid, expected_generation, expected_group,
+                                                 expected_opacity_bits);
+    }
+    std::optional<uint32_t> read_c7b_opacity_bits_by_uid(
+        uint64_t uid, uint64_t expected_generation, int32_t expected_group
+    ) {
+        return c7b_opacity_request(uid, expected_generation, expected_group, std::nullopt).opacity_bits;
+    }
+    py::dict checked_c7b_decay_opacity_by_uid(
+        uint64_t uid, uint64_t expected_generation, int32_t expected_group, uint32_t expected_opacity_bits
+    ) {
+        const auto result = c7b_opacity_request(uid, expected_generation, expected_group, expected_opacity_bits);
+        py::dict receipt;
+        receipt["proposed"] = result.proposed;
+        receipt["applied"] = result.applied;
+        receipt["missing_uids"] = result.missing_uids;
+        receipt["skipped_protected"] = result.skipped_protected;
+        receipt["rejected_stale_generation"] = result.rejected_stale_generation;
+        receipt["map_generation"] = result.map_generation;
+        receipt["queue_submissions"] = result.queue_submissions;
+        receipt["backward_dispatches"] = result.backward_dispatches;
+        py::list committed;
+        if (result.applied) {
+            committed.append(uid);
+            receipt["opacity_before_bits"] = result.opacity_before_bits;
+            receipt["opacity_after_bits"] = *result.opacity_bits;
+            receipt["adam_m_after_bits"] = result.adam_m_after_bits;
+            receipt["adam_v_after_bits"] = result.adam_v_after_bits;
+        }
+        receipt["committed_uids"] = committed;
+        return receipt;
+    }
     py::array_t<uint64_t> get_splat_uids() {
         const auto& uids = trainer.get_splat_uids();
         return py::array_t<uint64_t>({uids.size()}, {sizeof(uint64_t)}, uids.data());
+    }
+    py::dict snapshot_sorted_raster_inputs(size_t expected_intersections, size_t expected_tiles) {
+        if (expected_intersections == 0 || expected_tiles == 0)
+            throw std::invalid_argument("Sorted raster extent must be nonempty");
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        std::lock_guard<std::mutex> async_lock(async_opt_mutex_);
+        if (async_opt_running_ || trainer.isCommandBatchInProgress())
+            throw std::runtime_error("Sorted raster inputs require a completed synchronous raster");
+
+        const size_t intersections = buffers.num_indices;
+        if (intersections != expected_intersections)
+            throw std::runtime_error("Sorted raster extent does not match the live buffers");
+        const size_t tiles = static_cast<size_t>(uniforms.grid_width) * uniforms.grid_height;
+        const auto& uid_table = trainer.get_splat_uids();
+        if (tiles != expected_tiles ||
+            buffers.sorted_keys().deviceSize() < intersections ||
+            buffers.sorted_gauss_idx().deviceSize() < intersections ||
+            buffers.tile_ranges.deviceSize() != tiles + 1 ||
+            uid_table.size() != buffers.num_splats)
+            throw std::runtime_error("Sorted raster extent or UID association does not match the live buffers");
+
+        // Explicit strides use the C++ element sizes, including with older pybind11 and NumPy 2.
+        using SortKey = std::make_unsigned_t<sortingKey_t>;
+        const auto count = static_cast<py::ssize_t>(intersections);
+        py::array_t<SortKey> keys({count}, {sizeof(SortKey)});
+        py::array_t<int32_t> rows({count}, {sizeof(int32_t)});
+        py::array_t<uint64_t> uids({count}, {sizeof(uint64_t)});
+        py::array_t<int32_t> offsets({static_cast<py::ssize_t>(tiles + 1)}, {sizeof(int32_t)});
+        const auto* row_data = rows.data();
+        auto* uid_data = uids.mutable_data();
+        trainer.readSortedRasterPrefixes(buffers, intersections, keys.mutable_data(), rows.mutable_data(),
+                                       tiles + 1, offsets.mutable_data());
+        for (size_t i = 0; i < intersections; ++i) {
+            const int32_t row = row_data[i];
+            if (row < 0 || static_cast<size_t>(row) >= uid_table.size())
+                throw std::runtime_error("Sorted raster row has no current UID");
+            uid_data[i] = uid_table[row];
+        }
+
+        py::dict result;
+        result["num_intersections"] = intersections;
+        result["num_tiles"] = tiles;
+        result["num_splats"] = uid_table.size();
+        result["map_generation"] = trainer.get_map_generation();
+        result["keys"] = std::move(keys);
+        result["splat_rows"] = std::move(rows);
+        result["splat_uids"] = std::move(uids);
+        result["tile_offsets"] = std::move(offsets);
+        return result;
+    }
+    void replay_first_backward_tile_order(size_t expected_intersections, size_t expected_tiles,
+                                          uint64_t expected_map_generation, bool reverse) {
+        require_outside_gaussian_publication();
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        std::lock_guard<std::mutex> async_lock(async_opt_mutex_);
+        if (async_opt_running_ || trainer.isCommandBatchInProgress())
+            throw std::runtime_error("Ordered backward replay requires a completed synchronous raster");
+        if (expected_intersections == 0 || expected_tiles == 0 || buffers.num_indices != expected_intersections)
+            throw std::runtime_error("Ordered backward extent does not match the live buffers");
+        const size_t tiles = static_cast<size_t>(uniforms.grid_width) * uniforms.grid_height;
+        const auto& work = PerfTimer::work_counters;
+        if (tiles != expected_tiles || buffers.tile_ranges.deviceSize() != tiles + 1 ||
+            work.forward_passes != 1 || work.tile_intersections_last != expected_intersections ||
+            work.backward_dispatches == 0 || trainer.get_map_generation() != expected_map_generation)
+            throw std::runtime_error("Ordered backward replay no longer matches the original first raster");
+        if (!config.external_strategy_mode || uniforms.use_tile_list != 0 ||
+            uniforms.depth_loss_scale != 0.0f || uniforms.ago_telemetry_enabled != 0 ||
+            uniforms.render_exclude_flags != 0 || uniforms.freeze_flags != 0)
+            throw std::runtime_error("Ordered backward replay requires the dense measured RGB-only diagnostic");
+        trainer.replayRasterizeBackwardInTileOrder(uniforms, buffers, reverse);
+    }
+    void set_persplat_backward_probe(const std::string& mode, std::optional<size_t> requested_windows,
+                                    size_t scratch_budget_bytes, bool allow_legacy_group_freeze) {
+        require_outside_gaussian_publication();
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        std::lock_guard<std::mutex> async_lock(async_opt_mutex_);
+        if (async_opt_running_ || trainer.isCommandBatchInProgress())
+            throw std::runtime_error("PerSplat probe requires an inactive asynchronous optimizer and command batch");
+        if (allow_legacy_group_freeze && mode != "windowed")
+            throw std::invalid_argument("legacy group freeze requires windowed PerSplat");
+        const bool streaming = mode == "windowed_streaming";
+        const bool extended = mode == "windowed_extended";
+        const bool windowed = mode == "windowed" || extended || streaming;
+        using Layout = DeterministicBackward::WindowLayout;
+        const auto layout = streaming ? Layout::Streaming : (extended ? Layout::Extended : Layout::Standard);
+        const auto limit = DeterministicBackward::windowLimit(layout);
+        const auto max_windows = requested_windows.value_or(streaming ? limit : DeterministicBackward::kMaxWindows);
+        if (windowed) {
+            if (max_windows == 0 || max_windows > limit ||
+                scratch_budget_bytes == 0 || scratch_budget_bytes > DeterministicBackward::kMaxWindowScratchBytes)
+                throw std::invalid_argument("PerSplat window count and scratch budget exceed supported limits");
+            if (streaming)
+                persplat_probe_mode_ = PerSplatProbeMode::StreamingWindowed;
+            else
+                persplat_probe_mode_ = extended ? PerSplatProbeMode::ExtendedWindowed : PerSplatProbeMode::Windowed;
+        } else if (mode == "legacy")
+            persplat_probe_mode_ = PerSplatProbeMode::Legacy;
+        else if (mode == "deterministic")
+            persplat_probe_mode_ = PerSplatProbeMode::Deterministic;
+        else if (mode == "off")
+            persplat_probe_mode_ = PerSplatProbeMode::Off;
+        else
+            throw std::invalid_argument("PerSplat probe mode must be off, legacy or deterministic, windowed, "
+                                        "windowed_extended, or windowed_streaming");
+        persplat_probe_max_windows_ = windowed ? max_windows : 0;
+        persplat_probe_scratch_budget_ = windowed ? scratch_budget_bytes : 0;
+        persplat_probe_allow_legacy_group_freeze_ = allow_legacy_group_freeze;
+        persplat_probe_completed_ = false;
+    }
+    py::dict get_persplat_backward_probe_receipt() {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        py::dict out;
+        if (!persplat_probe_completed_) {
+            out["status"] = "no_completed_probe_step";
+            return out;
+        }
+        const auto& receipt = trainer.perSplatProbeReceipt();
+        out["status"] = receipt.status;
+        out["fallback"] = receipt.fallback ? py::cast(receipt.fallback) : py::none();
+        out["step"] = persplat_probe_step_;
+        out["native_slot"] = persplat_probe_slot_;
+        out["map_generation"] = persplat_probe_generation_;
+        out["intersections"] = receipt.intersections;
+        out["tiles"] = receipt.tiles;
+        out["rows"] = receipt.rows;
+        out["window_count"] = receipt.window_count;
+        out["window_capacity"] = receipt.window_capacity;
+        out["scratch_budget_bytes"] = receipt.scratch_budget;
+        out["max_device_push_constants_bytes"] = receipt.max_device_push_constants;
+        out["emitter_dispatches"] = receipt.emitter_dispatches;
+        py::list windows;
+        for (const auto& window : receipt.windows) {
+            py::dict scope;
+            scope["first_tile"] = window.first_tile;
+            scope["num_tiles"] = window.num_tiles;
+            scope["first_intersection"] = window.first_intersection;
+            scope["num_intersections"] = window.num_intersections;
+            windows.append(scope);
+        }
+        out["windows"] = windows;
+        out["pack_workgroups"] = receipt.pack_workgroups;
+        out["radix_workgroups"] = receipt.radix_workgroups;
+        out["radix_passes"] = receipt.radix_passes;
+        out["gather_workgroups"] = receipt.gather_workgroups;
+        out["candidate_aux_dispatches"] = receipt.radix_passes * 3 + receipt.pack_dispatches + receipt.gather_dispatches;
+        out["validation_readback_bytes"] = receipt.readback_bytes;
+        out["validation_readback_staging_growth_bytes"] = receipt.readback_staging_growth_bytes;
+        out["partial_clear_bytes"] = receipt.partial_clear_bytes;
+        out["radix_histogram_clear_bytes"] = receipt.radix_histogram_clear_bytes;
+        out["scratch_buffer_bytes"] = receipt.scratch_buffer_bytes;
+        out["scratch_device_bytes"] = receipt.scratch_device_bytes;
+        out["scratch_buffer_allocations"] = receipt.scratch_buffer_allocations;
+        out["layout_host_bytes"] = receipt.layout_host_bytes;
+        out["step_fence_waits"] = persplat_probe_fence_waits_;
+        out["step_queue_submissions"] = persplat_probe_submissions_;
+        if (persplat_probe_allow_legacy_group_freeze_)
+            out["legacy_group_freeze_flags"] = receipt.freeze_flags;
+        if (receipt.extended_windows) {
+            out["window_mode"] = persplat_probe_mode_ == PerSplatProbeMode::StreamingWindowed
+                ? "windowed_streaming" : "windowed_extended";
+            out["layout_readback_slices"] = receipt.layout_readback_slices;
+            out["window_chunks"] = receipt.window_chunks;
+            out["window_chunk_fences"] = receipt.window_chunk_fences;
+            out["step_timestamp_queries"] = persplat_probe_timestamp_queries_;
+            out["step_peak_timestamp_queries_per_submission"] = persplat_probe_peak_timestamp_queries_;
+            out["timestamp_query_pool_capacity"] = VulkanGSPipeline::kTimestampQueryCount;
+        }
+        return out;
+    }
+    void require_persplat_probe_raster(int expected_step, size_t expected_slot, size_t expected_intersections,
+                                        size_t expected_tiles, uint64_t expected_map_generation) {
+        const auto& receipt = trainer.perSplatProbeReceipt();
+        const auto& work = PerfTimer::work_counters;
+        if (!persplat_probe_completed_ || std::strcmp(receipt.status, "deterministic") != 0 ||
+            async_opt_running_ || trainer.isCommandBatchInProgress() ||
+            persplat_probe_step_ != expected_step || persplat_probe_slot_ != expected_slot ||
+            persplat_probe_forward_passes_ != work.forward_passes ||
+            static_cast<uint32_t>(expected_step) != uniforms.step ||
+            expected_intersections != receipt.intersections || buffers.num_indices != expected_intersections ||
+            work.tile_intersections_last != expected_intersections ||
+            expected_tiles != receipt.tiles || buffers.tile_ranges.deviceSize() != expected_tiles + 1 ||
+            static_cast<size_t>(uniforms.grid_width) * uniforms.grid_height != expected_tiles ||
+            buffers.num_splats != receipt.rows || persplat_probe_generation_ != expected_map_generation ||
+            trainer.get_map_generation() != expected_map_generation ||
+            uniforms.freeze_flags != receipt.freeze_flags ||
+            (receipt.freeze_flags != 0 && !config.freeze_skip_backward) ||
+            !trainer.supportsPerSplatProbeControls(uniforms, buffers, config.external_strategy_mode,
+                                                  persplat_probe_allow_legacy_group_freeze_))
+            throw std::runtime_error("PerSplat probe oracle no longer matches the completed deterministic raster");
+    }
+    py::array_t<float> snapshot_persplat_probe_partials(int expected_step, size_t expected_slot,
+        size_t expected_intersections, size_t expected_tiles, uint64_t expected_map_generation) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        std::lock_guard<std::mutex> async_lock(async_opt_mutex_);
+        require_persplat_probe_raster(expected_step, expected_slot, expected_intersections,
+                                     expected_tiles, expected_map_generation);
+        constexpr py::ssize_t components = DeterministicBackward::kComponents;
+        const std::array<py::ssize_t, 2> shape{static_cast<py::ssize_t>(expected_intersections), components};
+        const std::array<py::ssize_t, 2> strides{components * sizeof(float), sizeof(float)};
+        py::array_t<float> out(shape, strides);
+        trainer.readPerSplatBackwardPartials(expected_intersections, out.mutable_data());
+        return out;
+    }
+    void replay_persplat_probe_oracle(int expected_step, size_t expected_slot, size_t expected_intersections,
+        size_t expected_tiles, uint64_t expected_map_generation, std::optional<uint32_t> tile = std::nullopt) {
+        require_outside_gaussian_publication();
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        std::lock_guard<std::mutex> async_lock(async_opt_mutex_);
+        require_persplat_probe_raster(expected_step, expected_slot, expected_intersections,
+                                     expected_tiles, expected_map_generation);
+        trainer.replayRasterizeBackwardInTileOrder(uniforms, buffers, false, tile);
     }
     py::dict observe_and_apply_rayguard_gpu(
         py::array_t<float, py::array::c_style | py::array::forcecast> depth_m,
@@ -860,7 +1057,13 @@ public:
     void reset_rayguard_evidence_gpu() {
         trainer.reset_rayguard_evidence_gpu();
     }
-    void set_freeze_skip_backward(bool enabled) { config.freeze_skip_backward = enabled; }
+    void set_freeze_skip_backward(bool enabled) {
+        require_outside_gaussian_publication();
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        if (persplat_probe_allow_legacy_group_freeze_ && config.freeze_skip_backward != enabled)
+            persplat_probe_completed_ = false;
+        config.freeze_skip_backward = enabled;
+    }
     void set_async_frame_upload(bool enabled) { trainer.waitUploads(); trainer.async_frame_upload = enabled; }
     void force_backward_variant(int impl) { trainer.forceBackwardImpl(impl); }
     std::vector<int> backward_variants() { return trainer.backwardImplCandidates(); }
@@ -1108,7 +1311,8 @@ public:
         py::array_t<float, py::array::c_style | py::array::forcecast> scales,
         py::array_t<float, py::array::c_style | py::array::forcecast> opacities,
         py::array_t<int32_t, py::array::c_style | py::array::forcecast> group_ids,
-        py::object splat_states_obj = py::none()
+        py::object splat_states_obj = py::none(),
+        py::object param_masks_obj = py::none()
     ) {
         auto xyz_buf = xyz_ws.request();
         auto sh_buf = sh_coeffs.request();
@@ -1137,6 +1341,14 @@ public:
             if ((size_t)st_arr.size() == n_add)
                 st_ptr = st_arr.data();
         }
+        py::array_t<uint32_t, py::array::c_style | py::array::forcecast> pm_arr;
+        const uint32_t* pm_ptr = nullptr;
+        if (!param_masks_obj.is_none()) {
+            pm_arr = param_masks_obj.cast<py::array_t<uint32_t, py::array::c_style | py::array::forcecast>>();
+            if (pm_arr.ndim() != 1 || static_cast<size_t>(pm_arr.size()) != n_add)
+                throw std::invalid_argument("param_masks must be a 1D array with M elements");
+            pm_ptr = pm_arr.data();
+        }
         py::gil_scoped_release release;
         std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         return trainer.append_splats_preserving_optimizer(
@@ -1148,7 +1360,8 @@ public:
             static_cast<const float*>(opac_buf.ptr),
             gid_ptr,
             n_add,
-            st_ptr
+            st_ptr,
+            pm_ptr
         );
     }
 
@@ -1358,6 +1571,8 @@ public:
     }
 
     py::dict snapshot_optimizer_state() {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        trainer.requireAlignedParamMasks(buffers.num_splats);
         py::dict snap;
         snap["num_splats"] = buffers.num_splats;
         snap["cap_max"] = config.cap_max;
@@ -1378,6 +1593,9 @@ public:
         snap["splat_entity_ids"] = get_splat_entity_ids();
         snap["splat_uids"] = get_splat_uids();
         snap["next_splat_uid"] = trainer.get_next_splat_uid();
+        const auto& masks = trainer.get_per_gaussian_param_masks_host();
+        snap["per_gaussian_param_masks"] = py::array_t<uint32_t>(
+            {static_cast<py::ssize_t>(masks.size())}, {sizeof(uint32_t)}, masks.data());
         if (!trainer.get_splat_states().empty()) {
             snap["splat_states"] = get_splat_states();
         }
@@ -1407,8 +1625,41 @@ public:
         return snap;
     }
 
+    std::optional<py::array_t<uint32_t, py::array::c_style | py::array::forcecast>>
+    snapshot_param_masks(const py::dict& snap, size_t n) {
+        using MaskArray = py::array_t<uint32_t, py::array::c_style | py::array::forcecast>;
+        if (snap.contains("per_gaussian_param_masks")) {
+            auto masks = snap["per_gaussian_param_masks"].cast<MaskArray>();
+            if (masks.ndim() != 1 || (masks.size() != 0 && static_cast<size_t>(masks.size()) != n))
+                throw std::invalid_argument("snapshot per_gaussian_param_masks must be empty or have one entry per splat");
+            if (masks.size() == 0)
+                return masks;
+            if (snap.contains("splat_uids")) {
+                auto uids = snap["splat_uids"].cast<py::array_t<uint64_t, py::array::c_style | py::array::forcecast>>();
+                if (uids.ndim() == 1 && static_cast<size_t>(uids.size()) == n)
+                    return masks;
+            }
+            throw std::invalid_argument("masked snapshot must carry one splat UID per row");
+        }
+        if (!trainer.has_per_gaussian_param_masks())
+            return std::nullopt;
+        trainer.requireAlignedParamMasks(buffers.num_splats);
+        if (n == buffers.num_splats && snap.contains("splat_uids")) {
+            auto uids = snap["splat_uids"].cast<py::array_t<uint64_t, py::array::c_style | py::array::forcecast>>();
+            const auto& current_uids = trainer.get_splat_uids();
+            if (uids.ndim() == 1 && static_cast<size_t>(uids.size()) == n && current_uids.size() == n &&
+                std::equal(current_uids.begin(), current_uids.end(), uids.data()))
+                return std::nullopt;
+        }
+        throw std::invalid_argument("legacy snapshot lacks permission masks for a changed splat UID order");
+    }
+
     void restore_optimizer_state(py::dict snap) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         size_t n = snap["num_splats"].cast<size_t>();
+        auto masks = snapshot_param_masks(snap, n);
+        if (masks && (trainer.has_per_gaussian_param_masks() || masks->size() != 0))
+            trainer.invalidateParamMaskAlignment();
         buffers.num_splats = n;
         array_to_buffer(snap["xyz_ws"].cast<py::array_t<float>>(), buffers.xyz_ws);
         auto sh_arr = snap["sh_coeffs"].cast<py::array_t<float>>();
@@ -1512,6 +1763,8 @@ public:
                 trainer.resizeAndCopyDeviceBuffer(buffers.splat_cell_ids, alloc_size, false);
             }
         }
+        if (masks)
+            trainer.set_per_gaussian_param_masks(masks->data(), static_cast<size_t>(masks->size()));
     }
 
     // AGO-0 opt-in zero-perturbation per-Gaussian telemetry
@@ -1714,6 +1967,19 @@ public:
         return config.ago_param_mask;
     }
 
+    // Diagnostic: device-uniform count (what the optimizer shader sees) vs host mirror vs splat count.
+    py::dict get_per_gaussian_param_mask_state() {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        const auto& host = trainer.get_per_gaussian_param_masks_host();
+        py::dict d;
+        d["active"] = trainer.has_per_gaussian_param_masks();
+        d["count"] = trainer.get_per_gaussian_param_mask_count();
+        d["host_size"] = host.size();
+        d["num_splats"] = buffers.num_splats;
+        d["masks"] = py::array_t<uint32_t>({static_cast<py::ssize_t>(host.size())}, {static_cast<py::ssize_t>(sizeof(uint32_t))}, host.data());
+        return d;
+    }
+
     void set_per_gaussian_param_masks(
         py::array_t<uint32_t, py::array::c_style | py::array::forcecast> masks,
         bool sync_active_indices = false
@@ -1725,6 +1991,8 @@ public:
             throw std::invalid_argument("per_gaussian_param_masks must be a 1D uint32 array");
         }
         const size_t count = static_cast<size_t>(info.shape[0]);
+        if (count != 0 && count != buffers.num_splats)
+            throw std::invalid_argument("per_gaussian_param_masks must have one entry per splat");
         const uint32_t* ptr = static_cast<const uint32_t*>(info.ptr);
         trainer.set_per_gaussian_param_masks(ptr, count);
         if (sync_active_indices) {
@@ -2508,6 +2776,7 @@ public:
 
     // AGO-1 exact state snapshot & restore for byte-identical counterfactual gain probes
     py::dict snapshot_ago_state() {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         py::dict snap = snapshot_optimizer_state();
         const size_t n = buffers.num_splats;
         snap["num_gaussians"] = n;
@@ -2641,9 +2910,13 @@ public:
     }
 
     void restore_ago_state(py::dict snap) {
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         size_t n = snap.contains(py::str("num_gaussians"))
             ? snap["num_gaussians"].cast<size_t>()
             : snap["num_splats"].cast<size_t>();
+        auto masks = snapshot_param_masks(snap, n);
+        if (masks && (trainer.has_per_gaussian_param_masks() || masks->size() != 0))
+            trainer.invalidateParamMaskAlignment();
         int step = snap.contains(py::str("step")) ? snap["step"].cast<int>() : 0;
 
         {
@@ -2817,6 +3090,9 @@ public:
             }
         }
 
+        if (masks)
+            trainer.set_per_gaussian_param_masks(masks->data(), static_cast<size_t>(masks->size()));
+
         // Restore or clear AGO telemetry buffer
         if (snap.contains(py::str("ago_telemetry")) && !snap["ago_telemetry"].is_none()) {
             auto tel_arr = snap["ago_telemetry"].cast<py::array_t<float, py::array::c_style | py::array::forcecast>>();
@@ -2853,6 +3129,26 @@ public:
             trainer.copyFromDevice(im.buffer);  // async uploads keep no host copy
         return buffer_to_array<uint8_t, uint8_t, false>(im.buffer, im.camera.w, 4);
     }
+    py::dict read_train_rgbd_v1(size_t slot) {
+        require_outside_gaussian_publication();
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        if (slot >= trainer.num_train())
+            throw std::invalid_argument("RGB-D readback slot is not present");
+        const auto& camera = trainer.get_train_image(slot).camera;
+        py::array_t<uint8_t> rgba({camera.h, camera.w, 4});
+        py::array_t<float> depth_weight({camera.h, camera.w, 2});
+        py::array_t<float> view({4, 4});
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c)
+                view.mutable_data()[4 * r + c] = camera.world_view_transform[c][r];
+        trainer.read_train_rgbd(slot, rgba.mutable_data(), rgba.size(), depth_weight.mutable_data(), depth_weight.size());
+        py::dict result;
+        result["rgba"] = rgba;
+        result["depth_weight"] = depth_weight;
+        result["world_to_camera_normalized"] = view;
+        return result;
+    }
+
     py::array_t<uint8_t> get_val_image(size_t &idx) {
         auto& im = trainer.get_val_image(idx);
         if (im.buffer.empty() && im.buffer.deviceBuffer.buffer != VK_NULL_HANDLE)
@@ -2950,35 +3246,22 @@ public:
         if (opacity_buf.ndim != 2 || opacity_buf.shape[1] != 1)
             throw std::runtime_error("opacities must be (N, 1) array");
         
-        buffers.num_splats = xyz_buf.shape[0];
-
-        if ((size_t)sh_buf.shape[0] != buffers.num_splats ||
-            (size_t)rot_buf.shape[0] != buffers.num_splats || 
-            (size_t)scale_buf.shape[0] != buffers.num_splats ||
-            (size_t)opacity_buf.shape[0] != buffers.num_splats
+        const size_t n = static_cast<size_t>(xyz_buf.shape[0]);
+        if ((size_t)sh_buf.shape[0] != n ||
+            (size_t)rot_buf.shape[0] != n ||
+            (size_t)scale_buf.shape[0] != n ||
+            (size_t)opacity_buf.shape[0] != n
         ) throw std::runtime_error("All input arrays must have the same number of elements N");
 
-        // Prepare inputs
-        buffers.xyz_ws.assign((float*)(xyz_buf.ptr), (float*)(xyz_buf.ptr) + xyz_buf.size);
-        buffers.rotations.assign((float*)(rot_buf.ptr), (float*)(rot_buf.ptr) + rot_buf.size);
-        buffers.assignScalesOpacs(buffers.scales_opacs, buffers.num_splats,
-            (float*)(scale_buf.ptr), (float*)(opacity_buf.ptr));
-        buffers.sh_coeffs.assign((float*)(sh_buf.ptr), (float*)(sh_buf.ptr) + sh_buf.size);
-
-        buffers.reorderSH(buffers.sh_coeffs);
-
-        if (config.strategy == TrainerConfig::Strategy::MCMC) {
-            const size_t alloc_cap = std::max(buffers.num_splats, config.mcmc_alloc_cap());
-            trainer.resizeDeviceBuffer(buffers.xyz_ws, 3 * alloc_cap);
-            trainer.resizeDeviceBuffer(buffers.sh_coeffs, 12 * 4 * alloc_cap);
-            trainer.resizeDeviceBuffer(buffers.rotations, 4 * alloc_cap);
-            trainer.resizeDeviceBuffer(buffers.scales_opacs, 4 * alloc_cap);
-        }
-        trainer.copyToDevice(buffers.xyz_ws);
-        trainer.copyToDevice(buffers.sh_coeffs);
-        trainer.copyToDevice(buffers.rotations);
-        trainer.copyToDevice(buffers.scales_opacs);
-        trainer.bumpMapGeneration();
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        trainer.requireAlignedParamMasks(n);
+        buffers.num_splats = n;
+        const size_t mcmc_capacity = config.strategy == TrainerConfig::Strategy::MCMC
+            ? std::max(buffers.num_splats, config.mcmc_alloc_cap()) : 0;
+        trainer.replace_gaussian_parameters(buffers,
+            static_cast<const float*>(xyz_buf.ptr), static_cast<const float*>(rot_buf.ptr),
+            static_cast<const float*>(scale_buf.ptr), static_cast<const float*>(opacity_buf.ptr),
+            static_cast<const float*>(sh_buf.ptr), mcmc_capacity);
     }
 
     void set_pixel_state(
@@ -3020,134 +3303,6 @@ public:
         trainer.copyToDevice(buffers.v_pixel_state);
     }
 
-    void projection_forward(bool profile_counters = false) {
-        uniforms.num_splats = (uint32_t)buffers.num_splats;
-        set_render_exclude_flags(profile_counters);
-        try {
-            size_t alloc_reserve = config.strategy == TrainerConfig::Strategy::MCMC ?
-                config.mcmc_alloc_cap() : 0;
-            trainer.executeProjectionForward(uniforms, buffers, alloc_reserve);
-        } catch (const std::runtime_error& err) {
-            _THROW_ERROR(std::string(err.what()) + ". trainer.executeProjectionForward failed");
-        }
-    }
-    
-    void process_tiles() {
-        auto deviceGuard = DeviceGuard(&trainer);
-
-        // calculate index buffer offset (prefix sum)
-        try {
-            trainer.executeCalculateIndexBufferOffset(buffers);
-        } catch (const std::runtime_error& err) {
-            _THROW_ERROR(std::string(err.what()) + ". trainer.executeCalculateIndexBufferOffset failed");
-        }
-        if (buffers.num_indices == 0)
-            return;
-
-        // generate keys
-        try {
-            trainer.executeGenerateKeys(uniforms, buffers);
-        } catch (const std::runtime_error& err) {
-            _THROW_ERROR(std::string(err.what()) + ". trainer.executeGenerateKeys failed");
-        }
-
-        // sorting
-        try {
-            trainer.executeSort(uniforms, buffers, -1);
-        } catch (const std::runtime_error& err) {
-            _THROW_ERROR(std::string(err.what()) + ". trainer.executeSort failed");
-        }
-
-        // compute tile ranges
-        try {
-            trainer.executeComputeTileRanges(uniforms, buffers);
-        } catch (const std::runtime_error& err) {
-            _THROW_ERROR(std::string(err.what()) + ". trainer.executeComputeTileRanges failed");
-        }
-
-    }
-    
-    void rasterize_forward() {
-        try {
-            if (uniforms.depth_loss_scale > 0.0f) {
-                trainer.executeRasterizeForwardDepth(uniforms, buffers);
-            } else {
-                trainer.executeRasterizeForward(uniforms, buffers);
-            }
-        } catch (const std::runtime_error& err) {
-            _THROW_ERROR(std::string(err.what()) + ". trainer.executeRasterizeForward failed");
-        }
-    }
-    
-    void rasterize_backward() {
-        set_freeze_flags();
-        try {
-            trainer.executeRasterizeBackward(uniforms, buffers, current_train_depth_buf);
-        } catch (const std::runtime_error& err) {
-            _THROW_ERROR(std::string(err.what()) + ". trainer.executeRasterizeBackward failed");
-        }
-    }
-
-    void forward() {
-        auto deviceGuard = DeviceGuard(&trainer);
-        projection_forward();
-        process_tiles();
-        rasterize_forward();
-    }
-
-    void backward_optimize(int step, bool profile = false) {
-        auto deviceGuard = DeviceGuard(&trainer);
-
-        if (profile) {
-            trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_BwdStart, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
-        }
-        rasterize_backward();
-        if (profile) {
-            trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_BwdEnd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-            trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_OptStart, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
-        }
-
-        try {
-            trainer.executeFusedProjectionBackwardOptimizerStep(config, uniforms, buffers, step+1);
-        } catch (const std::runtime_error& err) {
-            _THROW_ERROR(std::string(err.what()) + ". trainer.executeFusedProjectionBackwardOptimizerStep failed");
-        }
-        if (profile) {
-            trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_OptEnd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-        }
-    }
-
-    void compute_pixel_loss_grad(size_t train_idx, int step) {
-        auto deviceGuard = DeviceGuard(&trainer);
-        if (!trainer.gateActive() && buffers.num_indices == 0)
-            return;
-        try {
-            trainer.executeComputeSSIMGradient(config, uniforms, buffers, train_idx, step);
-        } catch (const std::runtime_error& err) {
-            _THROW_ERROR(std::string(err.what()) + ". trainer.executeComputeSSIMGradient failed");
-        }
-    }
-
-    void post_backward_step(int step) {
-        if (config.external_strategy_mode) {
-            return;
-        }
-        if (config.strategy == TrainerConfig::Strategy::Default) {
-            try {
-                trainer.executeDefaultPostBackward(config, uniforms, buffers, step);
-            } catch (const std::runtime_error& err) {
-                _THROW_ERROR(std::string(err.what()) + ". trainer.executeDefaultPostBackward failed");
-            }
-        }
-        else if (config.strategy == TrainerConfig::Strategy::MCMC) {
-            try {
-                trainer.executeMCMCPostBackward(config, uniforms, buffers, step);
-            } catch (const std::runtime_error& err) {
-                _THROW_ERROR(std::string(err.what()) + ". trainer.executeMCMCPostBackward failed");
-            }
-        }
-    }
-
     py::dict get_train_image_path(size_t idx) {
         auto image = trainer.get_train_image(idx);
         py::dict result;
@@ -3164,334 +3319,6 @@ public:
         if (!image.mask_path.empty())
             result["mask_path"] = image.mask_path;
         return result;
-    }
-
-    void set_train_image(size_t train_idx) {
-        trainer.get_train_camera(train_idx, uniforms);
-        uniforms.use_tile_list = 0;
-        current_train_depth_buf = nullptr;
-    }
-
-    // S104: Tells projection_forward whether any group/splat is marked FROZEN_INVISIBLE (render-excluded)
-    // and whether device-side GPU workload counters (bit 2) are active for this step.
-    void set_render_exclude_flags(bool enable_gpu_counters = false) {
-        uint32_t flags = 0u;
-        for (uint32_t state : buffers.group_state) {
-            if (state == 4u) {
-                flags |= 1u;
-                break;
-            }
-        }
-        const auto& sst = trainer.get_splat_states();
-        for (uint32_t st : sst) {
-            if (st != 0xFFFFFFFFu && (st & 0x00040000u) != 0u) {
-                flags |= 2u;
-                break;
-            }
-        }
-        uniforms.num_groups = (uint32_t)buffers.group_state.size();
-        if ((flags & 3u) != 0u) {
-            auto deviceGuard = DeviceGuard(&trainer);
-            trainer.ensureGroupBuffersOnDevice(buffers, buffers.num_splats);
-            uniforms.num_groups = (uint32_t)buffers.group_state.deviceSize();
-        }
-        if (enable_gpu_counters) {
-            flags |= 4u;
-        }
-        uniforms.render_exclude_flags = flags;
-    }
-
-    // Tells the raster backward which frozen groups exist so that it skips their gradient atomics. The group
-    // table is a small host mirror; the device tables are made resident here (inside the open batch if any).
-    void set_freeze_flags() {
-        uint32_t flags = 0;
-        if (config.freeze_skip_backward) {
-            const bool protect_locked = config.mcmc_protect_structural_groups || config.external_strategy_mode;
-            for (uint32_t state : buffers.group_state) {
-                if (state == 1u) flags |= 1u;
-                else if (state == 2u && protect_locked) flags |= 2u;
-                else if (state == 3u || state == 4u) flags |= 2u;
-            }
-            if (!trainer.get_splat_states().empty())
-                flags |= 4u;
-        }
-        uniforms.freeze_flags = flags;
-        uniforms.num_groups = (uint32_t)buffers.group_state.size();
-        if (flags) {
-            auto deviceGuard = DeviceGuard(&trainer);
-            trainer.ensureGroupBuffersOnDevice(buffers, buffers.num_splats);
-            uniforms.num_groups = (uint32_t)buffers.group_state.deviceSize();
-        }
-    }
-
-    // per-step uniforms shared by the synchronous and the gated path
-    void begin_step(size_t train_idx, int step) {
-        set_train_image(train_idx);
-        const int kShDegreeInterval = 1000;
-        uniforms.active_sh = (config.max_sh_degree_override >= 0)
-            ? std::min(step / kShDegreeInterval, config.max_sh_degree_override)
-            : std::min(step / kShDegreeInterval, 3);
-        uniforms.step = step;
-        // sentinel: every sparse_full_every-th step is dense so converged tiles are re-verified
-        uniforms.use_tile_list = config.sparse_tile_quantile > 0.0f && config.sparse_full_every > 1 &&
-                                 step % config.sparse_full_every != 0;
-        uniforms.ago_telemetry_enabled = trainer.get_ago_telemetry_enabled() ? 1u : 0u;
-        if (trainer.frame_has_depth_loss(train_idx)) {
-            const float n_pix = static_cast<float>(std::max<uint32_t>(1u, uniforms.image_height * uniforms.image_width));
-            uniforms.depth_loss_scale = trainer.get_depth_loss_weight() / n_pix;
-            uniforms.depth_huber_delta = trainer.get_depth_huber_delta();
-            uniforms.depth_inv_scale = 1.0f / trainer.get_world_to_normalized_scale();
-            uniforms.depth_height = trainer.get_train_depth_height(train_idx);
-            uniforms.depth_width = trainer.get_train_depth_width(train_idx);
-            uniforms.depth_format = trainer.get_train_depth_format(train_idx);
-            uniforms.depth_pad = 0u;
-            current_train_depth_buf = trainer.get_train_depth_buffer(train_idx);
-        } else {
-            uniforms.depth_loss_scale = 0.0f;
-            uniforms.depth_huber_delta = 0.15f;
-            uniforms.depth_inv_scale = 1.0f;
-            uniforms.depth_height = 0u;
-            uniforms.depth_width = 0u;
-            uniforms.depth_format = 0u;
-            uniforms.depth_pad = 0u;
-            current_train_depth_buf = nullptr;
-        }
-    }
-
-    // Steps with host-visible work (densify, prune, reset, Morton sort) and calls made inside an open
-    // command batch: the intersection count is read back mid-forward (one extra fence per step).
-    float train_step_sync(size_t train_idx, int step, bool measure_loss = false) {
-        begin_step(train_idx, step);
-        const bool profile = trainer.get_ago_stage_profiling();
-        {
-            auto deviceGuard = DeviceGuard(&trainer);
-
-            if (profile) {
-                trainer.resetAgoGpuCounters();
-                trainer.resetAgoTimestamps(VulkanGSTrainer::kStageQ_ProjStart, 2u);
-                trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_ProjStart, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
-            }
-            projection_forward(profile);
-            if (profile) {
-                trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_ProjEnd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-            }
-
-            try {
-                trainer.executeCalculateIndexBufferOffset(buffers);
-            } catch (const std::runtime_error& err) {
-                _THROW_ERROR(std::string(err.what()) + ". trainer.executeCalculateIndexBufferOffset failed");
-            }
-            if (profile) {
-                trainer.resetAgoTimestamps(VulkanGSTrainer::kStageQ_TileStart, 8u);
-                trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_TileStart, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
-            }
-            if (buffers.num_indices > 0) {
-                try {
-                    trainer.executeGenerateKeys(uniforms, buffers);
-                } catch (const std::runtime_error& err) {
-                    _THROW_ERROR(std::string(err.what()) + ". trainer.executeGenerateKeys failed");
-                }
-                try {
-                    trainer.executeSort(uniforms, buffers, -1);
-                } catch (const std::runtime_error& err) {
-                    _THROW_ERROR(std::string(err.what()) + ". trainer.executeSort failed");
-                }
-                try {
-                    trainer.executeComputeTileRanges(uniforms, buffers);
-                } catch (const std::runtime_error& err) {
-                    _THROW_ERROR(std::string(err.what()) + ". trainer.executeComputeTileRanges failed");
-                }
-            }
-            if (profile) {
-                trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_TileEnd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-                trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_FwdStart, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
-            }
-            rasterize_forward();
-            if (profile) {
-                trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_FwdEnd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-            }
-
-            compute_pixel_loss_grad(train_idx, step);
-            if (measure_loss && (trainer.gateActive() || buffers.num_indices > 0)) {
-                trainer.recordBatchLossL1(uniforms, buffers);
-            }
-            backward_optimize(step, profile);
-            post_backward_step(step);
-        }
-        if (profile && !trainer.isCommandBatchInProgress()) {
-            trainer.collectAgoStageTimings();
-        }
-        if (measure_loss && !trainer.isCommandBatchInProgress()) {
-            return trainer.readBatchLossL1();
-        }
-        return std::numeric_limits<float>::quiet_NaN();
-    }
-
-    // One step recorded into the open gated batch: no host readback and no fence; see step_gate.slang.
-    void train_step_gated(size_t train_idx, int step, uint32_t step_in_batch, bool measure_loss = false) {
-        begin_step(train_idx, step);
-        trainer.gateBeginStep(step_in_batch);
-        const bool profile_step = trainer.get_ago_stage_profiling() && (step_in_batch == 0u);
-        if (profile_step) {
-            trainer.resetAgoGpuCounters();
-            trainer.resetAgoStepStageTimestamps();
-            trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_ProjStart, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
-        }
-        projection_forward(profile_step);
-        if (profile_step) {
-            trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_ProjEnd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-            trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_TileStart, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
-        }
-        const int backward_impl = trainer.sampleBackwardImpl();
-        trainer.executeTilesDeferred(uniforms, buffers, trainer.buildGatePlan(uniforms, buffers, backward_impl));
-        if (profile_step) {
-            trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_TileEnd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-            trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_FwdStart, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
-        }
-        rasterize_forward();
-        if (profile_step) {
-            trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_FwdEnd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-        }
-        compute_pixel_loss_grad(train_idx, step);
-        if (measure_loss) {
-            trainer.recordBatchLossL1(uniforms, buffers);
-        }
-        backward_optimize(step, profile_step);
-        post_backward_step(step);
-    }
-
-    // Runs `count` consecutive deferrable steps starting at indices[begin] in as few submits as possible
-    // (one, unless a descriptor/buffer change forces a split or a step overflows the intersection buffers).
-    // An overflowing step and every later step of the batch are skipped on the GPU without touching the
-    // parameters or optimizer state; the buffers are grown and the skipped steps are recorded again, so the
-    // result is exactly that of running the steps one by one.
-    float train_steps_gated(
-        const std::vector<int>& indices,
-        int first_step,
-        size_t begin,
-        size_t count,
-        bool measure_loss = false
-    ) {
-        size_t done = 0;
-        for (int attempt = 0; done < count; ++attempt) {
-            if (attempt > 16)
-                _THROW_ERROR_ALWAYS("gated training steps keep overflowing the intersection buffers");
-            const size_t remaining = count - done;
-            if (!isect_capacity_forced)
-                trainer.ensureIsectCapacity(buffers, std::max<size_t>(
-                    {size_t(1) << 18, 16 * buffers.num_splats, last_isects + (last_isects >> 1)}));
-            isect_capacity_forced = false;
-            {
-                auto deviceGuard = DeviceGuard(&trainer);
-                trainer.gateBeginBatch();
-                try {
-                    for (size_t j = 0; j < remaining; ++j)
-                        train_step_gated(
-                            (size_t)indices[begin + done + j],
-                            first_step + (int)(begin + done + j),
-                            (uint32_t)j,
-                            measure_loss && (j + 1 == remaining)
-                        );
-                } catch (...) {
-                    trainer.gateEndBatch();
-                    throw;
-                }
-                trainer.gateEndBatch();
-            }  // submit + the one fence of the batch
-            if (trainer.get_ago_stage_profiling()) {
-                trainer.collectAgoStageTimings();
-            }
-            const auto result = trainer.gateResult();
-            auto& w = PerfTimer::work_counters;
-            for (uint32_t i = 0; i < result.steps_done; ++i) {
-                w.forward_passes++;
-                w.tile_intersections_total += result.isects[i];
-                w.tile_intersections_last = result.isects[i];
-                w.tile_intersections_max = std::max<uint64_t>(w.tile_intersections_max, result.isects[i]);
-                last_isects = result.isects[i];
-            }
-            if (result.steps_done > 0)
-                buffers.num_indices = last_isects;
-            done += result.steps_done;
-            if (result.overflow) {
-                w.gate_overflows++;
-                w.gate_steps_redone += remaining - result.steps_done;
-                trainer.ensureIsectCapacity(buffers, result.needed + (result.needed >> 1));
-            }
-            else if (result.steps_done != remaining) {
-                trainer.waitIdle();
-                const auto retry_res = trainer.gateResult();
-                if (retry_res.overflow) {
-                    w.gate_overflows++;
-                    w.gate_steps_redone += remaining - retry_res.steps_done;
-                    done += retry_res.steps_done - result.steps_done;
-                    trainer.ensureIsectCapacity(buffers, retry_res.needed + (retry_res.needed >> 1));
-                } else if (retry_res.steps_done == remaining) {
-                    for (uint32_t i = result.steps_done; i < retry_res.steps_done; ++i) {
-                        w.forward_passes++;
-                        w.tile_intersections_total += retry_res.isects[i];
-                        w.tile_intersections_last = retry_res.isects[i];
-                        w.tile_intersections_max = std::max<uint64_t>(w.tile_intersections_max, retry_res.isects[i]);
-                        last_isects = retry_res.isects[i];
-                    }
-                    if (retry_res.steps_done > 0)
-                        buffers.num_indices = last_isects;
-                    done += retry_res.steps_done - result.steps_done;
-                } else {
-                    _THROW_ERROR_ALWAYS(
-                        "gated batch stopped without an overflow (steps_done=" +
-                        std::to_string(retry_res.steps_done) + "/" + std::to_string(remaining) + ")"
-                    );
-                }
-            }
-        }
-        return measure_loss ? trainer.readBatchLossL1() : std::numeric_limits<float>::quiet_NaN();
-    }
-
-    float train_steps_unlocked(const std::vector<int>& indices, int first_step) {
-        if (indices.empty()) {
-            return std::numeric_limits<float>::quiet_NaN();
-        }
-        if (!trainer.isCommandBatchInProgress()) {
-            if (config.sparse_tile_quantile > 0.0f) {
-                size_t tiles = 0;
-                for (int idx : indices)
-                    tiles = std::max(tiles, trainer.train_tile_count((size_t)idx));
-                trainer.ensureLossReadbackBuffers(tiles);
-            } else {
-                trainer.ensureLossReadbackBuffers(trainer.train_tile_count((size_t)indices.back()));
-            }
-        } else if (config.sparse_tile_quantile > 0.0f) {
-            size_t tiles = 0;
-            for (int idx : indices)
-                tiles = std::max(tiles, trainer.train_tile_count((size_t)idx));
-            trainer.ensureSparseTileBuffers(tiles);
-        }
-        float last_loss = std::numeric_limits<float>::quiet_NaN();
-        size_t i = 0;
-        while (i < indices.size()) {
-            const int step = first_step + (int)i;
-            if (buffers.num_splats == 0 || trainer.isCommandBatchInProgress() || !trainer.stepIsDeferrable(config, step)) {
-                const bool is_last = (i + 1 == indices.size());
-                const float step_loss = train_step_sync((size_t)indices[i], step, is_last);
-                if (is_last) {
-                    last_loss = step_loss;
-                }
-                ++i;
-                continue;
-            }
-            size_t count = 1;
-            while (i + count < indices.size() && count < VulkanGSTrainer::kGateMaxSteps &&
-                   trainer.stepIsDeferrable(config, step + (int)count))
-                ++count;
-            const bool is_last = (i + count == indices.size());
-            const float batch_loss = train_steps_gated(indices, first_step, i, count, is_last);
-            if (is_last) {
-                last_loss = batch_loss;
-            }
-            i += count;
-        }
-        return last_loss;
     }
 
     float train_steps(const std::vector<int>& indices, int first_step) {
@@ -3511,13 +3338,87 @@ public:
         return last_loss;
     }
 
+    py::dict train_steps_slots_with_gpu_timestamps(const std::vector<int>& slots, int start_step) {
+        require_outside_gaussian_publication();
+        float loss;
+        VulkanGSPipeline::SubmissionTimestampCapture report;
+        {
+            py::gil_scoped_release release;
+            std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+            trainer.beginSubmissionTimestampCapture();
+            try {
+                loss = train_steps(slots, start_step);
+            } catch (...) {
+                trainer.finishSubmissionTimestampCapture();
+                throw;
+            }
+            report = trainer.finishSubmissionTimestampCapture();
+        }
+
+        py::list submissions;
+        size_t calibrated_count = 0;
+        for (const auto& entry : report.submissions) {
+            py::dict row;
+            row["submission_id"] = entry.submission_id;
+            row["status"] = entry.unavailable_reason ? "unavailable" : "calibrated";
+            row["submit_before_ns"] = entry.submit_before_ns;
+            row["fence_after_ns"] = entry.fence_after_ns;
+            if (entry.unavailable_reason)
+                row["unavailable_reason"] = entry.unavailable_reason;
+            else
+                ++calibrated_count;
+            if (entry.query_available) {
+                row["start_tick"] = entry.start_tick;
+                row["finish_tick"] = entry.finish_tick;
+            }
+            if (entry.calibration_available) {
+                row["device_anchor_tick"] = entry.device_anchor_tick;
+                row["cpu_anchor_ns"] = entry.cpu_anchor_ns;
+                row["sample_before_ns"] = entry.sample_before_ns;
+                row["sample_after_ns"] = entry.sample_after_ns;
+                row["max_deviation_ns"] = entry.max_deviation_ns;
+            }
+            submissions.append(row);
+        }
+        py::dict trace;
+        trace["schema"] = "vksplat.gpu_submission_timestamps.v1";
+        trace["scope"] = "train_steps_main_command_buffer";
+        trace["submissions"] = submissions;
+        trace["dropped_submissions"] = report.dropped_submissions;
+        if (report.unavailable_reason || report.submissions.empty()) {
+            trace["status"] = "unavailable";
+            trace["unavailable_reason"] = report.unavailable_reason ?
+                report.unavailable_reason : "no_command_submissions";
+        } else {
+            if (calibrated_count == 0) {
+                trace["status"] = "unavailable";
+                trace["unavailable_reason"] = "no_correlated_submissions";
+            } else {
+                trace["status"] = calibrated_count < report.submissions.size() || report.dropped_submissions > 0
+                    ? "partial" : "calibrated";
+            }
+            trace["session_id"] = report.session_id;
+            trace["device_uuid"] = report.device_uuid;
+            trace["queue_family"] = report.queue_family;
+            trace["queue_index"] = 0;
+            trace["timestamp_valid_bits"] = report.timestamp_valid_bits;
+            trace["timestamp_period_ns"] = report.timestamp_period_ns;
+            trace["host_clock_domain"] = "CLOCK_MONOTONIC";
+            trace["extension"] = "VK_KHR_calibrated_timestamps";
+        }
+        py::dict result;
+        result["loss"] = loss;
+        result["gpu_submission_timestamps"] = trace;
+        return result;
+    }
+
     float train_step(size_t train_idx, int step) {
         return train_steps({(int)train_idx}, step);
     }
 
     // Component 5: Dedicated C++ Vulkan background optimizer worker loop
     void async_opt_worker_loop() {
-        std::vector<int> batch;
+        std::vector<vksplat::ago::AsyncOptSlot> batch;
         batch.reserve(8);
         std::vector<int> valid_batch;
         valid_batch.reserve(8);
@@ -3528,18 +3429,17 @@ public:
             {
                 std::unique_lock<std::mutex> lock(async_opt_mutex_);
                 async_opt_cv_.wait(lock, [this]() {
-                    return async_opt_stop_requested_ || !async_opt_queue_.empty();
+                    return async_opt_stop_requested_ || (!async_opt_queue_.failed() && !async_opt_queue_.empty());
                 });
                 if (async_opt_stop_requested_) {
-                    async_opt_queue_.clear();
+                    async_opt_queue_.cancel_pending();
                     async_opt_in_flight_ = false;
                     async_opt_drained_cv_.notify_all();
                     break;
                 }
                 const size_t n_take = std::min(async_opt_batch_size_, async_opt_queue_.size());
                 for (size_t i = 0; i < n_take; ++i) {
-                    batch.push_back(async_opt_queue_.front());
-                    async_opt_queue_.pop_front();
+                    batch.push_back(async_opt_queue_.pop());
                 }
                 batch_first_step = async_opt_next_step_;
                 async_opt_in_flight_ = true;
@@ -3549,22 +3449,28 @@ public:
             double elapsed_ms = 0.0;
             float batch_loss = std::numeric_limits<float>::quiet_NaN();
             std::string step_error;
+            std::optional<size_t> train_slots;
+            bool has_splats = false;
+            bool settled = false;
             try {
                 std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
-                const size_t n_train = trainer.num_train();
-                if (n_train > 0u && buffers.num_splats > 0u) {
+                train_slots = trainer.num_train();
+                has_splats = buffers.num_splats > 0u;
+                if (*train_slots > 0u && has_splats) {
                     valid_batch.clear();
-                    for (int slot : batch) {
-                        if (slot >= 0 && static_cast<size_t>(slot) < n_train) {
-                            valid_batch.push_back(slot);
+                    for (const auto& slot : batch) {
+                        if (slot.available(*train_slots)) {
+                            valid_batch.push_back(slot.index);
                         }
                     }
                     if (!valid_batch.empty()) {
+                        const bool own_batch = !trainer.isCommandBatchInProgress();
                         const auto t0 = std::chrono::steady_clock::now();
                         batch_loss = train_steps_unlocked(valid_batch, batch_first_step);
                         const auto t1 = std::chrono::steady_clock::now();
                         elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
                         executed = valid_batch.size();
+                        settled = own_batch && !trainer.isCommandBatchInProgress();
                     }
                 }
             } catch (const std::exception& e) {
@@ -3575,7 +3481,9 @@ public:
 
             {
                 std::lock_guard<std::mutex> lock(async_opt_mutex_);
-                if (executed > 0u) {
+                const bool worker_failed = async_opt_queue_.record_batch(
+                    batch, train_slots, has_splats, settled, step_error);
+                if (executed > 0u && !worker_failed) {
                     async_opt_completed_steps_ += executed;
                     async_opt_next_step_ = batch_first_step + static_cast<int>(executed);
                     async_opt_total_step_ms_ += elapsed_ms;
@@ -3585,6 +3493,8 @@ public:
                 }
                 if (!step_error.empty()) {
                     async_opt_last_error_ = step_error;
+                } else if (worker_failed) {
+                    async_opt_last_error_ = "native_batch_unconfirmed";
                 }
                 async_opt_in_flight_ = false;
                 if (async_opt_queue_.empty()) {
@@ -3597,6 +3507,8 @@ public:
     void start_async_opt_worker(int initial_step = -1, size_t max_queue_size = 256u, size_t batch_size = 2u) {
         require_outside_gaussian_publication();
         std::lock_guard<std::mutex> lock(async_opt_mutex_);
+        if (persplat_probe_mode_ != PerSplatProbeMode::Off)
+            throw std::runtime_error("Asynchronous optimizer cannot start while a PerSplat probe is enabled");
         if (async_opt_running_) {
             return;
         }
@@ -3608,15 +3520,21 @@ public:
         async_opt_stop_requested_ = false;
         async_opt_in_flight_ = false;
         async_opt_last_error_.clear();
-        async_opt_running_ = true;
         async_opt_thread_ = std::thread(&VkSplat::async_opt_worker_loop, this);
+        async_opt_queue_.restart();
+        async_opt_running_ = true;
     }
 
     void stop_async_opt_worker() {
         require_outside_gaussian_publication();
         std::thread worker_to_join;
         {
-            std::lock_guard<std::mutex> lock(async_opt_mutex_);
+            std::unique_lock<std::mutex> lock(async_opt_mutex_);
+            if (async_opt_stop_requested_) {
+                // A concurrent caller owns the worker thread and its join.
+                async_opt_drained_cv_.wait(lock, [this]() { return !async_opt_stop_requested_; });
+                return;
+            }
             if (!async_opt_running_ && !async_opt_thread_.joinable()) {
                 return;
             }
@@ -3632,31 +3550,67 @@ public:
             async_opt_running_ = false;
             async_opt_stop_requested_ = false;
             async_opt_in_flight_ = false;
-            async_opt_queue_.clear();
+            async_opt_queue_.cancel_pending();
             async_opt_drained_cv_.notify_all();
         }
     }
 
-    void enqueue_opt_slots(const std::vector<int>& slots, int start_step = -1) {
+    vksplat::ago::ActionId enqueue_async_opt_slots(
+        const std::vector<int>& slots, int start_step, bool tracked
+    ) {
         require_outside_gaussian_publication();
-        if (slots.empty()) {
-            return;
+        if (!tracked && slots.empty()) {
+            return 0;
         }
+        vksplat::ago::ActionId submission_id;
         {
             std::lock_guard<std::mutex> lock(async_opt_mutex_);
-            if (start_step >= 0 && async_opt_queue_.empty() && !async_opt_in_flight_) {
-                async_opt_next_step_ = start_step;
+            if (tracked && (!async_opt_running_ || async_opt_stop_requested_)) {
+                throw std::runtime_error("Tracked optimizer submission requires a running worker");
             }
-            const size_t cap = std::max<size_t>(1u, async_opt_max_queue_size_);
-            for (int slot : slots) {
-                while (async_opt_queue_.size() >= cap) {
-                    async_opt_queue_.pop_front();
-                    ++async_opt_dropped_slots_;
-                }
-                async_opt_queue_.push_back(slot);
+            const bool update_step = start_step >= 0 && async_opt_queue_.empty() && !async_opt_in_flight_;
+            submission_id = async_opt_queue_.enqueue(slots, async_opt_max_queue_size_, tracked);
+            if (update_step) {
+                async_opt_next_step_ = start_step;
             }
         }
         async_opt_cv_.notify_one();
+        return submission_id;
+    }
+
+    void enqueue_opt_slots(const std::vector<int>& slots, int start_step = -1) {
+        enqueue_async_opt_slots(slots, start_step, false);
+    }
+
+    vksplat::ago::ActionId enqueue_tracked_opt_slots(const std::vector<int>& slots, int start_step = -1) {
+        return enqueue_async_opt_slots(slots, start_step, true);
+    }
+
+    py::list poll_async_opt_slot_outcomes() {
+        std::vector<vksplat::ago::AsyncOptSlotOutcome> outcomes;
+        {
+            std::lock_guard<std::mutex> lock(async_opt_mutex_);
+            outcomes = async_opt_queue_.poll_outcomes();
+        }
+        py::list result;
+        for (const auto& outcome : outcomes) {
+            using vksplat::ago::CompletionStatus;
+            const char* status = "failed";
+            switch (outcome.status) {
+            case CompletionStatus::OK: status = "completed"; break;
+            case CompletionStatus::CANCELLED: status = "cancelled"; break;
+            case CompletionStatus::REJECTED_STALE: status = "stale"; break;
+            default: break;
+            }
+            py::dict row;
+            row["submission_id"] = outcome.slot.submission_id;
+            row["ordinal"] = outcome.slot.ordinal;
+            row["slot"] = outcome.slot.index;
+            row["status"] = status;
+            row["reason"] = outcome.reason.empty() ? py::none() : py::cast(outcome.reason);
+            result.append(row);
+        }
+        return result;
     }
 
     void flush_async_opt_worker() {
@@ -3683,7 +3637,7 @@ public:
             in_flight = async_opt_in_flight_;
             completed = async_opt_completed_steps_;
             queued = async_opt_queue_.size();
-            dropped = async_opt_dropped_slots_;
+            dropped = async_opt_queue_.dropped_slots();
             last_loss = async_opt_last_loss_;
             total_step_ms = async_opt_total_step_ms_;
             next_step = async_opt_next_step_;
@@ -3862,48 +3816,17 @@ public:
         std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         const size_t h = uniforms.image_height;
         const size_t w = uniforms.image_width;
-        const size_t num_pixels = h * w;
-
         py::array_t<float> depth_expected({h, w});
         py::array_t<float> depth_first_surface({h, w});
         py::array_t<float> alpha({h, w});
         py::array_t<float> rgb({h, w, static_cast<size_t>(3)});
 
-        float* d_exp_ptr = depth_expected.mutable_data();
-        float* d_first_ptr = depth_first_surface.mutable_data();
-        float* alpha_ptr = alpha.mutable_data();
-        float* rgb_ptr = rgb.mutable_data();
-
-        if (buffers.num_splats == 0 || num_pixels == 0) {
-            std::fill(d_exp_ptr, d_exp_ptr + num_pixels, 0.0f);
-            std::fill(d_first_ptr, d_first_ptr + num_pixels, 0.0f);
-            std::fill(alpha_ptr, alpha_ptr + num_pixels, 0.0f);
-            std::fill(rgb_ptr, rgb_ptr + 3 * num_pixels, 0.0f);
-        } else {
-            {
-                py::gil_scoped_release release;
-                {
-                    auto deviceGuard = DeviceGuard(&trainer);
-                    projection_forward();
-                    process_tiles();
-                    trainer.executeRasterizeForwardDepth(uniforms, buffers);
-                }
-                trainer.copyFromDevice(buffers.pixel_state);
-                trainer.copyFromDevice(buffers.pixel_depth);
-            }
-            // Convert normalized-space camera Z depth into world-space camera Z units matching c2w.
-            const float inv_scale = 1.0f / trainer.get_world_to_normalized_scale();
-            const float* ps = buffers.pixel_state.data();
-            const float* pd = buffers.pixel_depth.data();
-            for (size_t i = 0; i < num_pixels; ++i) {
-                d_exp_ptr[i] = pd[4 * i + 0] * inv_scale;
-                d_first_ptr[i] = pd[4 * i + 1] * inv_scale;
-                alpha_ptr[i] = pd[4 * i + 2];
-                rgb_ptr[3 * i + 0] = ps[4 * i + 0];
-                rgb_ptr[3 * i + 1] = ps[4 * i + 1];
-                rgb_ptr[3 * i + 2] = ps[4 * i + 2];
-            }
+        {
+            py::gil_scoped_release release;
+            render_rgbd();
         }
+        copy_rendered_rgbd(rgb.mutable_data(), depth_expected.mutable_data(),
+                           depth_first_surface.mutable_data(), alpha.mutable_data());
 
         py::dict out;
         out["depth_expected"] = depth_expected;
@@ -4630,6 +4553,11 @@ public:
         require_outside_gaussian_publication();
         stop_async_opt_worker();
         std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        if (trainer.isCommandBatchInProgress())
+            throw std::runtime_error("Cannot clean up with an open Vulkan command batch");
+        // Python can submit more work after the append, so its fence alone is insufficient.
+        if (!trainer.drainFailedSession(/*allow_append_fence=*/false))
+            throw std::runtime_error("Unable to confirm Vulkan queue retirement during cleanup");
         trainer.cleanupBuffers(buffers);
         trainer.cleanup();
     }
@@ -4928,13 +4856,16 @@ PYBIND11_MODULE(vksplat, m) {
     
     py::class_<VkSplat>(m, "VkSplat")
         .def(py::init<>())
-        .def("initialize", &VkSplat::initialize, "Initialize the trainer with SPIRV code")
+        .def("initialize", &VkSplat::initialize, "Initialize the trainer with SPIRV code",
+             py::arg("spirv_dir"), py::arg("device_id"), py::arg("trace_gpu_submissions") = false)
         .def("set_train_config", &VkSplat::set_train_config, "Set training configuration")
         .def_property_readonly("num_train", &VkSplat::num_train)
         .def_property_readonly("num_val", &VkSplat::num_val)
         .def("get_train_image_path", &VkSplat::get_train_image_path)
         .def("get_val_image_path", &VkSplat::get_val_image_path)
         .def("get_train_image", &VkSplat::get_train_image)
+        .def("_read_train_rgbd_v1", &VkSplat::read_train_rgbd_v1,
+             "Diagnostic readback of registered RGBA and FP32 depth/weight device buffers", py::arg("slot"))
         .def("get_val_image", &VkSplat::get_val_image)
         .def("set_uniforms", &VkSplat::set_uniforms, "Set trainer uniforms (image/camera info)",
              py::arg("active_sh"), py::arg("world_view_transform"),
@@ -4975,6 +4906,9 @@ PYBIND11_MODULE(vksplat, m) {
         .def("train_steps_slots", &VkSplat::train_steps,
              "Alias of train_steps(list_of_train_slots, start_step); returns measured scalar GPU L1 loss of the final step.",
              py::arg("slots"), py::arg("start_step"), py::call_guard<py::gil_scoped_release>())
+        .def("train_steps_slots_with_gpu_timestamps", &VkSplat::train_steps_slots_with_gpu_timestamps,
+             "Run synchronous training and return time-domain receipts for its physical queue submissions.",
+             py::arg("slots"), py::arg("start_step"))
         .def("start_async_opt_worker", &VkSplat::start_async_opt_worker,
              "Start dedicated C++ Vulkan background optimizer thread (idempotent)",
              py::arg("initial_step") = -1,
@@ -4989,6 +4923,11 @@ PYBIND11_MODULE(vksplat, m) {
              py::arg("slots"),
              py::arg("start_step") = -1,
              py::call_guard<py::gil_scoped_release>())
+        .def("enqueue_tracked_opt_slots", &VkSplat::enqueue_tracked_opt_slots,
+             "Enqueue slots and return a native submission ID. Poll slot outcomes until every ordinal settles.",
+             py::arg("slots"), py::arg("start_step") = -1, py::call_guard<py::gil_scoped_release>())
+        .def("poll_async_opt_slot_outcomes", &VkSplat::poll_async_opt_slot_outcomes,
+             "Drain terminal tracked slot outcomes with submission_id, ordinal, slot, status and reason. Does not wait for Vulkan.")
         .def("flush_async_opt_worker", &VkSplat::flush_async_opt_worker,
              "Wait until all queued and in-flight background optimizer slots have drained",
              py::call_guard<py::gil_scoped_release>())
@@ -5066,6 +5005,9 @@ PYBIND11_MODULE(vksplat, m) {
              "Number of ADC host mask readback trim events triggered by global effective_cap")
         .def("write_ply", &VkSplat::write_ply, "Save PLY file", py::call_guard<py::gil_scoped_release>())
         .def("get_device_group_ids", &VkSplat::get_device_group_ids, "Read the device-resident per-splat group ids")
+        .def("read_device_group_tail_checked", &VkSplat::read_device_group_tail_checked,
+            py::arg("first_row"), py::arg("expected_generation"),
+            "Read the device-resident group tail for the current map generation")
         .def("get_device_group_state", &VkSplat::get_device_group_state, "Read the device-resident group state table")
         .def("get_splat_capacity", &VkSplat::get_splat_capacity, "Allocated capacity (elements) of per-splat buffers")
         .def("get_splat_group_ids", &VkSplat::get_splat_group_ids, "Get per-splat planar group IDs after Morton permutation")
@@ -5103,6 +5045,12 @@ PYBIND11_MODULE(vksplat, m) {
              py::arg("uids"), py::arg("expected_map_generation"),
              py::arg("delta_logit") = 2.5f, py::arg("min_opacity") = 1e-4f,
              py::arg("reset_moments") = true, py::arg("respect_protected_states") = true)
+        .def("read_c7b_opacity_bits_by_uid", &VkSplat::read_c7b_opacity_bits_by_uid,
+             "Read settled opacity bits for one eligible UID in the exact IMAGINED group and generation",
+             py::arg("uid"), py::arg("expected_generation"), py::arg("expected_group"))
+        .def("checked_c7b_decay_opacity_by_uid", &VkSplat::checked_c7b_decay_opacity_by_uid,
+             "Recheck the resident role and verify fixed C7b decay and Adam settlement for one caller-authorized UID",
+             py::arg("uid"), py::arg("expected_generation"), py::arg("expected_group"), py::arg("expected_opacity_bits"))
         .def("supports_imagined_protection", [](VkSplat&) { return true; }, "True when the optimizer and MCMC kernels keep IMAGINED (state 1) group geometry/opacity frozen")
         .def("set_sparse_backward", &VkSplat::set_sparse_backward,
              "Sparse tile backward: quantile in [0,1) (0 = dense), halo tiles, every full_every-th step dense",
@@ -5124,6 +5072,32 @@ PYBIND11_MODULE(vksplat, m) {
         .def("get_splat_entity_ids", &VkSplat::get_splat_entity_ids, "Get per-splat entity IDs")
         .def("set_splat_entity_ids", &VkSplat::set_splat_entity_ids, "Set per-splat entity IDs", py::arg("entity_ids"))
         .def("get_splat_uids", &VkSplat::get_splat_uids, "Get persistent monotonic uint64 per-splat identities tracked across sort/prune/relocate/compact")
+        .def("snapshot_sorted_raster_inputs", &VkSplat::snapshot_sorted_raster_inputs,
+             "Diagnostic Vulkan readback of current sorted keys, rows and tile offsets. Invoke after a completed "
+             "synchronous raster, before any further render or map mutation. UIDs come from the current host association.",
+             py::arg("expected_intersections"), py::arg("expected_tiles"))
+        .def("replay_first_backward_tile_order", &VkSplat::replay_first_backward_tile_order,
+             "Diagnostic only: replace gradient scratch by replaying the retained first raster with one PerSplat "
+             "workgroup per tile in a fixed order. No optimizer update. Invoke before the next render or map mutation.",
+             py::arg("expected_intersections"), py::arg("expected_tiles"),
+             py::arg("expected_map_generation"), py::arg("reverse"))
+        .def("set_persplat_backward_probe", &VkSplat::set_persplat_backward_probe,
+             "L0 only: opt in to ordered PerSplat. windowed_streaming uses up to one window per raster tile "
+             "(up to 16,384 tiles, subject to capacity), and rejects unavailable ordered work.",
+             py::arg("mode"), py::arg("max_windows") = py::none(),
+             py::arg("scratch_budget_bytes") = DeterministicBackward::kMaxWindowScratchBytes,
+             py::kw_only(), py::arg("allow_legacy_group_freeze") = false)
+        .def("get_persplat_backward_probe_receipt", &VkSplat::get_persplat_backward_probe_receipt,
+             "Receipt from the last completed probe step, including explicit fallback and auxiliary work.")
+        .def("snapshot_persplat_probe_partials", &VkSplat::snapshot_persplat_probe_partials,
+             "Read the retained float32 intersection partials in logical sorted order before another render or edit.",
+             py::arg("expected_step"), py::arg("expected_slot"), py::arg("expected_intersections"),
+             py::arg("expected_tiles"), py::arg("expected_map_generation"))
+        .def("replay_persplat_probe_oracle", &VkSplat::replay_persplat_probe_oracle,
+             "Replace live gradient scratch with the matched ascending PerSplat oracle or a single tile. Invoke after saving "
+             "candidate values and before another render or map mutation. Does not update the optimizer.",
+             py::arg("expected_step"), py::arg("expected_slot"), py::arg("expected_intersections"),
+             py::arg("expected_tiles"), py::arg("expected_map_generation"), py::arg("tile") = py::none())
         .def("observe_and_apply_rayguard_gpu", &VkSplat::observe_and_apply_rayguard_gpu,
              "GPU-resident incremental RayGuard: uploads only HxW depth map, accumulates UID-keyed evidence on GPU, applies sparse logit opacity decay, and reads back 16-byte stats",
              py::arg("depth_m"), py::arg("fx"), py::arg("fy"), py::arg("cx"), py::arg("cy"),
@@ -5165,7 +5139,7 @@ PYBIND11_MODULE(vksplat, m) {
         .def("replace_train_frame", &VkSplat::replace_train_frame, "Replace an existing training frame slot in-place",
              py::arg("train_idx"), py::arg("image_rgba"), py::arg("c2w_world"), py::arg("fx"), py::arg("fy"), py::arg("cx"), py::arg("cy"), py::arg("image_name") = "stream_frame.png")
         .def("append_splats_preserving_optimizer", &VkSplat::append_splats_preserving_optimizer, "Append new Gaussians while preserving Adam optimizer state of existing splats",
-             py::arg("xyz_ws"), py::arg("sh_coeffs"), py::arg("rotations"), py::arg("scales"), py::arg("opacities"), py::arg("group_ids"), py::arg("splat_states") = py::none())
+             py::arg("xyz_ws"), py::arg("sh_coeffs"), py::arg("rotations"), py::arg("scales"), py::arg("opacities"), py::arg("group_ids"), py::arg("splat_states") = py::none(), py::arg("param_masks") = py::none())
         .def("get_optimizer_moments", &VkSplat::get_optimizer_moments, "Device readback of the Adam moments and densification statistics (diagnostic)")
         .def("snapshot_optimizer_state", &VkSplat::snapshot_optimizer_state, "Take a non-destructive snapshot of Gaussian parameters and Adam optimizer state")
         .def("restore_optimizer_state", &VkSplat::restore_optimizer_state, "Restore a non-destructive snapshot of Gaussian parameters and Adam optimizer state", py::arg("snap"))
@@ -5240,6 +5214,8 @@ PYBIND11_MODULE(vksplat, m) {
              py::arg("mask"))
         .def("get_ago_param_mask", &VkSplat::get_ago_param_mask,
              "Return active AGO-L0 parameter-specific Adam update bitmask")
+        .def("get_per_gaussian_param_mask_state", &VkSplat::get_per_gaussian_param_mask_state,
+             "Diagnostic dict: active, count (shader uniform), host_size, num_splats, masks (host mirror)")
         .def("set_per_gaussian_param_masks", &VkSplat::set_per_gaussian_param_masks,
              "Upload per-Gaussian parameter-permission bitmask uint32[N] (POS=1, SCALE=2, ROT=4, OPACITY=8, SH_DC=16, SH_REST=32); optionally sync compact active_indices",
              py::arg("masks"), py::arg("sync_active_indices") = false)
@@ -5408,6 +5384,8 @@ PYBIND11_MODULE(vksplat, m) {
         .DEF_BUFFER_ARRAY(v_inv_cov_vs_opacity, float, 4)
         .DEF_BUFFER_ARRAY(v_rgb, float, 3)
         .def("_set_num_splats", [] (VkSplat &self, size_t n) {
+            std::lock_guard<std::recursive_mutex> vk_lock(self.vk_queue_mutex_);
+            self.trainer.requireAlignedParamMasks(n);
             self.buffers.num_splats = n;
             self.trainer.bumpMapGeneration();
         }, "Directly set buffers.num_splats (use at own risk)", py::arg("num_splats"))

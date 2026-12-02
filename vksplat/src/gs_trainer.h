@@ -9,6 +9,7 @@
 #include <random>
 #include <atomic>
 #include <limits>
+#include <optional>
 #include <unordered_map>
 
 
@@ -153,6 +154,8 @@ struct TrainerConfig {
 
 
 
+namespace vksplat::native { struct MeasuredMapTransfer; struct MeasuredTrainSlotTransfer; }
+
 class VulkanGSTrainer : public VulkanGSRenderer {
 public:
     VulkanGSTrainer();
@@ -192,10 +195,14 @@ public:
         bool has_depth = false;
     };
 
-    void initialize(const std::map<std::string, std::string> &spirv_paths, int device_id);
+    void initialize(const ShaderInputs &spirv_paths, int device_id, bool strict = false);
     void cleanup();
 
-    void load_colmap_dataset(const TrainerConfig &config, VulkanGSPipelineBuffers& buffers);
+    void load_colmap_dataset(const TrainerConfig &config, VulkanGSPipelineBuffers& buffers,
+                             size_t expected_bootstrap_splats = 0);
+    void replace_gaussian_parameters(
+        VulkanGSPipelineBuffers& buffers, const float* xyz, const float* rotations,
+        const float* scales, const float* opacity, const float* sh, size_t mcmc_capacity = 0);
 
     size_t num_train() const { return dataset_train.size(); }
     size_t num_val() const { return dataset_val.size(); }
@@ -211,6 +218,7 @@ public:
         VulkanGSRendererUniforms &uniforms
     ) const;
     float get_world_to_normalized_scale() const;
+    float get_scene_scale() const { return scene_scale; }
     void get_train_camera(size_t idx, VulkanGSRendererUniforms &uniforms) const;
     size_t train_tile_count(size_t idx) const;  // raster tiles of training view idx
     void get_val_camera(size_t idx, VulkanGSRendererUniforms &uniforms) const;
@@ -306,11 +314,13 @@ public:
     void set_per_gaussian_param_masks(const uint32_t* masks, size_t count);
     void clear_per_gaussian_param_masks();
     void refreshActiveIndicesFromParamMasks(size_t total_splats);
+    void requireAlignedParamMasks(size_t num_splats) const;
+    void invalidateParamMaskAlignment();
     void reset_work_elimination_counters();
     bool has_per_gaussian_param_masks() const { return per_gaussian_param_mask_count_ > 0u; }
     size_t get_per_gaussian_param_mask_count() const { return per_gaussian_param_mask_count_; }
     const std::vector<uint32_t>& get_per_gaussian_param_masks_host() const { return per_gaussian_param_masks_host_; }
-    WorkEliminationReceipt get_work_elimination_receipt();
+    WorkEliminationReceipt get_work_elimination_receipt(bool after_transfer_write = false);
     int get_ago_last_step() const { return ago_last_step_; }
     void set_ago_last_step(int step) { ago_last_step_ = step; }
 
@@ -569,8 +579,11 @@ public:
         float fy,
         float cx,
         float cy,
-        const float* c2w_world_row_major
+        const float* c2w_world_row_major,
+        const float* depth_m = nullptr
     );
+    void read_train_rgbd(size_t slot, uint8_t* rgba, size_t rgba_bytes,
+                         float* depth_weight, size_t depth_weight_values);
     size_t append_val_image_from_memory(
         const std::string& image_name,
         const uint8_t* rgba_pixels,
@@ -603,7 +616,9 @@ public:
         const float* new_opacities,
         const int32_t* new_group_ids,
         size_t n_add,
-        const uint32_t* new_splat_states = nullptr
+        const uint32_t* new_splat_states = nullptr,
+        // Explicit per-row masks, or the incumbent state-derived defaults on a masked map.
+        const uint32_t* new_param_masks = nullptr
     );
 
     void ensureGroupBuffersOnDevice(VulkanGSPipelineBuffers& buffers, size_t num_splats);
@@ -620,6 +635,7 @@ public:
     void reset_adc_host_readbacks() { adc_host_mask_readbacks_ = 0; }
     void set_group_state(VulkanGSPipelineBuffers& buffers, int32_t group_id, uint32_t state);
     void set_group_states(VulkanGSPipelineBuffers& buffers, const int32_t* gids, const uint32_t* states, size_t count);
+    void settleLegacyGroupTransfers(const VulkanGSPipelineBuffers& buffers);
     void ago_set_group_render_excluded(VulkanGSPipelineBuffers& buffers, int32_t group_id, bool excluded);
     void set_splat_states_sparse(VulkanGSPipelineBuffers& buffers, const uint32_t* rows, const uint32_t* states, size_t count);
     size_t set_splat_states_by_uid(
@@ -689,6 +705,22 @@ public:
         float min_opacity = 1e-4f,
         bool reset_moments = true,
         bool respect_protected_states = true);
+    struct CheckedC7bReceipt : DecayByUidReceipt {
+        std::optional<uint32_t> opacity_bits;
+        uint32_t opacity_before_bits = 0;
+        uint32_t adam_m_after_bits = 0;
+        uint32_t adam_v_after_bits = 0;
+        uint64_t queue_submissions = 0;
+        uint64_t backward_dispatches = 0;
+        uint64_t verification_submissions = 0;
+    };
+    // The caller owns causal authorization and serializes the queue. An omitted
+    // preimage only reads the settled opacity. This check is not a neighbor policy.
+    CheckedC7bReceipt checked_c7b_opacity_by_uid(
+        VulkanGSPipelineBuffers& buffers, uint64_t uid, uint64_t expected_generation,
+        int32_t expected_group, std::optional<uint32_t> expected_opacity_bits);
+    std::vector<int32_t> read_device_group_tail_checked(
+        const VulkanGSPipelineBuffers& buffers, size_t first_row, uint64_t expected_generation);
     // GPU-resident incremental RayGuard: syncs per-splat evidence by persistent `splat_uids`,
     // uploads only the HxW float32 depth map, projects all N splats on GPU (with inline 3x3
     // depth-edge veto, 5-point footprint protection, baseline + angular parallax), applies
@@ -861,6 +893,10 @@ public:
     );
 
 private:
+    friend struct vksplat::native::MeasuredMapTransfer;
+    friend struct vksplat::native::MeasuredTrainSlotTransfer;
+    void upload_train_depth(DatasetImage& image, const float* depth_m,
+                            const float* weight_map, int h, int w);
     std::default_random_engine rng;
 
     std::vector<DatasetImage> dataset_train;
@@ -951,6 +987,7 @@ private:
     Buffer<uint32_t> per_gaussian_param_masks_buf_;
     std::vector<uint32_t> per_gaussian_param_masks_host_;
     size_t per_gaussian_param_mask_count_ = 0u;
+    void commitParamMasks();
     Buffer<uint32_t> work_elim_counters_buf_;  // [0]=skipped_adam, [1]=executed_adam, [2]=skipped_grad, [3]=executed_grad
     uint64_t active_dispatch_steps_ = 0u;
     uint64_t active_dispatch_splats_total_ = 0u;
@@ -994,13 +1031,15 @@ private:
         std::vector<int32_t> splat_entity_ids;
         std::vector<uint64_t> splat_uids;
         std::vector<float> splat_anchors_host;
+        std::vector<uint32_t> per_gaussian_param_masks;
         size_t total_bytes() const noexcept {
             return xyz_ws_bytes.size() + sh_coeffs_bytes.size() + rotations_bytes.size() +
                    scales_opacs_bytes.size() + g_xyz_ws_bytes.size() + g_sh_coeffs_1_bytes.size() +
                    g_sh_coeffs_2_bytes.size() + g_rotations_bytes.size() + g_scales_opacs_bytes.size() +
                    group_ids.size() * sizeof(int32_t) + group_state.size() * sizeof(uint32_t) +
                    splat_state.size() * sizeof(uint32_t) + splat_entity_ids.size() * sizeof(int32_t) +
-                   splat_uids.size() * sizeof(uint64_t) + splat_anchors_host.size() * sizeof(float);
+                   splat_uids.size() * sizeof(uint64_t) + splat_anchors_host.size() * sizeof(float) +
+                   per_gaussian_param_masks.size() * sizeof(uint32_t);
         }
     };
     std::unordered_map<uint64_t, AgoRamSnapshot> ago_ram_snapshots_;
@@ -1076,6 +1115,9 @@ private:
         _ComputePipeline update_buffer_sh = _ComputePipeline(2);
     } pipeline_morton_sort;
 
+    void dispatchOpacityDecayRows(VulkanGSPipelineBuffers& buffers, const uint32_t* rows, size_t count,
+                                 float delta_logit, float min_opacity, bool reset_moments,
+                                 bool respect_protected_states);
     void barrierAllGaussParams(VulkanGSPipelineBuffers& buffers);
     std::unordered_map<int32_t, uint32_t> saved_group_state_before_exclude_;
 

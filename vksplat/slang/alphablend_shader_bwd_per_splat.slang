@@ -44,6 +44,13 @@ layout(binding=19) StructuredBuffer<uint> train_depth_weight;
 layout(binding=20) RWByteAddressBuffer out_v_depths;
 layout(binding=21) RWStructuredBuffer<uint32_t> out_ago_gpu_counters; // S104: written only when (uniforms.render_exclude_flags & 4u) != 0
 
+#if DETERMINISTIC_TILE_WINDOW
+struct TileWindowUniforms {
+    Uniforms raster;
+    uint first_tile;
+    uint first_intersection;
+};
+#endif
 
 [shader("compute")]
 [numthreads(MAX_SPLAT_BATCH_SIZE, 1, 1)]
@@ -51,14 +58,25 @@ void main(
     uint3 dispatchThreadID : SV_DispatchThreadID,
     uint3 groupThreadID : SV_GroupThreadID,
     uint3 groupID : SV_GroupID,
+#if DETERMINISTIC_TILE_WINDOW
+    uniform TileWindowUniforms window
+#else
     uniform Uniforms uniforms
+#endif
 ) {
+#if DETERMINISTIC_TILE_WINDOW
+    const Uniforms uniforms = window.raster;
+#endif
     const uint32_t H = uniforms.image_height;
     const uint32_t W = uniforms.image_width;
     const uint grid_width = uniforms.grid_width;
 
     uint thread_rank = groupThreadID.x;
+#if DETERMINISTIC_TILE_WINDOW
+    uint tile_idx = window.first_tile + groupID.x;
+#else
     uint tile_idx = uniforms.use_tile_list != 0 ? active_tiles[groupID.x] : groupID.y * grid_width + groupID.x;
+#endif
     uint2 tbound0 = uint2(tile_idx%grid_width, tile_idx/grid_width) * uint2(TILE_WIDTH, TILE_HEIGHT);
 
     uint32_t tile_idx_start = tile_ranges[tile_idx];
@@ -284,23 +302,47 @@ void main(
         #define _ATOMIC_ADD(buffer, address, value) \
             if (value != 0.0) buffer.InterlockedAddF32((address)*sizeof(float), value);
       #endif
+      #if DETERMINISTIC_PER_SPLAT
+        // Distinct active threads cover disjoint sorted intersection ordinals.
+        // Binding 8 holds cleared partial records in sorted-intersection order.
+        #if DETERMINISTIC_PACKED_DEPTH
+          #define PARTIAL_COMPONENTS 10u
+        #else
+          #define PARTIAL_COMPONENTS 9u
+        #endif
+        #if DETERMINISTIC_TILE_WINDOW
+          #define _PARTIAL_ORDINAL (uint(splat_gid) - window.first_intersection)
+        #else
+          #define _PARTIAL_ORDINAL uint(splat_gid)
+        #endif
+        #define _GRADIENT_ADD(buffer, address, lane, value) \
+            _ATOMIC_ADD(out_v_xy_vs, PARTIAL_COMPONENTS * _PARTIAL_ORDINAL + lane, value)
+      #else
+        #define _GRADIENT_ADD(buffer, address, lane, value) _ATOMIC_ADD(buffer, address, value)
+      #endif
         if (active && splat_id >= 0) {
             const uint freeze = splat_freeze_mode(splat_id, uniforms.freeze_flags, uniforms.num_groups, group_ids, group_state, splat_state);
             if (freeze == 0) {
-                _ATOMIC_ADD(out_v_xy_vs, 2*splat_id+0, v_xy_vs.x);
-                _ATOMIC_ADD(out_v_xy_vs, 2*splat_id+1, v_xy_vs.y);
-                _ATOMIC_ADD(out_v_inv_cov_vs_opacity, 4*splat_id+0, v_inv_cov_vs_opacity.x);
-                _ATOMIC_ADD(out_v_inv_cov_vs_opacity, 4*splat_id+1, v_inv_cov_vs_opacity.y);
-                _ATOMIC_ADD(out_v_inv_cov_vs_opacity, 4*splat_id+2, v_inv_cov_vs_opacity.z);
-                _ATOMIC_ADD(out_v_inv_cov_vs_opacity, 4*splat_id+3, v_inv_cov_vs_opacity.w);
+                _GRADIENT_ADD(out_v_xy_vs, 2*splat_id+0, 0, v_xy_vs.x);
+                _GRADIENT_ADD(out_v_xy_vs, 2*splat_id+1, 1, v_xy_vs.y);
+                _GRADIENT_ADD(out_v_inv_cov_vs_opacity, 4*splat_id+0, 2, v_inv_cov_vs_opacity.x);
+                _GRADIENT_ADD(out_v_inv_cov_vs_opacity, 4*splat_id+1, 3, v_inv_cov_vs_opacity.y);
+                _GRADIENT_ADD(out_v_inv_cov_vs_opacity, 4*splat_id+2, 4, v_inv_cov_vs_opacity.z);
+                _GRADIENT_ADD(out_v_inv_cov_vs_opacity, 4*splat_id+3, 5, v_inv_cov_vs_opacity.w);
                 if (depth_enabled) {
+                  #if DETERMINISTIC_PACKED_DEPTH
+                    // One emitter owns this ordinal and processes all tile pixels.
+                    out_v_xy_vs.Store((PARTIAL_COMPONENTS * _PARTIAL_ORDINAL + 9u) * sizeof(float),
+                                      reinterpret<uint32_t>(v_depth));
+                  #else
                     _ATOMIC_ADD(out_v_depths, splat_id, v_depth);
+                  #endif
                 }
             }
             if (freeze != 2) {
-                _ATOMIC_ADD(out_v_rgb, 3*splat_id+0, float(v_rgb.x));
-                _ATOMIC_ADD(out_v_rgb, 3*splat_id+1, float(v_rgb.y));
-                _ATOMIC_ADD(out_v_rgb, 3*splat_id+2, float(v_rgb.z));
+                _GRADIENT_ADD(out_v_rgb, 3*splat_id+0, 6, float(v_rgb.x));
+                _GRADIENT_ADD(out_v_rgb, 3*splat_id+1, 7, float(v_rgb.y));
+                _GRADIENT_ADD(out_v_rgb, 3*splat_id+2, 8, float(v_rgb.z));
             }
             if (ago_enabled) {
                 _ATOMIC_ADD(out_ago_contrib, splat_id, ago_contrib);
@@ -309,6 +351,9 @@ void main(
                 }
             }
         }
+        #undef _GRADIENT_ADD
+        #undef _PARTIAL_ORDINAL
+        #undef PARTIAL_COMPONENTS
 
     }  // for (int i = 0; i < rounds; i++)
 

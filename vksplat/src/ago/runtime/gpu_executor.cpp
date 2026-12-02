@@ -22,13 +22,15 @@ bool NonBlockingGpuExecutor::init(
     VkQueue queue,
     uint32_t queue_family_index,
     uint32_t ring_slots
-) noexcept {
+) {
     shutdown();
     if (device == VK_NULL_HANDLE || queue == VK_NULL_HANDLE) {
         return false;
     }
 
     const uint32_t n_slots = std::max<uint32_t>(ring_slots, 1u);
+    std::vector<VkCommandBuffer> raw_cmds(n_slots, VK_NULL_HANDLE);
+    std::vector<CommandSlot> slots(n_slots);
     VkCommandPoolCreateInfo pool_info{};
     pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -39,7 +41,6 @@ bool NonBlockingGpuExecutor::init(
         return false;
     }
 
-    std::vector<VkCommandBuffer> raw_cmds(n_slots, VK_NULL_HANDLE);
     VkCommandBufferAllocateInfo alloc_info{};
     alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     alloc_info.commandPool = cmd_pool_;
@@ -52,7 +53,7 @@ bool NonBlockingGpuExecutor::init(
         return false;
     }
 
-    slots_.assign(n_slots, CommandSlot{});
+    slots_ = std::move(slots);
     VkFenceCreateInfo fence_info{};
     fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     fence_info.flags = VK_FENCE_CREATE_SIGNALED_BIT;

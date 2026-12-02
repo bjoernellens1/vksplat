@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 
 #include <fstream>
@@ -21,8 +22,7 @@ VulkanGSRenderer::VulkanGSRenderer()
 }
 
 VulkanGSRenderer::~VulkanGSRenderer() {
-    if (commandBatchInProgress)
-        endCommandBatch(false);
+    closeCommandBatchForTeardown();
     cleanup();
 }
 
@@ -33,6 +33,9 @@ void VulkanGSRenderer::cleanup() {
     last_loss_recorded_ = false;
     for (auto* b : {&sparse_residual, &sparse_mask, &sparse_active_tiles, &sparse_args, &sparse_counters, &ago_gpu_counters_buf_})
         destroyBuffer(*b);
+    destroyBuffer(ordered_backward_tile_);
+    for (auto* buffer : backwardProbeScratch())
+        destroyBuffer(*buffer);
     sparse_capacity = 0;
     destroyBuffer(ago_contrib_step_buf_.deviceBuffer);
     ago_contrib_step_buf_.clear();
@@ -68,9 +71,18 @@ VulkanGSPipeline::DeviceRequirement VulkanGSRenderer::getDeviceRequirement() {
 }
 
 
-void VulkanGSRenderer::initialize(const std::map<std::string, std::string> &spirv_paths, int device_id) {
+void VulkanGSRenderer::initialize(const ShaderInputs &spirv_paths, int device_id, bool strict) {
 
-    VulkanGSPipeline::initialize(device_id);
+    VulkanGSPipeline::initialize(device_id, strict);
+    const std::array<const char*, 8> probe_shaders = {
+        "rasterize_backward_per_splat_partials", "deterministic_backward_keys", "deterministic_backward_gather",
+        "rasterize_backward_per_splat_window_partials", "deterministic_backward_window_keys",
+        "deterministic_backward_window_gather",
+        DeterministicBackward::kOrderedDepthPartialsShader, DeterministicBackward::kOrderedDepthGatherShader};
+    for (size_t i = 0; i < probe_shaders.size(); ++i) {
+        const auto shader = spirv_paths.find(probe_shaders[i]);
+        backward_probe_shaders_[i] = shader == spirv_paths.end() ? ShaderInput{} : shader->second;
+    }
     
     createComputePipeline(pipeline_projection_forward, spirv_paths.at("projection_forward"));
     createComputePipeline(pipeline_generate_keys, spirv_paths.at("generate_keys"));
@@ -186,7 +198,7 @@ void VulkanGSRenderer::executeGenerateKeys(
     const bool deferred = gate_active;
     buffers.is_unsorted_1 = true;
     if (!deferred && buffers.sorting_keys_1.deviceBuffer.allocSize < num_indices * sizeof(sortingKey_t)) {
-        size_t reserve = std::max(num_indices + (num_indices >> 1), num_elements * 16);
+        const size_t reserve = DeterministicBackward::rasterKeyReserve(num_indices, num_elements);
         resizeDeviceBuffer(buffers.sorting_keys_1, reserve);
         resizeDeviceBuffer(buffers.sorting_keys_2, reserve);
         resizeDeviceBuffer(buffers.sorting_gauss_idx_1, reserve);
@@ -255,6 +267,25 @@ void VulkanGSRenderer::executeComputeTileRanges(
         },
         GATE_TILE_RANGES
     );
+}
+
+void VulkanGSRenderer::readSortedRasterPrefixes(
+    VulkanGSPipelineBuffers& buffers, size_t intersections,
+    void* keys, int32_t* rows, size_t offsets, int32_t* tile_offsets
+) {
+    const auto& key_buffer = buffers.sorted_keys().deviceBuffer;
+    const auto& row_buffer = buffers.sorted_gauss_idx().deviceBuffer;
+    const auto& tile_buffer = buffers.tile_ranges.deviceBuffer;
+    {
+        DEVICE_GUARD;
+        bufferMemoryBarrier({
+            {key_buffer, COMPUTE_SHADER_WRITE}, {row_buffer, COMPUTE_SHADER_WRITE},
+            {tile_buffer, COMPUTE_SHADER_WRITE},
+        }, TRANSFER_READ);
+    }
+    downloadDeviceSlice(key_buffer, 0, keys, intersections * sizeof(sortingKey_t));
+    downloadDeviceSlice(row_buffer, 0, rows, intersections * sizeof(*rows));
+    downloadDeviceSlice(tile_buffer, 0, tile_offsets, offsets * sizeof(*tile_offsets));
 }
 
 void VulkanGSRenderer::executeRasterizeForward(
@@ -409,10 +440,39 @@ void VulkanGSRenderer::executeRasterizeBackward(
     VulkanGSPipelineBuffers& buffers,
     const _VulkanBuffer* train_depth_weight_buf
 ) {
+    executeRasterizeBackwardImpl(uniforms, buffers, train_depth_weight_buf, BackwardTileOrder::Concurrent);
+}
+
+void VulkanGSRenderer::replayRasterizeBackwardInTileOrder(
+    const VulkanGSRendererUniforms& uniforms, VulkanGSPipelineBuffers& buffers, bool reverse,
+    std::optional<uint32_t> single_tile
+) {
+    if (forced_backward_impl != static_cast<int>(RasterBackwardImpl::PerSplat))
+        throw std::runtime_error("Ordered backward replay requires the forced PerSplat variant");
+    if (single_tile && *single_tile >= static_cast<uint64_t>(uniforms.grid_width) * uniforms.grid_height)
+        throw std::invalid_argument("Ordered backward replay tile is outside the live raster");
+    executeRasterizeBackwardImpl(uniforms, buffers, nullptr,
+                                reverse ? BackwardTileOrder::Descending : BackwardTileOrder::Ascending,
+                                single_tile);
+}
+
+void VulkanGSRenderer::executeRasterizeBackwardImpl(
+    const VulkanGSRendererUniforms& uniforms,
+    VulkanGSPipelineBuffers& buffers,
+    const _VulkanBuffer* train_depth_weight_buf,
+    BackwardTileOrder order, std::optional<uint32_t> single_tile,
+    const DeterministicBackward::TileWindow* window, bool ordered_packed_depth
+) {
     DEVICE_GUARD;
+    const bool ordered = order == BackwardTileOrder::Ascending || order == BackwardTileOrder::Descending;
+    const bool emit_partials = order == BackwardTileOrder::PerSplatPartials;
+    const bool force_per_splat = ordered || order == BackwardTileOrder::ConcurrentPerSplat || emit_partials;
     std::shared_ptr<void> timer = nullptr;
     RasterBackwardImpl scheduled_impl = RasterBackwardImpl::Default;
-    if (RASTERIZE_BACKWARD_USE_SCHEDULING) {
+    if (force_per_splat) {
+        scheduled_impl = RasterBackwardImpl::PerSplat;
+    }
+    else if (RASTERIZE_BACKWARD_USE_SCHEDULING) {
         using namespace PerfTimer;
         initRasterizationBackwardScheduler();
         scheduled_impl = gate_active ? (RasterBackwardImpl)gate_backward_impl : sampleBackwardAlternative();
@@ -437,25 +497,47 @@ void VulkanGSRenderer::executeRasterizeBackward(
     const bool depth_enabled = (uniforms.depth_loss_scale > 0.0f && train_depth_weight_buf != nullptr &&
                                 train_depth_weight_buf->buffer != VK_NULL_HANDLE);
 
-    clearDeviceBuffer(buffers.v_xy_vs, 2*num_elements);
-    clearDeviceBuffer(buffers.v_inv_cov_vs_opacity, 4*num_elements);
-    clearDeviceBuffer(buffers.v_rgb, 3*num_elements);
+    const bool carry_gradients = window && window->first_tile != 0;
+    if (!carry_gradients) {
+        clearDeviceBuffer(buffers.v_xy_vs, 2*num_elements);
+        clearDeviceBuffer(buffers.v_inv_cov_vs_opacity, 4*num_elements);
+        clearDeviceBuffer(buffers.v_rgb, 3*num_elements);
+    }
     if (ago_enabled) {
         clearDeviceBuffer(ago_contrib_step_buf_, std::max<size_t>(1, num_elements));
         clearDeviceBuffer(ago_abs_grad_step_buf_, std::max<size_t>(1, num_elements));
     }
-    if (depth_enabled) {
+    if (depth_enabled && !carry_gradients) {
         clearDeviceBuffer(buffers.v_depths, std::max<size_t>(1, num_elements));
     }
     if (!gate_active && buffers.num_indices == 0)
         return;
 
+    if (ordered) {
+        // Verify the exact pre-dispatch reset in this diagnostic, using real fenced readbacks.
+        bufferMemoryBarrier({
+            {buffers.v_xy_vs.deviceBuffer, TRANSFER_WRITE},
+            {buffers.v_inv_cov_vs_opacity.deviceBuffer, TRANSFER_WRITE},
+            {buffers.v_rgb.deviceBuffer, TRANSFER_WRITE},
+        }, TRANSFER_READ);
+        std::vector<uint32_t> reset(num_elements * 4);
+        for (const auto* gradient : {&buffers.v_xy_vs, &buffers.v_inv_cov_vs_opacity, &buffers.v_rgb}) {
+            const auto words = gradient->deviceSize();
+            if (words == 0 || words > reset.size())
+                throw std::runtime_error("Ordered backward replay reset extent does not match the live buffers");
+            downloadDeviceSlice(gradient->deviceBuffer, 0, reset.data(), words * sizeof(uint32_t));
+            if (std::any_of(reset.begin(), reset.begin() + words, [](uint32_t bits) { return bits != 0; }))
+                throw std::runtime_error("Ordered backward replay reset did not produce zero gradients");
+        }
+    }
+
+    const auto gradient_source = carry_gradients ? COMPUTE_SHADER_WRITE : TRANSFER_WRITE;
     std::vector<std::pair<_VulkanBuffer, BarrierMask>> barriers = {
         { buffers.n_contributors.deviceBuffer, COMPUTE_SHADER_WRITE },
         { buffers.v_pixel_state.deviceBuffer, COMPUTE_SHADER_WRITE },
-        { buffers.v_xy_vs.deviceBuffer, TRANSFER_WRITE },
-        { buffers.v_inv_cov_vs_opacity.deviceBuffer, TRANSFER_WRITE },
-        { buffers.v_rgb.deviceBuffer, TRANSFER_WRITE },
+        { buffers.v_xy_vs.deviceBuffer, gradient_source },
+        { buffers.v_inv_cov_vs_opacity.deviceBuffer, gradient_source },
+        { buffers.v_rgb.deviceBuffer, gradient_source },
     };
     if (ago_enabled) {
         barriers.push_back({ ago_contrib_step_buf_.deviceBuffer, TRANSFER_WRITE });
@@ -464,22 +546,32 @@ void VulkanGSRenderer::executeRasterizeBackward(
     if (depth_enabled) {
         barriers.push_back({ buffers.depths.deviceBuffer, COMPUTE_SHADER_WRITE });
         barriers.push_back({ buffers.pixel_depth.deviceBuffer, COMPUTE_SHADER_WRITE });
-        barriers.push_back({ buffers.v_depths.deviceBuffer, TRANSFER_WRITE });
+        barriers.push_back({ buffers.v_depths.deviceBuffer, gradient_source });
     }
     if ((uniforms.render_exclude_flags & 4u) != 0u) {
         barriers.push_back({ ago_gpu_counters_buf_, TRANSFER_COMPUTE_SHADER_WRITE });
     }
+    if (emit_partials) {
+        const size_t intersections = window ? window->num_intersections : buffers.num_indices;
+        const size_t components = ordered_packed_depth
+            ? DeterministicBackward::kOrderedDepthComponents : DeterministicBackward::kComponents;
+        clearDeviceBuffer(backward_partials_, intersections * components);
+        barriers.push_back({backward_partials_.deviceBuffer, TRANSFER_WRITE});
+        persplat_probe_receipt_.partial_clear_bytes += backward_partials_.deviceBuffer.size;
+    }
     bufferMemoryBarrier(barriers, COMPUTE_SHADER_READ_WRITE);
 
     std::vector<std::pair<size_t, size_t>> dims;
-    if (scheduled_impl == RasterBackwardImpl::PerPixel)
+    if (window)
+        dims = {{window->num_tiles, 1}};
+    else if (scheduled_impl == RasterBackwardImpl::PerPixel)
         dims = {{(int)uniforms.image_width, TILE_WIDTH}, {(int)uniforms.image_height, TILE_HEIGHT}};
     else
         dims = {{uniforms.grid_width*uniforms.grid_height, 1}};
     const bool sparse = uniforms.use_tile_list != 0;
-    {
+    if (!ordered && !window) {
         auto& w = PerfTimer::work_counters;
-        const uint64_t grid_tiles = (uint64_t)uniforms.grid_width * uniforms.grid_height;
+        const uint64_t grid_tiles = window ? window->num_tiles : (uint64_t)uniforms.grid_width * uniforms.grid_height;
         w.backward_dispatches++;
         w.backward_tiles_total += grid_tiles;
         if (sparse)
@@ -493,12 +585,15 @@ void VulkanGSRenderer::executeRasterizeBackward(
         effective_uniforms.depth_loss_scale = 0.0f;
     }
 
-    executeCompute(
-        dims,
-        &effective_uniforms, sizeof(effective_uniforms),
-        RASTERIZE_BACKWARD_USE_SCHEDULING ? pipeline_rasterize_backward[(size_t)scheduled_impl][buffers.is_unsorted_1] :
-            pipeline_rasterize_backward[1][buffers.is_unsorted_1],  // per-splat backward
-        {
+    auto& pipeline = emit_partials ? pipeline_backward_partials_ : (RASTERIZE_BACKWARD_USE_SCHEDULING || force_per_splat)
+        ? pipeline_rasterize_backward[(size_t)scheduled_impl][buffers.is_unsorted_1]
+        : pipeline_rasterize_backward[1][buffers.is_unsorted_1];
+    if (ordered) {
+        resizeDeviceBuffer(ordered_backward_tile_, sizeof(uint32_t));
+        // The existing shader's tile-list branch only changes which tile a group reads.
+        effective_uniforms.use_tile_list = 1u;
+    }
+    const std::vector<_VulkanBuffer> raster_buffers = {
             // inputs
             buffers.sorted_gauss_idx().deviceBuffer,
             buffers.tile_ranges.deviceBuffer,
@@ -509,10 +604,10 @@ void VulkanGSRenderer::executeRasterizeBackward(
             buffers.n_contributors.deviceBuffer,
             buffers.v_pixel_state.deviceBuffer,
             // outputs
-            buffers.v_xy_vs.deviceBuffer,
+            emit_partials ? backward_partials_.deviceBuffer : buffers.v_xy_vs.deviceBuffer,
             buffers.v_inv_cov_vs_opacity.deviceBuffer,
             buffers.v_rgb.deviceBuffer,
-            sparse_active_tiles,
+            ordered ? ordered_backward_tile_ : sparse_active_tiles,
             // group & per-splat tables (read only when uniforms.freeze_flags != 0; any valid buffer is bound otherwise)
             uniforms.freeze_flags ? buffers.group_ids.deviceBuffer : sparse_active_tiles,
             uniforms.freeze_flags ? buffers.group_state.deviceBuffer : sparse_active_tiles,
@@ -524,14 +619,470 @@ void VulkanGSRenderer::executeRasterizeBackward(
             depth_enabled ? buffers.depths.deviceBuffer : sparse_active_tiles,
             depth_enabled ? buffers.pixel_depth.deviceBuffer : sparse_active_tiles,
             depth_enabled ? *train_depth_weight_buf : sparse_active_tiles,
-            depth_enabled ? buffers.v_depths.deviceBuffer : sparse_active_tiles,
+            depth_enabled && !ordered_packed_depth ? buffers.v_depths.deviceBuffer : sparse_active_tiles,
             // S104 Phase 12: device-side atomic counters (written only when (uniforms.render_exclude_flags & 4u) != 0)
             ago_gpu_counters_buf_,
-        },
-        GATE_RASTER_BWD,
-        sparse ? &sparse_args : nullptr
-    );
+    };
+    if (!ordered) {
+        if (window) {
+            struct Push {
+                VulkanGSRendererUniforms raster;
+                uint32_t first_tile;
+                uint32_t first_intersection;
+            };
+            static_assert(sizeof(Push) == 184 && sizeof(Push) <= kMaxPushConstantBytes);
+            static_assert(offsetof(Push, first_tile) == 176 && offsetof(Push, first_intersection) == 180);
+            const Push push{effective_uniforms, window->first_tile, window->first_intersection};
+            auto& emitter = ordered_packed_depth ? pipeline_backward_window_depth_partials_
+                                                  : pipeline_backward_window_partials_;
+            executeCompute(dims, &push, sizeof(push), emitter, raster_buffers);
+            auto& w = PerfTimer::work_counters;
+            ++w.backward_dispatches;
+            w.backward_tiles_total += window->num_tiles;
+            w.backward_tiles_dispatched += window->num_tiles;
+        } else {
+            executeCompute(dims, &effective_uniforms, sizeof(effective_uniforms), pipeline, raster_buffers,
+                           GATE_RASTER_BWD, sparse ? &sparse_args : nullptr);
+        }
+        if (emit_partials)
+            ++persplat_probe_receipt_.emitter_dispatches;
+        return;
+    }
 
+    const uint32_t tiles = uniforms.grid_width * uniforms.grid_height;
+    auto& work = PerfTimer::work_counters;
+    const uint32_t count = single_tile ? 1 : tiles;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t tile = single_tile.value_or(order == BackwardTileOrder::Descending ? tiles - 1 - i : i);
+        if (i != 0) {
+            // Finish the previous tile's reads of the index and make its gradient writes visible.
+            memoryBarrier(COMPUTE_SHADER_READ_WRITE, TRANSFER_COMPUTE_SHADER_READ_WRITE);
+        }
+        vkCmdUpdateBuffer(command_buffer, ordered_backward_tile_.buffer, 0, sizeof(tile), &tile);
+        bufferMemoryBarrier({{ordered_backward_tile_, TRANSFER_WRITE}}, COMPUTE_SHADER_READ);
+        executeCompute({{1, 1}}, &effective_uniforms, sizeof(effective_uniforms), pipeline, raster_buffers);
+        ++work.backward_dispatches;
+        ++work.backward_tiles_total;
+        ++work.backward_tiles_dispatched;
+    }
+    memoryBarrier(COMPUTE_SHADER_WRITE, TRANSFER_READ);
+
+}
+
+void VulkanGSRenderer::readPerSplatBackwardPartials(size_t intersections, float* partials) {
+    const size_t components = intersections * DeterministicBackward::kComponents;
+    if (persplat_probe_receipt_.window_count != 1 ||
+        intersections == 0 || intersections > DeterministicBackward::kMaxIntersections ||
+        backward_partials_.deviceSize() != components)
+        throw std::runtime_error("PerSplat partial readback extent does not match the live buffer");
+    const auto& source = backward_partials_.deviceBuffer;
+    {
+        DEVICE_GUARD;
+        bufferMemoryBarrier({{source, TRANSFER_COMPUTE_SHADER_WRITE}}, TRANSFER_READ);
+    }
+    downloadDeviceSlice(source, 0, partials, components * sizeof(float));
+}
+
+std::array<_VulkanBuffer*, 8> VulkanGSRenderer::backwardProbeScratch() {
+    auto& scratch = backward_radix_scratch_;
+    return {&backward_partials_.deviceBuffer,
+            &scratch.sorting_keys_1.deviceBuffer, &scratch.sorting_keys_2.deviceBuffer,
+            &scratch.sorting_gauss_idx_1.deviceBuffer, &scratch.sorting_gauss_idx_2.deviceBuffer,
+            &scratch._sorting_histogram.deviceBuffer, &scratch._sorting_histogram_cumsum.deviceBuffer,
+            &backward_window_count_};
+}
+
+namespace {
+bool availableProbeShader(const ShaderInput& shader) {
+    if (const auto* path = std::get_if<std::string>(&shader))
+        return !path->empty() && std::filesystem::is_regular_file(*path);
+    return !std::get<std::vector<uint32_t>>(shader).empty();
+}
+}
+
+bool VulkanGSRenderer::hasOrderedPackedDepthShaders() const {
+    return availableProbeShader(backward_probe_shaders_[6]) &&
+           availableProbeShader(backward_probe_shaders_[7]);
+}
+
+bool VulkanGSRenderer::preparePerSplatProbeShaders(bool windowed, bool ordered_packed_depth) {
+    using Pipe = std::pair<_ComputePipeline*, size_t>;
+    const std::array<Pipe, 3> pipes = ordered_packed_depth
+        ? std::array<Pipe, 3>{{{&pipeline_backward_window_depth_partials_, 6}, {&pipeline_backward_window_keys_, 4},
+                               {&pipeline_backward_window_depth_gather_, 7}}}
+        : windowed
+            ? std::array<Pipe, 3>{{{&pipeline_backward_window_partials_, 3}, {&pipeline_backward_window_keys_, 4},
+                                   {&pipeline_backward_window_gather_, 5}}}
+            : std::array<Pipe, 3>{{{&pipeline_backward_partials_, 0}, {&pipeline_backward_keys_, 1},
+                                   {&pipeline_backward_gather_, 2}}};
+    if (std::any_of(pipes.begin(), pipes.end(), [&](const Pipe& p) {
+            return p.first->pipeline == VK_NULL_HANDLE && !availableProbeShader(backward_probe_shaders_[p.second]);
+        }))
+        return false;
+    for (const auto& [pipe, index] : pipes) {
+        if (pipe->pipeline == VK_NULL_HANDLE)
+            createComputePipeline(*pipe, backward_probe_shaders_[index]);
+    }
+    return true;
+}
+
+void VulkanGSRenderer::checkStreamingRasterCapacity(const VulkanGSPipelineBuffers& buffers, size_t tiles) const {
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(physical_device, &properties);
+    checkRasterSortCapacity(buffers, tiles, properties.limits, true);
+}
+
+void VulkanGSRenderer::checkRasterSortCapacity(const VulkanGSPipelineBuffers& buffers, size_t tiles,
+                                                const VkPhysicalDeviceLimits& limits, bool streaming) const {
+    using namespace DeterministicBackward;
+    const auto retained_range = std::max({
+        buffers.sorting_keys_1.deviceBuffer.allocSize, buffers.sorting_keys_2.deviceBuffer.allocSize,
+        buffers.sorting_gauss_idx_1.deviceBuffer.allocSize, buffers.sorting_gauss_idx_2.deviceBuffer.allocSize,
+        buffers._sorting_histogram_cumsum.deviceBuffer.allocSize});
+    const bool reserve_keys = buffers.num_indices > buffers.sorting_keys_1.deviceBuffer.allocSize / sizeof(sortingKey_t);
+    if (!streaming && buffers.num_indices > buffers.num_splats * tiles)
+        throw std::runtime_error("invalid_intersection_count");
+    const char* reason = streaming
+        ? streamingRasterFallback(buffers.num_indices, buffers.num_splats, sizeof(sortingKey_t),
+            tiles, limits.maxComputeWorkGroupCount[0], limits.maxStorageBufferRange, retained_range, reserve_keys)
+        : rasterSortFallback(buffers.num_indices, buffers.num_splats, sizeof(sortingKey_t),
+            limits.maxComputeWorkGroupCount[0], limits.maxStorageBufferRange, retained_range, reserve_keys);
+    if (reason) {
+        if (std::strcmp(reason, "invalid_intersection_count") == 0)
+            throw std::runtime_error(reason);
+        throw CapacityError(reason);
+    }
+}
+
+DeterministicBackward::WindowPlan VulkanGSRenderer::validateWindowLayout(
+    VulkanGSPipelineBuffers& buffers, size_t max_windows, DeterministicBackward::WindowLayout layout
+) {
+    using namespace DeterministicBackward;
+    auto& receipt = persplat_probe_receipt_;
+    const auto& sorted_rows = buffers.sorted_gauss_idx().deviceBuffer;
+    const auto& tile_ranges = buffers.tile_ranges.deviceBuffer;
+    bufferMemoryBarrier({{sorted_rows, COMPUTE_SHADER_WRITE}, {tile_ranges, COMPUTE_SHADER_WRITE}}, TRANSFER_READ);
+
+    const auto staging_before = stager.allocSize;
+    const auto read = [&](const _VulkanBuffer& buffer, size_t byte_offset, std::vector<int32_t>& out, size_t bytes) {
+        downloadDeviceSlice(buffer, byte_offset, out.data(), bytes);
+        receipt.readback_bytes += bytes;
+        ++receipt.layout_readback_slices;
+        receipt.readback_staging_growth_bytes = stager.allocSize - staging_before;
+    };
+    std::vector<int32_t> tile_offsets(receipt.tiles + 1);
+    receipt.layout_host_bytes = tile_offsets.capacity() * sizeof(int32_t);
+    read(tile_ranges, 0, tile_offsets, tile_offsets.size() * sizeof(int32_t));
+    auto partition = partitionTiles(tile_offsets, receipt.intersections, receipt.window_capacity, max_windows, layout);
+    if (partition.fallback)
+        return partition;
+
+    std::vector<int32_t> rows(receipt.window_capacity);
+    std::vector<uint32_t> row_tags(receipt.rows);
+    receipt.layout_host_bytes += rows.capacity() * sizeof(int32_t) + row_tags.capacity() * sizeof(uint32_t) +
+        partition.windows.capacity() * sizeof(TileWindow);
+    const size_t layout_budget = layout == WindowLayout::Streaming
+        ? layoutBytes(receipt.rows, max_windows, receipt.tiles) : kMaxExtendedLayoutBytes;
+    if (receipt.layout_host_bytes > layout_budget)
+        return {"extended_host_layout_budget", {}};
+    // Reject malformed later tiles before launching any deterministic backward work.
+    for (const auto& window : partition.windows) {
+        read(sorted_rows, window.first_intersection * sizeof(int32_t), rows, window.num_intersections * sizeof(int32_t));
+        if (const char* reason = validateWindowRows(rows, tile_offsets, window, row_tags))
+            return {reason, {}};
+    }
+    return partition;
+}
+
+bool VulkanGSRenderer::supportsPerSplatProbeControls(const VulkanGSRendererUniforms& uniforms,
+                                                       const VulkanGSPipelineBuffers& buffers,
+                                                       bool external_strategy, bool allow_legacy_group_freeze,
+                                                       bool ordered_packed_depth) const {
+    const bool depth_supported = ordered_packed_depth
+        ? uniforms.depth_loss_scale > 0.0f && uniforms.depth_format == 1 && uniforms.freeze_flags == 0
+        : uniforms.depth_loss_scale == 0.0f;
+    if (!external_strategy || gate_active || uniforms.use_tile_list != 0 || !depth_supported ||
+        uniforms.ago_telemetry_enabled != 0 || uniforms.render_exclude_flags != 0 ||
+        !DeterministicBackward::supportsLegacyGroupFreeze(uniforms.freeze_flags, allow_legacy_group_freeze,
+                                                         buffers.group_state))
+        return false;
+    if (uniforms.freeze_flags == 0)
+        return true;
+    // set_freeze_flags makes these same incumbent tables resident before backward.
+    return buffers.group_state.deviceBuffer.buffer != VK_NULL_HANDLE &&
+        buffers.group_ids.deviceBuffer.buffer != VK_NULL_HANDLE &&
+        buffers.splat_state.deviceBuffer.buffer != VK_NULL_HANDLE &&
+        buffers.group_ids.deviceSize() >= buffers.num_splats &&
+        buffers.splat_state.deviceSize() >= buffers.num_splats &&
+        uniforms.num_groups == buffers.group_state.deviceSize() &&
+        uniforms.num_groups >= buffers.group_state.size();
+}
+
+void VulkanGSRenderer::executePerSplatBackwardProbe(const VulkanGSRendererUniforms& uniforms,
+                                                  VulkanGSPipelineBuffers& buffers,
+                                                  const _VulkanBuffer* depth,
+                                                  bool deterministic, bool external_strategy,
+                                                  size_t max_windows, size_t scratch_budget,
+                                                  DeterministicBackward::WindowLayout layout,
+                                                  bool allow_legacy_group_freeze, bool ordered_packed_depth) {
+    DEVICE_GUARD;
+    using namespace DeterministicBackward;
+    const bool extended_windows = layout != WindowLayout::Standard;
+    const bool streaming = layout == WindowLayout::Streaming;
+    const size_t components = ordered_packed_depth ? kOrderedDepthComponents : kComponents;
+    auto& receipt = persplat_probe_receipt_;
+    receipt = {};
+    receipt.intersections = buffers.num_indices;
+    receipt.tiles = static_cast<size_t>(uniforms.grid_width) * uniforms.grid_height;
+    receipt.rows = buffers.num_splats;
+    receipt.scratch_budget = scratch_budget;
+    receipt.extended_windows = extended_windows;
+    receipt.freeze_flags = uniforms.freeze_flags;
+    const bool permit_windows = max_windows != 0;
+    const auto plan = DeterministicBackward::plan(
+        permit_windows ? std::min<size_t>(receipt.intersections, kMaxIntersections) : receipt.intersections,
+        receipt.rows, receipt.tiles, 8u * sizeof(sortingKey_t));
+    const auto scratch_buffers = backwardProbeScratch();
+    std::array<bool, 8> released{};
+    std::array<size_t, 8> before{};
+    for (size_t i = 0; i < before.size(); ++i)
+        before[i] = scratch_buffers[i]->allocSize;
+    const auto residentBytes = [&](const _VulkanBuffer& buffer) -> size_t {
+        if (buffer.buffer == VK_NULL_HANDLE)
+            return 0;
+        VkMemoryRequirements requirements{};
+        vkGetBufferMemoryRequirements(device, buffer.buffer, &requirements);
+        return requirements.size;
+    };
+    std::map<size_t, size_t> allocation_sizes;
+    const auto queryBytes = [&](size_t bytes) {
+        auto [it, inserted] = allocation_sizes.try_emplace(bytes, 0);
+        if (inserted)
+            it->second = measureDeviceBufferAllocation(bytes);
+        return it->second;
+    };
+    WindowPlan partition{nullptr, {}};
+    const bool valid_depth = !ordered_packed_depth ||
+        (streaming && deterministic && depth && depth->buffer != VK_NULL_HANDLE && hasOrderedPackedDepthShaders());
+    if (!valid_depth ||
+        !supportsPerSplatProbeControls(uniforms, buffers, external_strategy, allow_legacy_group_freeze,
+                                    ordered_packed_depth)) {
+        receipt.fallback = "unsupported_raster_controls";
+    } else if (receipt.intersections == 0) {
+        receipt.fallback = "empty_raster";
+    } else if (deterministic) {
+        receipt.fallback = plan.fallback;
+        if ((permit_windows && (max_windows > windowLimit(layout) || scratch_budget == 0 ||
+                                scratch_budget > kMaxWindowScratchBytes)) || (extended_windows && !permit_windows))
+            receipt.fallback = "invalid_window_limit";
+        if (!receipt.fallback && streaming) {
+            receipt.fallback = streamingLayoutFallback(uniforms.image_width, uniforms.image_height,
+                                                       receipt.rows, receipt.tiles);
+            max_windows = std::min(max_windows, windowLimit(layout, receipt.tiles));
+        } else if (!receipt.fallback && extended_windows)
+            receipt.fallback = extendedLayoutFallback(uniforms.image_width, uniforms.image_height, receipt.rows,
+                                                      receipt.tiles, receipt.intersections);
+        if (!receipt.fallback && permit_windows) {
+            receipt.window_capacity = windowCapacity(receipt.rows, scratch_budget, queryBytes, components);
+            if (receipt.window_capacity == 0 ||
+                (layout == WindowLayout::Extended && receipt.window_capacity < kMinExtendedWindowCapacity))
+                receipt.fallback = "scratch_budget";
+            else if (receipt.intersections > max_windows * receipt.window_capacity)
+                receipt.fallback = "window_count_limit";
+        }
+        if (!receipt.fallback && !permit_windows && !preparePerSplatProbeShaders())
+            receipt.fallback = "missing_deterministic_shaders";
+        if (!receipt.fallback && extended_windows) {
+            partition = validateWindowLayout(buffers, max_windows, layout);
+            receipt.fallback = partition.fallback;
+            if (receipt.fallback && (std::strcmp(receipt.fallback, "invalid_tile_ranges") == 0 ||
+                                     std::strcmp(receipt.fallback, "invalid_row") == 0))
+                throw std::runtime_error(receipt.fallback);
+        } else if (!receipt.fallback) {
+            std::vector<int32_t> rows(receipt.intersections);
+            std::vector<int32_t> tile_offsets(receipt.tiles + 1);
+            bufferMemoryBarrier({
+                {buffers.sorted_gauss_idx().deviceBuffer, COMPUTE_SHADER_WRITE},
+                {buffers.tile_ranges.deviceBuffer, COMPUTE_SHADER_WRITE},
+            }, TRANSFER_READ);
+            const size_t row_bytes = rows.size() * sizeof(int32_t);
+            const size_t tile_bytes = tile_offsets.size() * sizeof(int32_t);
+            const auto staging_before = stager.allocSize;
+            downloadDeviceSlice(buffers.sorted_gauss_idx().deviceBuffer, 0, rows.data(), row_bytes);
+            downloadDeviceSlice(buffers.tile_ranges.deviceBuffer, 0, tile_offsets.data(), tile_bytes);
+            receipt.readback_staging_growth_bytes = stager.allocSize - staging_before;
+            receipt.readback_bytes = row_bytes + tile_bytes;
+            receipt.layout_host_bytes = receipt.readback_bytes + row_bytes;
+            receipt.fallback = validateLayout(rows, tile_offsets, receipt.rows);
+            if (receipt.fallback && std::strcmp(receipt.fallback, "duplicate_tile_row") != 0)
+                throw std::runtime_error(receipt.fallback);
+            if (!receipt.fallback && permit_windows) {
+                partition = partitionTiles(tile_offsets, receipt.intersections, receipt.window_capacity, max_windows);
+                receipt.fallback = partition.fallback;
+            }
+        }
+    }
+
+    const bool windowed = partition.windows.size() > 1 || ordered_packed_depth;
+    if (deterministic && permit_windows && !receipt.fallback) {
+        VkPhysicalDeviceProperties properties{};
+        vkGetPhysicalDeviceProperties(physical_device, &properties);
+        receipt.max_device_push_constants = properties.limits.maxPushConstantsSize;
+        if (receipt.max_device_push_constants < kMaxPushConstantBytes)
+            receipt.fallback = "unsupported_push_constants";
+    }
+    if (deterministic && permit_windows && !receipt.fallback) {
+        const auto largest = std::max_element(partition.windows.begin(), partition.windows.end(),
+            [](const TileWindow& a, const TileWindow& b) { return a.num_intersections < b.num_intersections; });
+        const auto sizes = scratchSizes(largest->num_intersections, receipt.rows, windowed, components);
+        std::array<size_t, 8> retained_device{};
+        for (size_t i = 0; i < retained_device.size(); ++i)
+            retained_device[i] = residentBytes(*scratch_buffers[i]);
+        const auto reservation = reserveScratch(sizes, before, retained_device, scratch_budget, queryBytes);
+        if (!reservation.admitted) {
+            receipt.fallback = "scratch_budget";
+        } else if (!preparePerSplatProbeShaders(windowed, ordered_packed_depth)) {
+            receipt.fallback = "missing_deterministic_shaders";
+        } else {
+            const auto resize = [&] {
+                for (size_t i = 0; i < sizes.size(); ++i) {
+                    if (sizes[i] > scratch_buffers[i]->allocSize)
+                        resizeDeviceBuffer(*scratch_buffers[i], sizes[i], true, reservation.allocation_limits[i]);
+                }
+            };
+            released = reservation.release;
+            if (std::any_of(released.begin(), released.end(), [](bool release) { return release; })) {
+                // Finish queued commands and drop every replaced buffer before
+                // allocating any new capacity so the live budget also bounds the transition.
+                HOST_GUARD;
+                for (size_t i = 0; i < released.size(); ++i) {
+                    if (released[i] || (before[i] != 0 && sizes[i] > before[i]))
+                        destroyBuffer(*scratch_buffers[i]);
+                }
+                resize();
+            } else {
+                resize();
+            }
+        }
+    }
+    if (receipt.fallback) {
+        if (ordered_packed_depth || (deterministic && requiresStrictResults())) {
+            receipt.status = "rejected";
+            if (streaming && (std::strcmp(receipt.fallback, "tile_exceeds_window_limit") == 0 ||
+                              std::strcmp(receipt.fallback, "window_count_limit") == 0 ||
+                              std::strcmp(receipt.fallback, "scratch_budget") == 0))
+                throw CapacityError(receipt.fallback);
+            throw std::runtime_error(receipt.fallback);
+        }
+        executeRasterizeBackward(uniforms, buffers, depth);
+        receipt.status = "fallback";
+        return;
+    }
+    if (!deterministic) {
+        executeRasterizeBackwardImpl(uniforms, buffers, depth, BackwardTileOrder::ConcurrentPerSplat);
+        receipt.status = "legacy";
+        return;
+    }
+
+    receipt.window_count = windowed ? partition.windows.size() : 1;
+    if (windowed) {
+        // Both backward and sort record an entry and exit timestamp per window.
+        static_assert(4 * kExtendedWindowsPerBatch < kTimestampQueryCount);
+        const bool multiple_chunks = extended_windows && partition.windows.size() > kExtendedWindowsPerBatch;
+        const auto fence_chunk = [&] {
+            HOST_GUARD;
+            ++receipt.window_chunk_fences;
+        };
+        if (multiple_chunks)
+            fence_chunk();
+        for (size_t first = 0; first < partition.windows.size();) {
+            const size_t count = windowChunkSize(partition.windows.size() - first, extended_windows);
+            for (size_t i = first; i < first + count; ++i) {
+                const auto& window = partition.windows[i];
+                if (window.first_tile != 0) {
+                    // The next window reuses scratch and reads the exact prior FP32 sums.
+                    // This dependency also spans submitted chunks on the same queue.
+                    memoryBarrier(TRANSFER_COMPUTE_SHADER_READ_WRITE, TRANSFER_COMPUTE_SHADER_READ_WRITE);
+                }
+                executeRasterizeBackwardImpl(uniforms, buffers, ordered_packed_depth ? depth : nullptr,
+                                             BackwardTileOrder::PerSplatPartials, std::nullopt, &window,
+                                             ordered_packed_depth);
+                executePerSplatGather(uniforms, buffers,
+                    DeterministicBackward::plan(window.num_intersections, receipt.rows, window.num_tiles, 32),
+                    &window, ordered_packed_depth);
+            }
+            if (multiple_chunks)
+                fence_chunk();
+            if (extended_windows)
+                receipt.window_chunks.push_back(static_cast<uint32_t>(count));
+            first += count;
+        }
+    } else {
+        if (extended_windows)
+            receipt.window_chunks.push_back(1);
+        executeRasterizeBackwardImpl(uniforms, buffers, nullptr, BackwardTileOrder::PerSplatPartials);
+        executePerSplatGather(uniforms, buffers, plan);
+    }
+    for (size_t i = 0; i < before.size(); ++i) {
+        const auto& scratch = *scratch_buffers[i];
+        receipt.scratch_buffer_bytes += scratch.allocSize;
+        receipt.scratch_device_bytes += residentBytes(scratch);
+        if (scratch.allocSize != 0 && (scratch.allocSize != before[i] || released[i]))
+            ++receipt.scratch_buffer_allocations;
+    }
+    receipt.windows = std::move(partition.windows);
+    receipt.ordered_packed_depth = ordered_packed_depth;
+    receipt.status = "deterministic";
+}
+
+void VulkanGSRenderer::executePerSplatGather(const VulkanGSRendererUniforms& uniforms,
+                                           VulkanGSPipelineBuffers& buffers,
+                                           const DeterministicBackward::Plan& plan,
+                                           const DeterministicBackward::TileWindow* window,
+                                           bool ordered_packed_depth) {
+    auto& sidecar = backward_radix_scratch_;
+    auto& receipt = persplat_probe_receipt_;
+    const uint32_t intersections = window ? window->num_intersections : static_cast<uint32_t>(receipt.intersections);
+    const uint32_t push[] = {intersections, static_cast<uint32_t>(receipt.rows), plan.ordinal_bits,
+                             window ? window->first_intersection : 0u, window && window->first_tile != 0 ? 1u : 0u};
+    const size_t push_size = window ? sizeof(push) : 3 * sizeof(uint32_t);
+    executeCompute({{intersections, 64}}, push, push_size,
+                   window ? pipeline_backward_window_keys_ : pipeline_backward_keys_, {
+        buffers.sorted_gauss_idx().deviceBuffer,
+        resizeDeviceBuffer(sidecar.unsorted_keys(), intersections),
+        resizeDeviceBuffer(sidecar.unsorted_gauss_idx(), intersections),
+    });
+    ++receipt.pack_dispatches;
+    receipt.pack_workgroups += _CEIL_DIV(intersections, 64);
+    bufferMemoryBarrier({
+        {sidecar.unsorted_keys().deviceBuffer, COMPUTE_SHADER_WRITE},
+        {sidecar.unsorted_gauss_idx().deviceBuffer, COMPUTE_SHADER_WRITE},
+    }, COMPUTE_SHADER_READ);
+    if (window) {
+        vkCmdUpdateBuffer(command_buffer, backward_window_count_.buffer, 0, sizeof(intersections), &intersections);
+        bufferMemoryBarrier({{backward_window_count_, TRANSFER_WRITE}}, COMPUTE_SHADER_READ);
+    }
+    executeSort(uniforms, sidecar, plan.key_bits, true, window ? &backward_window_count_ : nullptr);
+    bufferMemoryBarrier({
+        {sidecar.sorted_keys().deviceBuffer, COMPUTE_SHADER_WRITE},
+        {sidecar.sorted_gauss_idx().deviceBuffer, COMPUTE_SHADER_WRITE},
+        {backward_partials_.deviceBuffer, TRANSFER_COMPUTE_SHADER_WRITE},
+    }, COMPUTE_SHADER_READ);
+    std::vector<_VulkanBuffer> gradients = {
+        sidecar.sorted_keys().deviceBuffer,
+        sidecar.sorted_gauss_idx().deviceBuffer,
+        backward_partials_.deviceBuffer,
+        buffers.v_xy_vs.deviceBuffer,
+        buffers.v_inv_cov_vs_opacity.deviceBuffer,
+        buffers.v_rgb.deviceBuffer,
+    };
+    if (ordered_packed_depth)
+        gradients.push_back(buffers.v_depths.deviceBuffer);
+    auto& gather = ordered_packed_depth ? pipeline_backward_window_depth_gather_
+        : window ? pipeline_backward_window_gather_ : pipeline_backward_gather_;
+    executeCompute({{receipt.rows, 64}}, push, push_size, gather, gradients);
+    ++receipt.gather_dispatches;
+    receipt.gather_workgroups += _CEIL_DIV(receipt.rows, 64);
 }
 
 
@@ -733,7 +1284,9 @@ void VulkanGSRenderer::executeCalculateIndexBufferOffset(
 void VulkanGSRenderer::executeSort(
     const VulkanGSRendererUniforms& uniforms,
     VulkanGSPipelineBuffers& buffers,
-    int num_bits
+    int num_bits,
+    bool backward_sidecar,
+    const _VulkanBuffer* window_count
 ) {
     DEVICE_GUARD;
     PerfTimer::Timer<PerfTimer::SortRTS> timer(this);
@@ -742,10 +1295,9 @@ void VulkanGSRenderer::executeSort(
     if (num_elements != buffers.unsorted_gauss_idx().deviceSize())
         _THROW_ERROR("number of elements don't match in executeSort");
 
-    const int RADIX = 256;
-    const int WORKGROUP_SIZE = 512;
-    const int PARTITION_DIVISION = 8;
-    const int PARTITION_SIZE = PARTITION_DIVISION * WORKGROUP_SIZE;
+    constexpr int RADIX = DeterministicBackward::kRadix;
+    constexpr int PARTITION_SIZE = DeterministicBackward::kRadixPartition;
+    const auto& count_buffer = window_count ? *window_count : isect_count;
 
     auto& globalHistogram = buffers._sorting_histogram;
     auto& partitionHistogram = buffers._sorting_histogram_cumsum;
@@ -770,6 +1322,8 @@ void VulkanGSRenderer::executeSort(
     resizeDeviceBuffer(buffers.sorted_gauss_idx(), num_elements);
 
     clearDeviceBuffer(globalHistogram, num_passes * sizeof(sortingKey_t)*RADIX);
+    if (backward_sidecar)
+        persplat_probe_receipt_.radix_histogram_clear_bytes += globalHistogram.deviceBuffer.size;
     bufferMemoryBarrier({
         { globalHistogram.deviceBuffer, TRANSFER_WRITE },
     }, COMPUTE_SHADER_READ_WRITE);
@@ -795,7 +1349,7 @@ void VulkanGSRenderer::executeSort(
                 buffers.unsorted_keys().deviceBuffer,
                 globalHistogram.deviceBuffer,
                 partitionHistogram.deviceBuffer,
-                isect_count,
+                count_buffer,
             },
             GATE_SORT
         );
@@ -811,7 +1365,7 @@ void VulkanGSRenderer::executeSort(
             {
                 globalHistogram.deviceBuffer,
                 partitionHistogram.deviceBuffer,
-                isect_count,
+                count_buffer,
             }
         );
 
@@ -830,11 +1384,15 @@ void VulkanGSRenderer::executeSort(
                 buffers.unsorted_gauss_idx().deviceBuffer,
                 buffers.sorted_keys().deviceBuffer,
                 buffers.sorted_gauss_idx().deviceBuffer,
-                isect_count,
+                count_buffer,
             },
             GATE_SORT
         );
 
+        if (backward_sidecar) {
+            ++persplat_probe_receipt_.radix_passes;
+            persplat_probe_receipt_.radix_workgroups += 2 * num_parts + RADIX;
+        }
         buffers.is_unsorted_1 = !buffers.is_unsorted_1;
     }
     buffers.is_unsorted_1 = !buffers.is_unsorted_1;
@@ -1103,7 +1661,9 @@ float VulkanGSRenderer::readBatchLossL1() {
     range.memory = loss_host_memory_;
     range.offset = 0;
     range.size = VK_WHOLE_SIZE;
-    vkInvalidateMappedMemoryRanges(device, 1, &range);
+    const VkResult invalidated = vkInvalidateMappedMemoryRanges(device, 1, &range);
+    if (requiresStrictResults() && invalidated != VK_SUCCESS)
+        throw std::runtime_error("Failed to invalidate optimizer loss readback memory");
     std::atomic_thread_fence(std::memory_order_seq_cst);
 
     const uint32_t w = last_loss_width_;
@@ -1123,11 +1683,14 @@ float VulkanGSRenderer::readBatchLossL1() {
             const uint32_t bits = loss_host_ptr_[ty * gw + tx];
             float tile_l1 = 0.0f;
             std::memcpy(&tile_l1, &bits, sizeof(float));
-            if (std::isfinite(tile_l1)) {
-                const double pix = static_cast<double>(tw) * static_cast<double>(th);
-                weighted_sum += static_cast<double>(tile_l1) * pix;
-                total_pixels += pix;
+            if (!std::isfinite(tile_l1)) {
+                if (requiresStrictResults())
+                    throw std::runtime_error("Optimizer loss readback contains a nonfinite tile");
+                continue;
             }
+            const double pix = static_cast<double>(tw) * static_cast<double>(th);
+            weighted_sum += static_cast<double>(tile_l1) * pix;
+            total_pixels += pix;
         }
     }
     if (total_pixels <= 0.0) {

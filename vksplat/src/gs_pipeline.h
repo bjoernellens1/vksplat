@@ -10,6 +10,7 @@
 #include <cstring>  // memcpy
 #include <functional>
 #include <array>
+#include <exception>
 #include <optional>
 #include <variant>
 
@@ -17,6 +18,8 @@
 #include <cassert>
 
 #include "buffer.h"
+#include "shader_inputs.h"
+#include "gpu_submission_timestamps.h"
 
 union Uniform32_t {
     uint32_t u;
@@ -77,13 +80,15 @@ public:
     VulkanGSPipeline();
     ~VulkanGSPipeline();
 
-    void initialize(int device_id);
+    void initialize(int device_id, bool strict = false);
     void cleanup();
     void cleanupBuffers(VulkanGSPipelineBuffers& buffers);
 
-    void createBuffer(size_t size, _VulkanBuffer& buffer);
+    void createBuffer(size_t size, _VulkanBuffer& buffer, size_t allocation_limit = SIZE_MAX);
+    size_t measureDeviceBufferAllocation(size_t size);
     void destroyBuffer(_VulkanBuffer &buffer);
-    void resizeDeviceBuffer(_VulkanBuffer& deviceBuffer, size_t new_byte_size, bool no_shrink=true);
+    void resizeDeviceBuffer(_VulkanBuffer& deviceBuffer, size_t new_byte_size,
+                            bool no_shrink=true, size_t allocation_limit=SIZE_MAX);
     template<typename T> _VulkanBuffer& resizeDeviceBuffer(Buffer<T>& buffer, size_t new_size, bool no_shrink=true);
     // Grow-only resize with geometric capacity: the logical size becomes new_size, the allocation is
     // reallocated (contents not preserved) only when it is too small, to max(needed, 1.5 * old).
@@ -93,7 +98,14 @@ public:
     template<typename T> _VulkanBuffer& copyToDevice(Buffer<T>& buffer);
     template<typename T> void copyFromDevice(Buffer<T>& buffer);
     void uploadDeviceSlice(_VulkanBuffer& deviceBuffer, size_t dst_byte_offset, const void* src_data, size_t byte_size);
-    void downloadDeviceSlice(const _VulkanBuffer& deviceBuffer, size_t src_byte_offset, void* dst_data, size_t byte_size);
+    enum class DeviceReadbackSource { NoBarrier, TransferWrite, TransferAndComputeWrite };
+    void downloadDeviceSlice(const _VulkanBuffer& deviceBuffer, size_t src_byte_offset,
+                             void* dst_data, size_t byte_size, DeviceReadbackSource source);
+    void downloadDeviceSlice(const _VulkanBuffer& deviceBuffer, size_t src_byte_offset,
+                             void* dst_data, size_t byte_size, bool after_transfer_write = false) {
+        downloadDeviceSlice(deviceBuffer, src_byte_offset, dst_data, byte_size,
+                            after_transfer_write ? DeviceReadbackSource::TransferWrite : DeviceReadbackSource::NoBarrier);
+    }
     void copyFromDeviceToDevice(const _VulkanBuffer& src, _VulkanBuffer& dst);
     template<typename T> void copyFromDeviceToDevice(const Buffer<T>& src, Buffer<T>& dst);
     template<typename T> T readElement(const _VulkanBuffer& buffer, size_t index);
@@ -104,6 +116,7 @@ public:
     // Returns the mapped staging pointer; the previous append is waited on only if still running.
     uint8_t* beginAppendRecording(size_t staging_bytes);
     void submitAppendRecording();
+    void settleAppendRecording();
     VkCommandBuffer appendCommandBuffer() const { return append_cb; }
     VkBuffer appendStagingBuffer() const { return append_stage.buffer; }
     // Asynchronous keyframe upload: copies `byte_size` bytes once into a persistent host-visible staging ring
@@ -117,17 +130,71 @@ public:
     void retireDeviceBuffer(const _VulkanBuffer& old_buffer) { retired_buffers.push_back(old_buffer); }
 
     void beginCommandBatch();
+    class SubmissionProbe {
+    public:
+        SubmissionProbe(VulkanGSPipeline& pipeline, bool enabled, bool record_queries = false)
+            : record_queries(record_queries), pipeline_(enabled ? &pipeline : nullptr) {
+            if (pipeline_)
+                pipeline_->submission_probe_ = this;
+        }
+        ~SubmissionProbe() {
+            if (pipeline_)
+                pipeline_->submission_probe_ = nullptr;
+        }
+        SubmissionProbe(const SubmissionProbe&) = delete;
+        SubmissionProbe& operator=(const SubmissionProbe&) = delete;
+        uint64_t count = 0;
+        uint64_t timestamp_queries = 0;
+        uint32_t peak_timestamp_queries = 0;
+        const bool record_queries;
+    private:
+        VulkanGSPipeline* pipeline_;
+    };
     void endCommandBatch(bool use_fence = true);
+    void discardCommandBatch() noexcept;
     void waitIdle() {
         require_live_device();
         if (device != VK_NULL_HANDLE) vkDeviceWaitIdle(device);
+    }
+    bool drainFailedSession(bool allow_append_fence = true) noexcept;
+    bool requiresStrictResults() const noexcept { return strict_initialization_; }
+    class ScopedStrictResults {
+    public:
+        ScopedStrictResults(VulkanGSPipeline& pipeline, bool enabled) noexcept
+            : pipeline_(pipeline), previous_(pipeline.strict_initialization_) {
+            pipeline_.strict_initialization_ = enabled || previous_;
+        }
+        ~ScopedStrictResults() { pipeline_.strict_initialization_ = previous_; }
+        ScopedStrictResults(const ScopedStrictResults&) = delete;
+        ScopedStrictResults& operator=(const ScopedStrictResults&) = delete;
+    private:
+        VulkanGSPipeline& pipeline_;
+        const bool previous_;
+    };
+    bool checksCommandBatchResults() const noexcept {
+        return strict_initialization_ || submission_capture_active_;
     }
     bool isCommandBatchInProgress() const {
         return commandBatchInProgress;
     }
     bool writeTimestamp(int delta);
     bool writeTimestampNoExcept(int delta);
+    static constexpr uint32_t kTimestampQueryCount = 48;
     bool isTimestampQueriesEnabled() const { return timestamp_queries_enabled; }
+    struct SubmissionTimestampCapture {
+        uint64_t session_id = 0;
+        uint32_t queue_family = UINT32_MAX;
+        uint32_t timestamp_valid_bits = 0;
+        double timestamp_period_ns = 0.0;
+        std::array<uint8_t, VK_UUID_SIZE> device_uuid{};
+        size_t dropped_submissions = 0;
+        const char* unavailable_reason = nullptr;
+        std::vector<vksplat::GpuSubmissionTimestamp> submissions;
+    };
+    void requestSubmissionTimestamps(bool enabled);
+    void beginSubmissionTimestampCapture();
+    SubmissionTimestampCapture finishSubmissionTimestampCapture();
+
     // Lightweight dedicated 64-query AGO hardware timestamp pool (independent of PerfTimer).
     static constexpr uint32_t kAgoTimestampQueryCount = 64;
     void resetAgoTimestamps(uint32_t first_query = 0, uint32_t query_count = kAgoTimestampQueryCount);
@@ -195,6 +262,7 @@ public:
     };
 
     std::map<std::string, std::variant<uint32_t, std::vector<uint32_t>, bool, std::string>> get_device_info() const;
+    uint32_t readPhysicalDeviceIdentity(VkPhysicalDeviceProperties2 &properties) const;
 
     struct SyncCounters {
         uint64_t host_guard_calls = 0;
@@ -235,6 +303,7 @@ private:
                                 VkMemoryPropertyFlags properties);
 
 protected:
+    static constexpr size_t kMaxPushConstantBytes = 192;
 
     struct DeviceRequirement {
         std::array<uint32_t, 3> minMaxGroups;
@@ -245,8 +314,13 @@ protected:
     virtual DeviceRequirement getDeviceRequirement() = 0;
 
     bool enableValidationLayer = false;
+    bool strict_initialization_ = false;
+    void checkInitialization(bool success, const char* message);
+    void checkCommandBatchResult(VkResult result, const char* message);
+    void closeCommandBatchForTeardown();
 
     bool commandBatchInProgress = false;
+    bool commandBatchStateUnknown_ = false;
     uint32_t timestampNumWritten = 0;
     uint32_t timestampStackDepth = 0;
     std::vector<std::function<void(const std::vector<std::pair<size_t, double>>&)>> timerCallbacks;
@@ -291,13 +365,27 @@ protected:
     void waitUploadSlot(_UploadSlot& slot);
     void destroyUploadStage(_UploadSlot& slot);
     void createHostStaging(size_t size, VkBuffer& buffer, VkDeviceMemory& memory, uint8_t*& mapped);
-    void waitAppendFence();
+    void waitAppendFence(bool checked = false);
     void freeAppendStage();
     VkQueryPool timestamp_query_pool;
     VkQueryPool ago_timestamp_query_pool_ = VK_NULL_HANDLE;
     std::array<bool, kAgoTimestampQueryCount> ago_query_written_{};
     double timestamp_period_ns_ = 0.0;
     bool timestamp_queries_enabled = false;
+    static constexpr size_t kMaxCapturedSubmissions = 256;
+    bool submission_timestamps_requested_ = false;
+    bool submission_capture_active_ = false;
+    bool submission_query_recorded_ = false;
+    VkQueryPool submission_timestamp_query_pool_ = VK_NULL_HANDLE;
+    uint64_t submission_serial_ = 0;
+    SubmissionTimestampCapture submission_capture_;
+    const char* submission_timestamp_unavailable_ = "not_requested";
+#if defined(__linux__) && defined(VK_KHR_calibrated_timestamps)
+    PFN_vkGetCalibratedTimestampsKHR get_calibrated_timestamps_ = nullptr;
+    bool allowCalibratedTimestampExtension() const;
+#endif
+    void collectSubmissionTimestamp(uint64_t submit_before_ns, bool completion_confirmed);
+
     PFN_vkCmdBeginDebugUtilsLabelEXT pfn_cmd_begin_debug_label_ = nullptr;
     PFN_vkCmdEndDebugUtilsLabelEXT pfn_cmd_end_debug_label_ = nullptr;
     void invalidateAllComputeDescriptors() {
@@ -394,7 +482,7 @@ protected:
     void createComputeDescriptorSetLayout(_ComputePipeline &pipeline);
     void createComputeDescriptorPool(_ComputePipeline &pipeline);
     void updateComputeDescriptorSet(_ComputePipeline &pipeline, const std::vector<_VulkanBuffer> &buffers);
-    void createComputePipeline(_ComputePipeline &pipeline, const std::string& spirv_path, uint32_t min_shared_memory=0, bool compatible_subgroup_size=true);
+    void createComputePipeline(_ComputePipeline &pipeline, const ShaderInput& shader_input, uint32_t min_shared_memory=0, bool compatible_subgroup_size=true);
     // gate_slot >= 0 and gate active: dispatch indirectly from the step gate's arguments for that slot
     void executeCompute(
         std::vector<std::pair<size_t, size_t>> dims,
@@ -429,6 +517,10 @@ protected:
     void destroyHostReadbackBuffer(VkBuffer& buffer, VkDeviceMemory& memory);
     void fullBarrier();
     void record_optimizer_dispatch() noexcept { batch_has_optimizer_dispatch_ = true; }
+    void countProbeSubmission() {
+        if (submission_probe_)
+            ++submission_probe_->count;
+    }
 
     void _displayImage(Buffer<float>& pixels, int width, bool reverse_alpha);
 
@@ -441,6 +533,7 @@ private:
     std::atomic<uint64_t> sync_fence_wait_calls_{0};
     std::atomic<uint64_t> sync_fence_wait_ns_{0};
     std::atomic<uint64_t> sync_queue_submits_{0};
+    SubmissionProbe* submission_probe_ = nullptr;
     void destroyComputePipeline(_ComputePipeline &pipeline);
 };
 
@@ -448,6 +541,7 @@ private:
 class [[nodiscard]] DeviceGuard {
     VulkanGSPipeline* pipeline;
     bool cbip;
+    int exceptions_on_entry = std::uncaught_exceptions();
     const char* debugInfo1 = nullptr;
     int debugInfo2 = -1;
 public:
@@ -466,6 +560,11 @@ public:
         }
     }
     ~DeviceGuard() noexcept(false) {
+        if (pipeline->checksCommandBatchResults() && std::uncaught_exceptions() > exceptions_on_entry) {
+            if (!cbip)
+                pipeline->discardCommandBatch();
+            return;
+        }
         // printf("DeviceGuard destructor\n");
         if (!cbip) {
             pipeline->endCommandBatch();
@@ -484,6 +583,7 @@ public:
 class [[nodiscard]] HostGuard {
     VulkanGSPipeline* pipeline;
     bool cbip;
+    int exceptions_on_entry = std::uncaught_exceptions();
     const char* debugInfo1 = nullptr;
     int debugInfo2 = -1;
 public:
@@ -503,6 +603,8 @@ public:
         }
     }
     ~HostGuard() noexcept(false) {
+        if (pipeline->checksCommandBatchResults() && std::uncaught_exceptions() > exceptions_on_entry)
+            return;
         // printf("HostGuard destructor\n");
         if (cbip) {
             pipeline->beginCommandBatch();

@@ -158,6 +158,14 @@ void clearIncompleteBatch() {
     marks.clear();
 }
 
+void discardIncompleteBatch() noexcept {
+    marks.clear();
+    pushedMarks.clear();
+    hostHold = true;
+    hostStartTime = std::chrono::high_resolution_clock::now();
+    hostTimeDelta = 0.0;
+}
+
 // return a summary of timing
 std::map<std::string, std::tuple<size_t, double>> get_summary() {
     std::map<std::string, std::tuple<size_t, double>> summary;

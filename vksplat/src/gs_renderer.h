@@ -1,9 +1,11 @@
 #pragma once
 
 #include "gs_pipeline.h"
+#include "deterministic_backward_plan.h"
 
 #include "perf_timer.h"
 #include "scheduler.h"
+#include <optional>
 
 
 PACK_STRUCT(struct VulkanGSRendererUniforms {
@@ -41,7 +43,7 @@ public:
     VulkanGSRenderer();
     ~VulkanGSRenderer();
 
-    void initialize(const std::map<std::string, std::string> &spirv_paths, int device_id);
+    void initialize(const ShaderInputs &spirv_paths, int device_id, bool strict = false);
     void cleanup();
 
     void executeProjectionForward(const VulkanGSRendererUniforms& uniforms, VulkanGSPipelineBuffers& buffers, size_t alloc_reserve=0);
@@ -54,12 +56,67 @@ public:
         VulkanGSPipelineBuffers& buffers,
         const _VulkanBuffer* train_depth_weight_buf = nullptr
     );
+    void replayRasterizeBackwardInTileOrder(const VulkanGSRendererUniforms& uniforms,
+                                            VulkanGSPipelineBuffers& buffers, bool reverse,
+                                            std::optional<uint32_t> single_tile = std::nullopt);
+    void readPerSplatBackwardPartials(size_t intersections, float* partials);
+    struct PerSplatProbeReceipt {
+        const char* status = "disabled";
+        const char* fallback = nullptr;
+        uint64_t intersections = 0;
+        uint64_t tiles = 0;
+        uint64_t rows = 0;
+        uint64_t window_count = 0;
+        uint64_t window_capacity = 0;
+        uint64_t scratch_budget = 0;
+        uint64_t max_device_push_constants = 0;
+        uint32_t freeze_flags = 0;
+        std::vector<DeterministicBackward::TileWindow> windows;
+        uint64_t emitter_dispatches = 0;
+        uint64_t pack_dispatches = 0;
+        uint64_t gather_dispatches = 0;
+        uint64_t pack_workgroups = 0;
+        uint64_t radix_workgroups = 0;
+        uint64_t radix_passes = 0;
+        uint64_t gather_workgroups = 0;
+        uint64_t readback_bytes = 0;
+        uint64_t readback_staging_growth_bytes = 0;
+        uint64_t partial_clear_bytes = 0;
+        uint64_t radix_histogram_clear_bytes = 0;
+        uint64_t scratch_buffer_bytes = 0;
+        uint64_t scratch_device_bytes = 0;
+        uint64_t scratch_buffer_allocations = 0;
+        uint64_t layout_host_bytes = 0;
+        bool extended_windows = false;
+        bool ordered_packed_depth = false;
+        uint64_t layout_readback_slices = 0;
+        uint64_t window_chunk_fences = 0;
+        std::vector<uint32_t> window_chunks;
+    };
+    void executePerSplatBackwardProbe(const VulkanGSRendererUniforms& uniforms,
+                                    VulkanGSPipelineBuffers& buffers, const _VulkanBuffer* depth,
+                                    bool deterministic, bool external_strategy,
+                                    size_t max_windows = 0, size_t scratch_budget = 0,
+                                    DeterministicBackward::WindowLayout layout = DeterministicBackward::WindowLayout::Standard,
+                                    bool allow_legacy_group_freeze = false, bool ordered_packed_depth = false);
+    bool hasOrderedPackedDepthShaders() const;
+    void checkStreamingRasterCapacity(const VulkanGSPipelineBuffers& buffers, size_t tiles) const;
+    void checkRasterSortCapacity(const VulkanGSPipelineBuffers& buffers, size_t tiles,
+                                 const VkPhysicalDeviceLimits& limits, bool streaming) const;
+    bool supportsPerSplatProbeControls(const VulkanGSRendererUniforms& uniforms,
+                                      const VulkanGSPipelineBuffers& buffers, bool external_strategy,
+                                      bool allow_legacy_group_freeze, bool ordered_packed_depth = false) const;
+    const PerSplatProbeReceipt& perSplatProbeReceipt() const { return persplat_probe_receipt_; }
     // true when the backward pass of the scheduler pick `impl` is dispatched per pixel (2D) rather than per tile
     static bool backwardImplIsPerPixel(int impl) { return impl == 0; }
 
     // read_count: legacy path, blocks on a fence to learn the intersection count on the host
     void executeCalculateIndexBufferOffset(VulkanGSPipelineBuffers& buffers, bool read_count=true);
-    void executeSort(const VulkanGSRendererUniforms& uniforms, VulkanGSPipelineBuffers& buffers, int num_bits);
+    void executeSort(const VulkanGSRendererUniforms& uniforms, VulkanGSPipelineBuffers& buffers,
+                     int num_bits, bool backward_sidecar = false, const _VulkanBuffer* window_count = nullptr);
+    // Diagnostic only, after the completed raster and before its resident buffers are reused.
+    void readSortedRasterPrefixes(VulkanGSPipelineBuffers& buffers, size_t intersections,
+                                  void* keys, int32_t* rows, size_t offsets, int32_t* tile_offsets);
 
     // ---- batched training steps without host round trips (see step_gate.slang) ----
     // Intersection-sized buffers keep a capacity; the gate checks the GPU-side count against it.
@@ -115,6 +172,35 @@ public:
     bool readAgoGpuCounters(uint32_t out_counters[4]);
 
 private:
+    enum class BackwardTileOrder { Concurrent, Ascending, Descending, ConcurrentPerSplat, PerSplatPartials };
+    void executeRasterizeBackwardImpl(const VulkanGSRendererUniforms& uniforms,
+                                      VulkanGSPipelineBuffers& buffers, const _VulkanBuffer* train_depth_weight_buf,
+                                      BackwardTileOrder order, std::optional<uint32_t> single_tile = std::nullopt,
+                                      const DeterministicBackward::TileWindow* window = nullptr,
+                                      bool ordered_packed_depth = false);
+    _VulkanBuffer ordered_backward_tile_;
+    PerSplatProbeReceipt persplat_probe_receipt_;
+    VulkanGSPipelineBuffers backward_radix_scratch_;
+    Buffer<float> backward_partials_;
+    _VulkanBuffer backward_window_count_;
+    std::array<_VulkanBuffer*, 8> backwardProbeScratch();
+    DeterministicBackward::WindowPlan validateWindowLayout(VulkanGSPipelineBuffers& buffers, size_t max_windows,
+                                                          DeterministicBackward::WindowLayout layout);
+    void executePerSplatGather(const VulkanGSRendererUniforms& uniforms, VulkanGSPipelineBuffers& buffers,
+                              const DeterministicBackward::Plan& plan,
+                              const DeterministicBackward::TileWindow* window = nullptr,
+                              bool ordered_packed_depth = false);
+    bool preparePerSplatProbeShaders(bool windowed = false, bool ordered_packed_depth = false);
+    std::array<ShaderInput, 8> backward_probe_shaders_;
+    _ComputePipeline pipeline_backward_partials_ = _ComputePipeline(22);
+    _ComputePipeline pipeline_backward_keys_ = _ComputePipeline(3);
+    _ComputePipeline pipeline_backward_gather_ = _ComputePipeline(6);
+    _ComputePipeline pipeline_backward_window_partials_ = _ComputePipeline(22);
+    _ComputePipeline pipeline_backward_window_keys_ = _ComputePipeline(3);
+    _ComputePipeline pipeline_backward_window_gather_ = _ComputePipeline(6);
+    _ComputePipeline pipeline_backward_window_depth_partials_ = _ComputePipeline(22);
+    _ComputePipeline pipeline_backward_window_depth_gather_ = _ComputePipeline(7);
+
     enum class RasterBackwardImpl {
         PerPixel = 0,
         PerSplat = 1,

@@ -1,8 +1,11 @@
 #include "gs_pipeline.h"
 #include "perf_timer.h"
 
+#include <atomic>
+#include <ctime>
 #include <chrono>
 #include <filesystem>
+#include <utility>
 #include <fstream>
 
 #ifdef max
@@ -12,9 +15,7 @@
 #undef min
 #endif
 
-static const size_t MAX_UNIFORM_SIZE = 192;
 
-static const uint32_t MAX_TIMESTAMP_QUERY_COUNT = 48;
 
 #if defined(__SSE2__) || defined(_MSC_VER)
 #define SSE2_AVAILABLE 1
@@ -65,13 +66,130 @@ VulkanGSPipeline::VulkanGSPipeline() :
 }
 
 VulkanGSPipeline::~VulkanGSPipeline() {
-    if (commandBatchInProgress)
-        endCommandBatch(false);
+    closeCommandBatchForTeardown();
     cleanup();
 }
 
-void VulkanGSPipeline::initialize(int device_id) {
+namespace {
+
+uint64_t monotonicNs() noexcept {
+#if defined(__linux__)
+    timespec stamp{};
+    if (clock_gettime(CLOCK_MONOTONIC, &stamp) == 0)
+        return UINT64_C(1000000000) * stamp.tv_sec + stamp.tv_nsec;
+#endif
+    return 0;
+}
+
+}  // namespace
+
+void VulkanGSPipeline::requestSubmissionTimestamps(bool enabled) {
+    if (device != VK_NULL_HANDLE) {
+        if (enabled != submission_timestamps_requested_)
+            throw std::runtime_error("Configure submission timestamps before Vulkan initialization");
+        return;
+    }
+    submission_timestamps_requested_ = enabled;
+    submission_timestamp_unavailable_ = enabled ? "calibration_extension_unavailable" : "not_requested";
+}
+
+#if defined(__linux__) && defined(VK_KHR_calibrated_timestamps)
+bool VulkanGSPipeline::allowCalibratedTimestampExtension() const {
+    uint32_t count = 0;
+    if (vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &count, nullptr) != VK_SUCCESS)
+        return false;
+    std::vector<VkExtensionProperties> extensions(count);
+    if (vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &count, extensions.data()) != VK_SUCCESS)
+        return false;
+    if (std::none_of(extensions.begin(), extensions.end(), [](const auto& extension) {
+            return strcmp(extension.extensionName, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) == 0;
+        }))
+        return false;
+    const auto get_domains = reinterpret_cast<PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR>(
+        vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceCalibrateableTimeDomainsKHR"));
+    if (!get_domains || get_domains(physical_device, &count, nullptr) != VK_SUCCESS || count == 0)
+        return false;
+    std::vector<VkTimeDomainKHR> domains(count);
+    if (get_domains(physical_device, &count, domains.data()) != VK_SUCCESS)
+        return false;
+    domains.resize(count);
+    return std::find(domains.begin(), domains.end(), VK_TIME_DOMAIN_DEVICE_KHR) != domains.end() &&
+           std::find(domains.begin(), domains.end(), VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR) != domains.end();
+}
+#endif
+
+void VulkanGSPipeline::beginSubmissionTimestampCapture() {
+    submission_capture_.dropped_submissions = 0;
+    submission_capture_.submissions.clear();
+    submission_capture_.unavailable_reason = submission_timestamp_unavailable_;
+    if (commandBatchInProgress) {
+        submission_capture_.unavailable_reason = "command_batch_already_open";
+    } else if (submission_timestamp_query_pool_ != VK_NULL_HANDLE) {
+        submission_capture_.submissions.reserve(kMaxCapturedSubmissions);
+        submission_capture_active_ = true;
+    }
+}
+
+VulkanGSPipeline::SubmissionTimestampCapture VulkanGSPipeline::finishSubmissionTimestampCapture() {
+    submission_capture_active_ = false;
+    submission_query_recorded_ = false;
+    auto submissions = std::move(submission_capture_.submissions);
+    submission_capture_.submissions.clear();
+    auto result = submission_capture_;
+    result.submissions = std::move(submissions);
+    return result;
+}
+
+void VulkanGSPipeline::collectSubmissionTimestamp(uint64_t submit_before_ns, bool completion_confirmed) {
+#if defined(__linux__) && defined(VK_KHR_calibrated_timestamps)
+    vksplat::GpuSubmissionTimestamp entry;
+    entry.submission_id = submission_serial_;
+    entry.submit_before_ns = submit_before_ns;
+    entry.fence_after_ns = monotonicNs();
+    uint64_t ticks[2]{};
+    if (!completion_confirmed) {
+        entry.unavailable_reason = "queue_completion_unconfirmed";
+    } else if (vkGetQueryPoolResults(device, submission_timestamp_query_pool_, 0, 2, sizeof(ticks),
+                   ticks, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
+        entry.unavailable_reason = "submission_query_unavailable";
+    } else {
+        entry.query_available = true;
+        entry.start_tick = ticks[0];
+        entry.finish_tick = ticks[1];
+        VkCalibratedTimestampInfoKHR clocks[] = {
+            {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, nullptr, VK_TIME_DOMAIN_DEVICE_KHR},
+            {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, nullptr, VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR},
+        };
+        uint64_t anchors[2]{};
+        entry.sample_before_ns = monotonicNs();
+        const auto status = get_calibrated_timestamps_(device, 2, clocks, anchors, &entry.max_deviation_ns);
+        entry.sample_after_ns = monotonicNs();
+        entry.device_anchor_tick = anchors[0];
+        entry.cpu_anchor_ns = anchors[1];
+        entry.calibration_available = status == VK_SUCCESS;
+        if (!entry.calibration_available)
+            entry.unavailable_reason = "driver_calibration_unavailable";
+        else if (!entry.is_correlated(submission_capture_.timestamp_valid_bits, timestamp_period_ns_))
+            entry.unavailable_reason = "ambiguous_calibration";
+    }
+    submission_capture_.submissions.push_back(entry);
+#else
+    (void)submit_before_ns;
+    (void)completion_confirmed;
+#endif
+}
+
+void VulkanGSPipeline::checkInitialization(bool success, const char* message) {
+    if (success)
+        return;
+    if (strict_initialization_)
+        throw std::runtime_error(message);
+    _THROW_ERROR(message);
+}
+
+void VulkanGSPipeline::initialize(int device_id, bool strict) {
     require_live_device();
+    strict_initialization_ = strict;
 
 #if ENABLE_VULKAN_VALIDATION_LAYER
     do {
@@ -99,6 +217,7 @@ void VulkanGSPipeline::initialize(int device_id) {
     createQueryPools();
 
     commandBatchInProgress = false;
+    commandBatchStateUnknown_ = false;
 }
 
 
@@ -178,6 +297,11 @@ void VulkanGSPipeline::cleanup() {
             vkDestroyQueryPool(device, ago_timestamp_query_pool_, nullptr);
             ago_timestamp_query_pool_ = VK_NULL_HANDLE;
         }
+        if (submission_timestamp_query_pool_ != VK_NULL_HANDLE) {
+            vkDestroyQueryPool(device, submission_timestamp_query_pool_, nullptr);
+            submission_timestamp_query_pool_ = VK_NULL_HANDLE;
+        }
+        submission_capture_active_ = submission_query_recorded_ = false;
         pfn_cmd_begin_debug_label_ = nullptr;
         pfn_cmd_end_debug_label_ = nullptr;
         
@@ -240,8 +364,8 @@ void VulkanGSPipeline::createInstance() {
     create_info.enabledExtensionCount = static_cast<uint32_t>(instance_extensions.size());
     create_info.ppEnabledExtensionNames = instance_extensions.empty() ? nullptr : instance_extensions.data();
     
-    if (vkCreateInstance(&create_info, nullptr, &instance) != VK_SUCCESS)
-        _THROW_ERROR("Failed to create instance");
+    checkInitialization(vkCreateInstance(&create_info, nullptr, &instance) == VK_SUCCESS,
+        "Failed to create instance");
 
     pfn_cmd_begin_debug_label_ = nullptr;
     pfn_cmd_end_debug_label_ = nullptr;
@@ -262,14 +386,18 @@ void VulkanGSPipeline::selectPhysicalDevice(int device_id) {
     static constexpr int kANSIOrange = 93;
 
     uint32_t device_count = 0;
-    vkEnumeratePhysicalDevices(instance, &device_count, nullptr);
+    checkInitialization(vkEnumeratePhysicalDevices(instance, &device_count, nullptr) == VK_SUCCESS,
+                        "Failed to count physical devices");
     if (device_count == 0) {
         const char* message = "Could not find any physical device.";
         printf("\033[%dm%s\033[m\n", kANSIRed, message);
         throw std::runtime_error(message);
     }
     std::vector<VkPhysicalDevice> devices(device_count);
-    vkEnumeratePhysicalDevices(instance, &device_count, devices.data());
+    checkInitialization(vkEnumeratePhysicalDevices(instance, &device_count, devices.data()) == VK_SUCCESS,
+                        "Failed to enumerate physical devices");
+    if (strict_initialization_)
+        devices.resize(device_count);
 
     struct SelectedDevice {
         int idx = -1;
@@ -442,7 +570,7 @@ void VulkanGSPipeline::selectPhysicalDevice(int device_id) {
     SelectedDevice device;
     if (!viableDevices.empty())
         device = viableDevices[0];
-    else if (!softViableDevices.empty())
+    else if (!strict_initialization_ && !softViableDevices.empty())
         device = softViableDevices[0];
     else {
         const char* message = "Could not find a viable physical device.";
@@ -467,6 +595,11 @@ void VulkanGSPipeline::selectPhysicalDevice(int device_id) {
         printf("\033[%dm%s\033[m\n", kANSIOrange, "WARNING: Int64 is not available. Make sure shaders are compiled with USE_EMULATED_INT64=1.");
     printf("\n");
     fflush(stdout);
+}
+
+uint32_t VulkanGSPipeline::readPhysicalDeviceIdentity(VkPhysicalDeviceProperties2 &properties) const {
+    vkGetPhysicalDeviceProperties2(physical_device, &properties);
+    return queue_family_index;
 }
 
 std::map<std::string, std::variant<uint32_t, std::vector<uint32_t>, bool, std::string>>
@@ -524,15 +657,24 @@ void VulkanGSPipeline::createDevice() {
     };
     if (deviceInfo.hasMemoryBudget)
         device_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+#if defined(__linux__) && defined(VK_KHR_calibrated_timestamps)
+    const bool calibrated_timestamps = submission_timestamps_requested_ && allowCalibratedTimestampExtension();
+    if (calibrated_timestamps)
+        device_extensions.push_back(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+#endif
     create_info.enabledExtensionCount = (uint32_t)device_extensions.size();
     create_info.ppEnabledExtensionNames = device_extensions.data();
     create_info.pNext = &subgroupSizeControlFeatures;
 
-    if (vkCreateDevice(physical_device, &create_info, nullptr, &device) != VK_SUCCESS) {
-        _THROW_ERROR("Failed to create device");
-    }
+    checkInitialization(vkCreateDevice(physical_device, &create_info, nullptr, &device) == VK_SUCCESS,
+        "Failed to create device");
     
     vkGetDeviceQueue(device, queue_family_index, 0, &command_queue);
+    checkInitialization(command_queue != VK_NULL_HANDLE, "Failed to get compute queue");
+#if defined(__linux__) && defined(VK_KHR_calibrated_timestamps)
+    get_calibrated_timestamps_ = calibrated_timestamps ? reinterpret_cast<PFN_vkGetCalibratedTimestampsKHR>(
+        vkGetDeviceProcAddr(device, "vkGetCalibratedTimestampsKHR")) : nullptr;
+#endif
 }
 
 VulkanGSPipeline::GpuMemoryStats VulkanGSPipeline::getGpuMemoryStats(size_t pipeline_buffers_bytes) const {
@@ -622,8 +764,8 @@ void VulkanGSPipeline::createCommandPool() {
     pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pool_info.queueFamilyIndex = queue_family_index;
     
-    if (vkCreateCommandPool(device, &pool_info, nullptr, &command_pool) != VK_SUCCESS)
-        _THROW_ERROR("Failed to create command pool");
+    checkInitialization(vkCreateCommandPool(device, &pool_info, nullptr, &command_pool) == VK_SUCCESS,
+        "Failed to create command pool");
 
     VkCommandBufferAllocateInfo alloc_info = {};
     alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
@@ -631,13 +773,13 @@ void VulkanGSPipeline::createCommandPool() {
     alloc_info.commandPool = command_pool;
     alloc_info.commandBufferCount = 1;
     
-    if (vkAllocateCommandBuffers(device, &alloc_info, &command_buffer) != VK_SUCCESS)
-        _THROW_ERROR("Failed to allocate command buffer");
-    if (vkAllocateCommandBuffers(device, &alloc_info, &append_cb) != VK_SUCCESS)
-        _THROW_ERROR("Failed to allocate append command buffer");
+    checkInitialization(vkAllocateCommandBuffers(device, &alloc_info, &command_buffer) == VK_SUCCESS,
+        "Failed to allocate command buffer");
+    checkInitialization(vkAllocateCommandBuffers(device, &alloc_info, &append_cb) == VK_SUCCESS,
+        "Failed to allocate append command buffer");
     for (auto& slot : upload_slots)
-        if (vkAllocateCommandBuffers(device, &alloc_info, &slot.cb) != VK_SUCCESS)
-            _THROW_ERROR("Failed to allocate upload command buffer");
+        checkInitialization(vkAllocateCommandBuffers(device, &alloc_info, &slot.cb) == VK_SUCCESS,
+            "Failed to allocate upload command buffer");
 }
 
 void VulkanGSPipeline::createFence() {
@@ -646,13 +788,13 @@ void VulkanGSPipeline::createFence() {
     fenceInfo.flags = 0;
 
     VkResult result = vkCreateFence(device, &fenceInfo, nullptr, &fence);
-    if (result != VK_SUCCESS)
-        _THROW_ERROR("Failed to create fence");
-    if (vkCreateFence(device, &fenceInfo, nullptr, &append_fence) != VK_SUCCESS)
-        _THROW_ERROR("Failed to create append fence");
+    checkInitialization(result == VK_SUCCESS,
+        "Failed to create fence");
+    checkInitialization(vkCreateFence(device, &fenceInfo, nullptr, &append_fence) == VK_SUCCESS,
+        "Failed to create append fence");
     for (auto& slot : upload_slots)
-        if (vkCreateFence(device, &fenceInfo, nullptr, &slot.fence) != VK_SUCCESS)
-            _THROW_ERROR("Failed to create upload fence");
+        checkInitialization(vkCreateFence(device, &fenceInfo, nullptr, &slot.fence) == VK_SUCCESS,
+            "Failed to create upload fence");
 }
 
 void VulkanGSPipeline::createQueryPools() {
@@ -660,9 +802,9 @@ void VulkanGSPipeline::createQueryPools() {
     VkQueryPoolCreateInfo queryPoolCreateInfo = {};
     queryPoolCreateInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
     queryPoolCreateInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
-    queryPoolCreateInfo.queryCount = MAX_TIMESTAMP_QUERY_COUNT;
-    if (vkCreateQueryPool(device, &queryPoolCreateInfo, nullptr, &timestamp_query_pool) != VK_SUCCESS)
-        _THROW_ERROR("Failed to create timestamp query pool");
+    queryPoolCreateInfo.queryCount = kTimestampQueryCount;
+    checkInitialization(vkCreateQueryPool(device, &queryPoolCreateInfo, nullptr, &timestamp_query_pool) == VK_SUCCESS,
+        "Failed to create timestamp query pool");
 
     timestamp_queries_enabled = false;
     timestamp_period_ns_ = 0.0;
@@ -675,9 +817,34 @@ void VulkanGSPipeline::createQueryPools() {
         if (qf_count > 0) {
             vkGetPhysicalDeviceQueueFamilyProperties(physical_device, &qf_count, qf_props.data());
         }
-        bool valid_bits = (queue_family_index < qf_count) && (qf_props[queue_family_index].timestampValidBits > 0);
+        const uint32_t valid_bits = queue_family_index < qf_count ? qf_props[queue_family_index].timestampValidBits : 0;
         timestamp_period_ns_ = static_cast<double>(props.limits.timestampPeriod);
-        timestamp_queries_enabled = (props.limits.timestampPeriod > 0.0f) && valid_bits;
+        timestamp_queries_enabled = (props.limits.timestampPeriod > 0.0f) && valid_bits > 0;
+#if defined(__linux__) && defined(VK_KHR_calibrated_timestamps)
+        if (get_calibrated_timestamps_ && timestamp_queries_enabled) {
+            VkQueryPoolCreateInfo trace_pool{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0,
+                                             VK_QUERY_TYPE_TIMESTAMP, 2, 0};
+            if (vkCreateQueryPool(device, &trace_pool, nullptr, &submission_timestamp_query_pool_) == VK_SUCCESS) {
+                VkPhysicalDeviceIDProperties identity{};
+                identity.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+                VkPhysicalDeviceProperties2 properties{};
+                properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+                properties.pNext = &identity;
+                vkGetPhysicalDeviceProperties2(physical_device, &properties);
+                static std::atomic<uint64_t> next_trace_session{0};
+                submission_capture_.session_id = ++next_trace_session;
+                submission_capture_.queue_family = queue_family_index;
+                submission_capture_.timestamp_valid_bits = valid_bits;
+                submission_capture_.timestamp_period_ns = timestamp_period_ns_;
+                std::copy_n(identity.deviceUUID, VK_UUID_SIZE, submission_capture_.device_uuid.begin());
+                submission_serial_ = 0;
+                submission_timestamp_unavailable_ = nullptr;
+            } else {
+                submission_timestamp_query_pool_ = VK_NULL_HANDLE;
+                submission_timestamp_unavailable_ = "submission_query_pool_unavailable";
+            }
+        }
+#endif
     }
 
     // Dedicated lightweight 64-query AGO timestamp pool (independent of PerfTimer).
@@ -703,104 +870,186 @@ void VulkanGSPipeline::createShaderModule(const std::vector<uint32_t>& spirv_cod
 
 uint64_t VulkanGSPipeline::settled_optimizer_cursor() const {
     require_live_device();
-    if (commandBatchInProgress || !optimizer_cursor_valid_)
+    if (commandBatchInProgress || commandBatchStateUnknown_ || !optimizer_cursor_valid_)
         throw std::logic_error("Optimizer cursor is not settled");
     return optimizer_cursor_;
 }
 
+void VulkanGSPipeline::checkCommandBatchResult(VkResult result, const char* message) {
+    if (result == VK_SUCCESS)
+        return;
+    if (checksCommandBatchResults()) {
+        submission_query_recorded_ = false;
+        throw std::runtime_error(message);
+    }
+    _THROW_ERROR(message);
+}
+
 void VulkanGSPipeline::beginCommandBatch() {
     require_live_device();
+    if (commandBatchStateUnknown_)
+        throw std::runtime_error("Command batch unavailable after an unsettled Vulkan operation");
     if (commandBatchInProgress)
         _THROW_ERROR("Command batch already in progress");
-    commandBatchInProgress = true;
-    batch_has_optimizer_dispatch_ = false;
-
     PerfTimer::hostToc();
     
     VkCommandBufferBeginInfo begin_info = {};
     begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     
-    if (vkBeginCommandBuffer(command_buffer, &begin_info) != VK_SUCCESS)
-        _THROW_ERROR("Failed to begin command buffer for batch");
+    checkCommandBatchResult(vkBeginCommandBuffer(command_buffer, &begin_info),
+                            "Failed to begin command buffer for batch");
+    commandBatchInProgress = true;
+    batch_has_optimizer_dispatch_ = false;
 
-    vkCmdResetQueryPool(command_buffer, timestamp_query_pool, 0, MAX_TIMESTAMP_QUERY_COUNT);
-    PerfTimer::popMarkers(this);
+    vkCmdResetQueryPool(command_buffer, timestamp_query_pool, 0, kTimestampQueryCount);
+    try {
+        PerfTimer::popMarkers(this);
+    } catch (...) {
+        if (checksCommandBatchResults())
+            discardCommandBatch();
+        throw;
+    }
+    submission_query_recorded_ = submission_capture_active_ &&
+        submission_capture_.submissions.size() < kMaxCapturedSubmissions;
+    if (submission_query_recorded_) {
+        vkCmdResetQueryPool(command_buffer, submission_timestamp_query_pool_, 0, 2);
+        vkCmdWriteTimestamp(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, submission_timestamp_query_pool_, 0);
+    }
+}
+
+void VulkanGSPipeline::discardCommandBatch() noexcept {
+    if (!commandBatchInProgress)
+        return;
+    // This state is cleared by endCommandBatch before submitting to the queue.
+    commandBatchInProgress = false;
+    batch_has_optimizer_dispatch_ = false;
+    submission_query_recorded_ = false;
+    timestampNumWritten = 0;
+    timestampStackDepth = 0;
+    gate_active = false;
+    timestamp_scheduling_only = false;
+    PerfTimer::discardIncompleteBatch();
+    commandBatchStateUnknown_ = vkResetCommandBuffer(command_buffer, 0) != VK_SUCCESS;
+}
+
+void VulkanGSPipeline::closeCommandBatchForTeardown() {
+    if (!commandBatchInProgress)
+        return;
+    if (checksCommandBatchResults())
+        discardCommandBatch();
+    else
+        endCommandBatch(false);
 }
 
 void VulkanGSPipeline::endCommandBatch(bool use_fence) {
     if (!commandBatchInProgress)
         _THROW_ERROR("No command batch in progress");
     sync_end_command_batch_calls_.fetch_add(1u, std::memory_order_relaxed);
+    if (requiresStrictResults() && gate_active) {
+        discardCommandBatch();
+        throw std::runtime_error("Cannot submit an unfinished checked gated batch");
+    }
 
-    if (timestampNumWritten > 0) {
-        while (timestampStackDepth > 0)
-            PerfTimer::pushMarker(this);
+    try {
+        if (timestampNumWritten > 0) {
+            while (timestampStackDepth > 0)
+                PerfTimer::pushMarker(this);
+        }
+    } catch (...) {
+        if (checksCommandBatchResults())
+            discardCommandBatch();
+        throw;
     }
     
-    if (vkEndCommandBuffer(command_buffer) != VK_SUCCESS) {
-        _THROW_ERROR("Failed to end command buffer for batch");
-    }
-    
+    if (submission_query_recorded_)
+        vkCmdWriteTimestamp(command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, submission_timestamp_query_pool_, 1);
+
+    commandBatchInProgress = false;
+    const bool had_optimizer_dispatch = std::exchange(batch_has_optimizer_dispatch_, false);
+    checkCommandBatchResult(vkEndCommandBuffer(command_buffer), "Failed to end command buffer for batch");
+
     VkSubmitInfo submit_info = {};
     submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submit_info.commandBufferCount = 1;
     submit_info.pCommandBuffers = &command_buffer;
-    
-    if (vkQueueSubmit(command_queue, 1, &submit_info,
-        use_fence ? fence : VK_NULL_HANDLE) != VK_SUCCESS) {
-        if (batch_has_optimizer_dispatch_)
-            optimizer_cursor_valid_ = false;
-        _THROW_ERROR("Failed to submit batch");
+
+    const uint64_t submit_before_ns = submission_query_recorded_ ? monotonicNs() : 0;
+    const VkResult submitted = vkQueueSubmit(command_queue, 1, &submit_info, use_fence ? fence : VK_NULL_HANDLE);
+    if (submitted != VK_SUCCESS && had_optimizer_dispatch)
+        optimizer_cursor_valid_ = false;
+    checkCommandBatchResult(submitted, "Failed to submit batch");
+    if (submitted == VK_SUCCESS) {
+        sync_queue_submits_.fetch_add(1u, std::memory_order_relaxed);
+        countProbeSubmission();
+        if (submission_probe_ && submission_probe_->record_queries) {
+            submission_probe_->timestamp_queries += timestampNumWritten;
+            submission_probe_->peak_timestamp_queries =
+                std::max(submission_probe_->peak_timestamp_queries, timestampNumWritten);
+        }
+        if (submission_timestamp_query_pool_ != VK_NULL_HANDLE)
+            ++submission_serial_;
     }
-    sync_queue_submits_.fetch_add(1u, std::memory_order_relaxed);
-    
-    commandBatchInProgress = false;
+    if (submission_capture_active_ && !submission_query_recorded_)
+        ++submission_capture_.dropped_submissions;
 
     const auto wait_t0 = std::chrono::steady_clock::now();
     sync_fence_wait_calls_.fetch_add(1u, std::memory_order_relaxed);
+    const auto checkCompletion = [&](VkResult result, const char* message) {
+        if (result != VK_SUCCESS && had_optimizer_dispatch)
+            optimizer_cursor_valid_ = false;
+        // A queue drain cannot establish that the shared fence was reset.
+        if (result != VK_SUCCESS && checksCommandBatchResults())
+            commandBatchStateUnknown_ = true;
+        checkCommandBatchResult(result, message);
+    };
     VkResult completion = VK_SUCCESS;
     if (use_fence) {
         PerfTimer::work_counters.fence_waits_total++;
-      #if SSE2_AVAILABLE
-      #if ENABLE_ASSERTION
-        constexpr unsigned long long kTimeout = 0x100000000ull;
-        auto time0 = __rdtsc();
-      #endif
-        while (vkGetFenceStatus(device, fence) != VK_SUCCESS) {
-            _mm_pause();
-          #if ENABLE_ASSERTION
-            if (__rdtsc() - time0 >= kTimeout) {
-                // _THROW_ERROR("Fence timed out");
-                printf("\033[91m%s\033[m\n", "Timed out.");
-                std::terminate();  // note that this is often in destructor
+#if SSE2_AVAILABLE
+        if (!checksCommandBatchResults()) {
+#if ENABLE_ASSERTION
+            constexpr unsigned long long kTimeout = 0x100000000ull;
+            const auto time0 = __rdtsc();
+#endif
+            while (vkGetFenceStatus(device, fence) != VK_SUCCESS) {
+                _mm_pause();
+#if ENABLE_ASSERTION
+                if (__rdtsc() - time0 >= kTimeout) {
+                    printf("\033[91m%s\033[m\n", "Timed out.");
+                    std::terminate();
+                }
+#endif
             }
-          #endif
+        } else
+#endif
+        {
+            completion = vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+            checkCompletion(completion, "Failed to wait for batch fence");
         }
-      #else
-        completion = vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
-      #endif
+        checkCompletion(vkResetFences(device, 1, &fence), "Failed to reset fence");
     } else {
         completion = vkQueueWaitIdle(command_queue);
+        checkCompletion(completion, "Failed to drain batch queue");
     }
-    if (batch_has_optimizer_dispatch_) {
-        // A gated dispatch may skip work. The cursor is an invalidation token for
-        // potentially changed optimizer state, independent of caller step labels.
-        if (completion == VK_SUCCESS && optimizer_cursor_ != UINT64_MAX)
+    if (had_optimizer_dispatch && submitted == VK_SUCCESS && completion == VK_SUCCESS &&
+        optimizer_cursor_valid_) {
+        // This is an invalidation token, independent of caller step labels or
+        // whether a gated dispatch performed any optimizer work.
+        if (optimizer_cursor_ != UINT64_MAX)
             ++optimizer_cursor_;
         else
             optimizer_cursor_valid_ = false;
-        batch_has_optimizer_dispatch_ = false;
-    }
-    if (use_fence) {
-        if (vkResetFences(device, 1, &fence) != VK_SUCCESS)
-            _THROW_ERROR("Failed to reset fence");
     }
     const auto wait_t1 = std::chrono::steady_clock::now();
     const uint64_t wait_ns = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(wait_t1 - wait_t0).count());
     sync_fence_wait_ns_.fetch_add(wait_ns, std::memory_order_relaxed);
 
+    if (submission_query_recorded_) {
+        submission_query_recorded_ = false;
+        collectSubmissionTimestamp(submit_before_ns, submitted == VK_SUCCESS && completion == VK_SUCCESS);
+    }
     PerfTimer::hostTic();
 
     if (timestampNumWritten > 0) {
@@ -834,7 +1083,7 @@ void VulkanGSPipeline::endCommandBatch(bool use_fence) {
 bool VulkanGSPipeline::writeTimestamp(int delta) {
     if (!commandBatchInProgress)
         _THROW_ERROR("writeTimestamp requires command batch in progress");
-    if (timestampNumWritten >= MAX_TIMESTAMP_QUERY_COUNT)
+    if (timestampNumWritten >= kTimestampQueryCount)
         _THROW_ERROR("Too many timestamps written");
     if (delta != 1 && delta != -1)
         _THROW_ERROR("delta in writeTimestamp must be 1 or -1");
@@ -854,7 +1103,7 @@ bool VulkanGSPipeline::writeTimestamp(int delta) {
 bool VulkanGSPipeline::writeTimestampNoExcept(int delta) {
     if (!commandBatchInProgress)
         return false;
-    if (timestampNumWritten >= MAX_TIMESTAMP_QUERY_COUNT)
+    if (timestampNumWritten >= kTimestampQueryCount)
         return false;
     if (delta != 1 && delta != -1)
         return false;
@@ -1084,8 +1333,8 @@ void VulkanGSPipeline::createComputeDescriptorSetLayout(_ComputePipeline &pipeli
     layout_info.bindingCount = static_cast<uint32_t>(bindings.size());
     layout_info.pBindings = bindings.data();
     
-    if (vkCreateDescriptorSetLayout(device, &layout_info, nullptr, &pipeline.descriptor_set_layout) != VK_SUCCESS)
-        _THROW_ERROR("Failed to create descriptor set layout");
+    checkInitialization(vkCreateDescriptorSetLayout(device, &layout_info, nullptr, &pipeline.descriptor_set_layout) == VK_SUCCESS,
+        "Failed to create descriptor set layout");
 }
 
 void VulkanGSPipeline::createComputeDescriptorPool(_ComputePipeline &pipeline) {
@@ -1099,8 +1348,8 @@ void VulkanGSPipeline::createComputeDescriptorPool(_ComputePipeline &pipeline) {
     pool_info.pPoolSizes = &pool_size;
     pool_info.maxSets = 1;
     
-    if (vkCreateDescriptorPool(device, &pool_info, nullptr, &pipeline.descriptor_pool) != VK_SUCCESS)
-        _THROW_ERROR("Failed to create descriptor pool");
+    checkInitialization(vkCreateDescriptorPool(device, &pool_info, nullptr, &pipeline.descriptor_pool) == VK_SUCCESS,
+        "Failed to create descriptor pool");
 }
 
 void VulkanGSPipeline::updateComputeDescriptorSet(_ComputePipeline &pipeline, const std::vector<_VulkanBuffer> &data_buffers) {
@@ -1142,21 +1391,25 @@ void VulkanGSPipeline::updateComputeDescriptorSet(_ComputePipeline &pipeline, co
     vkUpdateDescriptorSets(device, static_cast<uint32_t>(descriptor_writes.size()), descriptor_writes.data(), 0, nullptr);
 }
 
-void VulkanGSPipeline::createComputePipeline(_ComputePipeline &pipeline, const std::string& spirv_path, uint32_t min_shared_memory, bool compatible_subgroup_size) {
+void VulkanGSPipeline::createComputePipeline(_ComputePipeline &pipeline, const ShaderInput& shader_input, uint32_t min_shared_memory, bool compatible_subgroup_size) {
 
     if (min_shared_memory > this->deviceInfo.sharedSize) {
         pipeline.shader = VK_NULL_HANDLE;
         return;
     }
 
-    createShaderModule(loadSpirv(spirv_path), &pipeline.shader);
+    all_compute_pipelines.push_back(&pipeline);
+    if (const auto* path = std::get_if<std::string>(&shader_input))
+        createShaderModule(loadSpirv(*path), &pipeline.shader);
+    else
+        createShaderModule(std::get<std::vector<uint32_t>>(shader_input), &pipeline.shader);
     createComputeDescriptorSetLayout(pipeline);
 
     // Create push constant range for uniforms
     VkPushConstantRange push_constant_range = {};
     push_constant_range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     push_constant_range.offset = 0;
-    push_constant_range.size = (uint32_t)MAX_UNIFORM_SIZE;
+    push_constant_range.size = static_cast<uint32_t>(kMaxPushConstantBytes);
     
     VkPipelineLayoutCreateInfo pipeline_layout_info = {};
     pipeline_layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -1165,9 +1418,8 @@ void VulkanGSPipeline::createComputePipeline(_ComputePipeline &pipeline, const s
     pipeline_layout_info.pushConstantRangeCount = 1;
     pipeline_layout_info.pPushConstantRanges = &push_constant_range;
     
-    if (vkCreatePipelineLayout(device, &pipeline_layout_info, nullptr, &pipeline.pipeline_layout) != VK_SUCCESS) {
-        _THROW_ERROR("Failed to create pipeline set layout");
-    }
+    checkInitialization(vkCreatePipelineLayout(device, &pipeline_layout_info, nullptr, &pipeline.pipeline_layout) == VK_SUCCESS,
+        "Failed to create pipeline set layout");
 
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT req = {};
     req.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT;
@@ -1189,12 +1441,10 @@ void VulkanGSPipeline::createComputePipeline(_ComputePipeline &pipeline, const s
     pipeline_info.layout = pipeline.pipeline_layout;
     pipeline_info.stage = compute_shader_stage_info;
     
-    if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &pipeline.pipeline) != VK_SUCCESS)
-        _THROW_ERROR("Failed to create compute pipeline");
+    checkInitialization(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &pipeline.pipeline) == VK_SUCCESS,
+        "Failed to create compute pipeline");
 
     createComputeDescriptorPool(pipeline);
-
-    all_compute_pipelines.push_back(&pipeline);
 }
 
 void VulkanGSPipeline::executeCompute(
@@ -1205,7 +1455,7 @@ void VulkanGSPipeline::executeCompute(
     int gate_slot,
     const _VulkanBuffer* indirect
 ) {
-    if (uniformSize > MAX_UNIFORM_SIZE)
+    if (uniformSize > kMaxPushConstantBytes)
         _THROW_ERROR("Maximum uniform size exceeded");
 
     if (pipeline.buffers != buffers) {
@@ -1274,7 +1524,7 @@ void VulkanGSPipeline::executeComputeIndirect(
     _ComputePipeline& pipeline,
     const std::vector<DeviceBuffer>& buffers
 ) {
-    if (push_size > MAX_UNIFORM_SIZE) {
+    if (push_size > kMaxPushConstantBytes) {
         _THROW_ERROR("Maximum uniform size exceeded");
     }
     if (indirect_buf.buffer == VK_NULL_HANDLE) {
