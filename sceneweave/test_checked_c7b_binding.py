@@ -51,6 +51,7 @@ def test_checked_group_tail_reads_only_current_resident_appended_rows(tmp_path):
     try:
         rng = np.random.default_rng(7)
         first = len(owner.get_splat_uids())
+        before_groups = owner.get_device_group_ids()
         before_generation = owner.get_map_generation()
         owner.append_splats_preserving_optimizer(*sc.make_batch(rng, 3, 1008))
         owner.append_splats_preserving_optimizer(*sc.make_batch(rng, 2, 3))
@@ -68,8 +69,13 @@ def test_checked_group_tail_reads_only_current_resident_appended_rows(tmp_path):
         finally:
             owner.stop_async_opt_worker()
         groups = owner.read_device_group_tail_checked(first, generation)
-        np.testing.assert_array_equal(groups, np.array([1008, 1008, 1008, 3, 3], dtype=np.int32))
+        expected = np.array([1008, 1008, 1008, 3, 3], dtype=np.int32)
+        np.testing.assert_array_equal(groups, expected)
         assert groups.dtype == np.int32 and groups.flags.owndata
+        np.testing.assert_array_equal(
+            owner.read_device_group_tail_checked(0, generation), np.concatenate((before_groups, expected)),
+        )
+        np.testing.assert_array_equal(owner.read_device_group_tail_checked(first + 3, generation), expected[-2:])
         assert owner.get_map_generation() == generation
         np.testing.assert_array_equal(owner.get_splat_uids(), uids)
     finally:

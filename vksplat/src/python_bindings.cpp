@@ -348,7 +348,7 @@ public:
                 throw std::runtime_error("Checked group readback requires an idle optimizer");
             groups = trainer.read_device_group_tail_checked(buffers, first_row, expected_generation);
         }
-        return py::array_t<int32_t>(groups.size(), groups.data());
+        return py::array_t<int32_t>({groups.size()}, {sizeof(int32_t)}, groups.data());
     }
     py::array_t<uint32_t> get_device_group_state() {
         return buffer_to_array<uint32_t, uint32_t>(buffers.group_state);
