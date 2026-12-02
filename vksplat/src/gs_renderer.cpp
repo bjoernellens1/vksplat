@@ -760,7 +760,8 @@ DeterministicBackward::WindowPlan VulkanGSRenderer::validateWindowLayout(
     std::vector<uint32_t> row_tags(receipt.rows);
     receipt.layout_host_bytes += rows.capacity() * sizeof(int32_t) + row_tags.capacity() * sizeof(uint32_t) +
         partition.windows.capacity() * sizeof(TileWindow);
-    const size_t layout_budget = layout == WindowLayout::Streaming ? kMaxStreamingLayoutBytes : kMaxExtendedLayoutBytes;
+    const size_t layout_budget = layout == WindowLayout::Streaming
+        ? layoutBytes(receipt.rows, max_windows, receipt.tiles) : kMaxExtendedLayoutBytes;
     if (receipt.layout_host_bytes > layout_budget)
         return {"extended_host_layout_budget", {}};
     // Reject malformed later tiles before launching any deterministic backward work.
@@ -844,10 +845,11 @@ void VulkanGSRenderer::executePerSplatBackwardProbe(const VulkanGSRendererUnifor
         if ((permit_windows && (max_windows > windowLimit(layout) || scratch_budget == 0 ||
                                 scratch_budget > kMaxWindowScratchBytes)) || (extended_windows && !permit_windows))
             receipt.fallback = "invalid_window_limit";
-        if (!receipt.fallback && streaming)
+        if (!receipt.fallback && streaming) {
             receipt.fallback = streamingLayoutFallback(uniforms.image_width, uniforms.image_height,
                                                        receipt.rows, receipt.tiles);
-        else if (!receipt.fallback && extended_windows)
+            max_windows = std::min(max_windows, windowLimit(layout, receipt.tiles));
+        } else if (!receipt.fallback && extended_windows)
             receipt.fallback = extendedLayoutFallback(uniforms.image_width, uniforms.image_height, receipt.rows,
                                                       receipt.tiles, receipt.intersections);
         if (!receipt.fallback && permit_windows) {

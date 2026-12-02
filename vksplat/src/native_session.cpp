@@ -855,20 +855,24 @@ VkSplatSessionStatus settleOptimizer(VkSplatSession& session, const VkSplatMeasu
         case VKSPLAT_MEASURED_OPTIMIZER_EXTENDED_WINDOWED:
             mode = Mode::ExtendedWindowed;
             break;
-        case VKSPLAT_MEASURED_OPTIMIZER_STREAMING_WINDOWED: {
-            const auto& camera = trainer.get_train_image(input.train_slot).camera;
-            if (camera.w != DeterministicBackward::kExtendedWidth || camera.h != DeterministicBackward::kExtendedHeight)
-                return VKSPLAT_SESSION_INVALID_ARGUMENT;
-            if (training.buffers.num_splats > DeterministicBackward::kMaxRows)
-                return VKSPLAT_SESSION_CAPACITY_EXCEEDED;
+        case VKSPLAT_MEASURED_OPTIMIZER_STREAMING_WINDOWED:
             mode = Mode::StreamingWindowed;
             break;
-        }
     }
     const bool windowed = mode != Mode::Off;
-    const auto expected_tiles = general ? trainer.train_tile_count(input.train_slot) : 0;
-    if (general && windowed) {
-        const auto& camera = trainer.get_train_image(input.train_slot).camera;
+    const bool streaming = mode == Mode::StreamingWindowed;
+    const auto& camera = trainer.get_train_image(input.train_slot).camera;
+    size_t expected_tiles = 0;
+    if (streaming) {
+        if (camera.w <= 0 || camera.h <= 0)
+            return VKSPLAT_SESSION_INVALID_ARGUMENT;
+        expected_tiles = DeterministicBackward::streamingTileCount(camera.w, camera.h);
+        if (DeterministicBackward::streamingExtentFallback(training.buffers.num_splats, expected_tiles))
+            return VKSPLAT_SESSION_CAPACITY_EXCEEDED;
+    } else if (general) {
+        expected_tiles = trainer.train_tile_count(input.train_slot);
+    }
+    if (!streaming && general && windowed) {
         if (mode == Mode::ExtendedWindowed &&
             (camera.w != DeterministicBackward::kExtendedWidth || camera.h != DeterministicBackward::kExtendedHeight))
             return VKSPLAT_SESSION_INVALID_ARGUMENT;
@@ -916,7 +920,7 @@ VkSplatSessionStatus settleOptimizer(VkSplatSession& session, const VkSplatMeasu
             verify_groups();
         training.persplat_probe_mode_ = mode;
         training.persplat_probe_max_windows_ = windowed
-            ? DeterministicBackward::windowLimit(training.persplatProbeWindowLayout()) : 0;
+            ? DeterministicBackward::windowLimit(training.persplatProbeWindowLayout(), expected_tiles) : 0;
         training.persplat_probe_scratch_budget_ = windowed ? DeterministicBackward::kMaxWindowScratchBytes : 0;
         training.persplat_probe_allow_legacy_group_freeze_ = mode == Mode::Windowed;
 

@@ -405,11 +405,12 @@ typedef struct VkSplatMeasuredOptimizeReceiptV1 {
 /* Runs one explicit synchronous RGB optimization step on the latest measured
  * append. Steps start at 1 and advance only after success, with at most one
  * step per appended slot. Windowed modes require a completed deterministic
- * backward receipt. Extended and streaming modes use 960x720 and require no
- * legacy group freeze. Select concurrent or standard windowed mode for other
- * resolutions. Streaming mode supports up to 262144 live rows and
- * 2700 whole-tile windows in batches of at most 8, subject to device limits and
- * the fixed backward scratch budget. A capacity rejection returns
+ * backward receipt. Extended mode uses 960x720. Extended and streaming modes
+ * require no legacy group freeze. Streaming mode supports up to 262144 live
+ * rows and 16384 raster tiles subject to the signed 32-bit prefix extent.
+ * It caps whole-tile windows at the actual tile count and batches at most 8,
+ * subject to device limits and the fixed backward scratch budget.
+ * A capacity rejection returns
  * CAPACITY_EXCEEDED. A failure during native work quarantines the session and
  * leaves the output unchanged. */
 VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_optimize_measured_v1(

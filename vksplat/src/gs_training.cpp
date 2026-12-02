@@ -318,13 +318,17 @@ float VulkanGSTraining::train_step_sync(size_t train_idx, int step, bool measure
     const auto fences_before = probe ? PerfTimer::work_counters.fence_waits_total : 0;
     if (probe)
         persplat_probe_completed_ = false;
-    begin_step(train_idx, step);
+    size_t streaming_tiles = 0;
+    // Refuse the worst-case signed prefix extent before projection or any scan.
     if (layout == Layout::Streaming) {
-        const size_t tiles = static_cast<size_t>(uniforms.grid_width) * uniforms.grid_height;
-        if (const char* reason = DeterministicBackward::streamingLayoutFallback(
-                uniforms.image_width, uniforms.image_height, buffers.num_splats, tiles))
+        const auto& camera = trainer.get_train_image(train_idx).camera;
+        if (camera.w <= 0 || camera.h <= 0)
+            throw std::invalid_argument("invalid_streaming_grid");
+        streaming_tiles = DeterministicBackward::streamingTileCount(camera.w, camera.h);
+        if (const char* reason = DeterministicBackward::streamingExtentFallback(buffers.num_splats, streaming_tiles))
             throw std::invalid_argument(reason);
     }
+    begin_step(train_idx, step);
     const bool profile = trainer.get_ago_stage_profiling();
     {
         auto deviceGuard = DeviceGuard(&trainer);
@@ -345,7 +349,7 @@ float VulkanGSTraining::train_step_sync(size_t train_idx, int step, bool measure
             handleTrainingError(trainer, err, "executeCalculateIndexBufferOffset");
         }
         if (layout == Layout::Streaming)
-            trainer.checkStreamingRasterCapacity(buffers, static_cast<size_t>(uniforms.grid_width) * uniforms.grid_height);
+            trainer.checkStreamingRasterCapacity(buffers, streaming_tiles);
         if (profile) {
             trainer.resetAgoTimestamps(VulkanGSTrainer::kStageQ_TileStart, 8u);
             trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_TileStart, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);

@@ -5,6 +5,7 @@
 
 #include <cassert>
 #include <cstring>
+#include <cmath>
 
 int main() {
     using namespace DeterministicBackward;
@@ -112,6 +113,8 @@ int main() {
         const auto long_plan = partitionTiles(streaming_offsets, streaming_intersections,
                                               capacity, windowLimit(Layout::Streaming), Layout::Streaming);
         assert(!long_plan.fallback && long_plan.windows.size() == 60);
+        assert(long_plan.windows.capacity() == kExtendedTiles);
+        assert(windowLimit(Layout::Streaming, kExtendedTiles) == 2700);
         assert(long_plan.windows.back().first_tile + long_plan.windows.back().num_tiles == kExtendedTiles);
         assert(long_plan.windows.back().first_intersection +
                long_plan.windows.back().num_intersections == streaming_intersections);
@@ -123,7 +126,36 @@ int main() {
                       "tile_exceeds_window_limit") == 0);
     }
     assert(strcmp(streamingLayoutFallback(960, 720, kMaxRows + 1, kExtendedTiles), "row_cap") == 0);
-    assert(strcmp(streamingLayoutFallback(256, 192, 500, 192), "unsupported_extended_grid") == 0);
+    assert(!streamingLayoutFallback(640, 480, 50016, 1200));
+    assert(!streamingLayoutFallback(321, 193, 500, 273));
+    assert(strcmp(streamingLayoutFallback(321, 193, 500, 260), "invalid_streaming_grid") == 0);
+    assert(strcmp(streamingLayoutFallback(0, 193, 500, 0), "invalid_streaming_grid") == 0);
+    assert(strcmp(streamingLayoutFallback(SIZE_MAX, 16, 500, 1), "tile_cap") == 0);
+    assert(strcmp(streamingLayoutFallback(2049, 2048, 500, 16512), "tile_cap") == 0);
+    assert(!streamingLayoutFallback(2048, 2048, INT32_MAX / kMaxTiles, kMaxTiles));
+    assert(strcmp(streamingLayoutFallback(2048, 2048, INT32_MAX / kMaxTiles + 1, kMaxTiles),
+                  "intersection_extent_limit") == 0);
+
+    static_assert(layoutBytes(kMaxRows, 2700, 2700) == 1168116);
+    static_assert(layoutBytes(kMaxRows, kMaxTiles, kMaxTiles) == 1441796);
+    static_assert(layoutBytes(500, 273, 273) == 73000);
+    const auto odd_grid = partitionTiles({0, 2, 2, 4, 4}, 4, 2, kMaxTiles, WindowLayout::Streaming);
+    assert(!odd_grid.fallback && odd_grid.windows.size() == 2 && odd_grid.windows.capacity() == 4);
+    assert(odd_grid.windows.back().first_tile + odd_grid.windows.back().num_tiles == 4);
+    assert(strcmp(partitionTiles({0, 2, 2, 4, 4}, 4, 2, 1, WindowLayout::Streaming).fallback,
+                  "window_count_limit") == 0);
+    assert(strcmp(partitionTiles({0, 5}, 5, 4, kMaxTiles, WindowLayout::Streaming).fallback,
+                  "tile_exceeds_window_limit") == 0);
+    assert(!streamingRasterFallback(40960, 500, 4, 273, 65535, 1u << 27, 0, true));
+    assert(strcmp(streamingRasterFallback(500 * 273 + 1, 500, 4, 273, 65535, 1u << 27, 0, true),
+                  "invalid_intersection_count") == 0);
+
+    // Mirror both preserved shader key-width calculations across every admitted tile count.
+    for (size_t tiles = 1; tiles <= kMaxTiles; ++tiles) {
+        const auto depth_bits = std::min(static_cast<uint32_t>(31.99f - std::log2(static_cast<float>(tiles))), 23u);
+        assert(depth_bits >= 17 && depth_bits <= 23);
+        assert(tiles - 1 <= (UINT32_MAX >> depth_bits));
+    }
     assert(strcmp(streamingRasterFallback(SIZE_MAX, 50016, 4, kExtendedTiles, 65535, 1u << 27, 0, true),
                   "invalid_intersection_count") == 0);
     assert(strcmp(streamingRasterFallback(600000, 50016, 4, kExtendedTiles, 2343, 1u << 27, 0, true),

@@ -4679,8 +4679,8 @@ PYBIND11_MODULE(vksplat, m) {
              py::arg("expected_intersections"), py::arg("expected_tiles"),
              py::arg("expected_map_generation"), py::arg("reverse"))
         .def("set_persplat_backward_probe", &VkSplat::set_persplat_backward_probe,
-             "L0 only: opt in to ordered PerSplat. windowed_streaming requires the 960x720 grid, "
-             "defaults to 2,700 whole-tile windows, and rejects unavailable ordered work.",
+             "L0 only: opt in to ordered PerSplat. windowed_streaming uses up to one window per raster tile "
+             "(up to 16,384 tiles, subject to capacity), and rejects unavailable ordered work.",
              py::arg("mode"), py::arg("max_windows") = py::none(),
              py::arg("scratch_budget_bytes") = DeterministicBackward::kMaxWindowScratchBytes,
              py::kw_only(), py::arg("allow_legacy_group_freeze") = false)

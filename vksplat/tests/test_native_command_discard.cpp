@@ -263,6 +263,41 @@ int testStrictOrderedFallback() {
     return 0;
 }
 
+int testStreamingPrefixExtentRefusedBeforeDeviceWork() {
+    VulkanGSTraining owner{};
+    owner.persplat_probe_mode_ = VulkanGSTraining::PerSplatProbeMode::StreamingWindowed;
+    const float pose[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const uint8_t unused_pixel = 0;
+    owner.trainer.async_frame_upload = false;
+    CHECK(owner.trainer.append_train_image_from_memory("mock", &unused_pixel, 0, 0, 1, 1, 0, 0, pose) == 0);
+    auto& camera = owner.trainer.get_train_image(0).camera;
+    camera.w = 2048;
+    camera.h = 2048;
+    owner.buffers.num_splats = INT32_MAX / DeterministicBackward::kMaxTiles + 1;
+    const unsigned before_submits = submits;
+    const unsigned before_discards = discards;
+    const unsigned before_allocations = failed_allocations;
+    const auto before_forward = PerfTimer::work_counters.forward_passes;
+    try {
+        owner.train_step_sync(0, 1, true);
+        CHECK(false && "Streaming work must reject an unsafe prefix extent");
+    } catch (const std::invalid_argument& error) {
+        CHECK(std::string_view(error.what()) == "intersection_extent_limit");
+    }
+    camera.w = INT32_MAX;
+    owner.buffers.num_splats = 1;
+    try {
+        owner.train_step_sync(0, 1, true);
+        CHECK(false && "Streaming work must reject an oversized raster");
+    } catch (const std::invalid_argument& error) {
+        CHECK(std::string_view(error.what()) == "tile_cap");
+    }
+    CHECK(PerfTimer::work_counters.forward_passes == before_forward);
+    CHECK(submits == before_submits && discards == before_discards && failed_allocations == before_allocations);
+    CHECK(!owner.trainer.isCommandBatchInProgress());
+    return 0;
+}
+
 int testGroupTailChecksReadbackWithoutChangingLegacyMode() {
     TestPipeline<VulkanGSTrainer> trainer(false);
     trainer.useMockDevice();
@@ -430,6 +465,7 @@ int main() {
     CHECK(barriers_before_copy == 2);
     CHECK(testStrictTrainingFaults() == 0);
     CHECK(testStrictOrderedFallback() == 0);
+    CHECK(testStreamingPrefixExtentRefusedBeforeDeviceWork() == 0);
     CHECK(testGroupTailChecksReadbackWithoutChangingLegacyMode() == 0);
     CHECK(testGroupTailRetiresCommandBatchAfterFenceFault(fail_fence_wait, "Failed to wait for batch fence") == 0);
     return testGroupTailRetiresCommandBatchAfterFenceFault(fail_fence_reset, "Failed to reset fence");
