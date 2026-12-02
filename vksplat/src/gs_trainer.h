@@ -751,6 +751,48 @@ public:
         size_t protected_prefix_count = 0u
     );
 
+    struct GaussianRows {
+        const uint64_t* uids;
+        const float* xyz;
+        const float* sh;
+        const float* rotation;
+        const float* scale;
+        const float* opacity;
+        const int32_t* groups;
+        size_t count;
+    };
+    struct CheckedGeometryRows {
+        const uint64_t* uids;
+        const int32_t* groups;
+        const uint32_t* states;
+        const uint32_t* masks;
+        const float* xyz;
+        const float* rotation;
+        size_t count;
+        uint64_t optimizer_cursor;
+    };
+    struct GeometryPermission {
+        int32_t group_id;
+        uint32_t group_state;
+        uint32_t splat_state;
+        uint32_t param_mask;
+        float depth_anchor_weight;
+        float plane_anchor_weight;
+    };
+    std::vector<GeometryPermission> read_checked_geometry_permissions(
+        const VulkanGSPipelineBuffers& buffers, const uint64_t* uids, size_t count);
+    enum class TransactionFault { Disabled, BeforeSubmit, AfterFence, BeforePublication, Unconfirmed };
+    // `before_publish` runs with all buffers checked and the live revision still installed.
+    // It may commit paired host state or throw to discard the shadow, but must not call the trainer.
+    void apply_gaussian_transaction(VulkanGSPipelineBuffers& buffers, uint64_t generation,
+                                    const uint64_t* retract_uids, size_t n_retract,
+                                    const GaussianRows& updates, const GaussianRows& inserts,
+                                    const uint64_t* tentative_uids, size_t n_tentative,
+                                    const uint64_t* verified_uids, size_t n_verified,
+                                    const std::function<void(uint64_t, size_t)>& before_publish,
+                                    TransactionFault fault,
+                                    const CheckedGeometryRows* geometry = nullptr);
+
     struct AppearanceInitResult {
         std::vector<float> sh_coeffs;   // (N * 16 * 3)
         std::vector<float> rgb_init;    // (N * 3)

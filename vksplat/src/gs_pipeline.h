@@ -4,6 +4,7 @@
 #include <vector>
 #include <string>
 #include <map>
+#include <memory>
 #include <algorithm>  // std::sort
 #include <atomic>
 #include <cstring>  // memcpy
@@ -24,8 +25,54 @@ union Uniform32_t {
 
 
 class VulkanGSPipeline {
+    struct ShadowResources {
+        struct Slot {
+            _VulkanBuffer buffer;
+            bool published = false;
+        };
+        std::vector<Slot> slots;
+        _VulkanBuffer staging;
+        VkCommandBuffer command = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+    };
+
 public:
     using DeviceBuffer = _VulkanBuffer;
+
+    // The caller exclusively owns this pipeline and its queue for the lease's lifetime.
+    class ShadowTransfer {
+    public:
+        ShadowTransfer(const ShadowTransfer&) = delete;
+        ShadowTransfer& operator=(const ShadowTransfer&) = delete;
+        ~ShadowTransfer() noexcept;
+
+        size_t allocate_device(size_t bytes, size_t reserved_bytes = 0);
+        // Store the slot rather than its reference across further allocations.
+        const DeviceBuffer& device_buffer(size_t slot) const;
+        VkBuffer upload_staging(const void* data, size_t bytes);
+        VkBuffer allocate_readback(size_t bytes);
+        void read_staging(void* data, size_t bytes);
+        VkCommandBuffer command_buffer() const;
+        [[nodiscard]] VkResult submit_and_wait(bool inject_unconfirmed = false);
+        bool submission_unconfirmed() const noexcept;
+        // Validate all unique slots before publishing any of them.
+        bool can_publish(size_t slot) const noexcept;
+        bool publish(size_t slot, DeviceBuffer& live) noexcept;
+
+    private:
+        friend class VulkanGSPipeline;
+        enum class State { Recording, Unsubmitted, Unconfirmed, Complete };
+        explicit ShadowTransfer(VulkanGSPipeline& pipeline);
+        void require_recording() const;
+        VulkanGSPipeline& pipeline_;
+        std::unique_ptr<ShadowResources> resources_;
+        State state_ = State::Recording;
+    };
+
+    std::unique_ptr<ShadowTransfer> begin_shadow_transfer();
+    bool native_transaction_quarantined() const noexcept { return pending_shadow_ != nullptr; }
+    void require_live_device() const;
+    uint64_t settled_optimizer_cursor() const;
 
     VulkanGSPipeline();
     ~VulkanGSPipeline();
@@ -71,7 +118,10 @@ public:
 
     void beginCommandBatch();
     void endCommandBatch(bool use_fence = true);
-    void waitIdle() { if (device != VK_NULL_HANDLE) vkDeviceWaitIdle(device); }
+    void waitIdle() {
+        require_live_device();
+        if (device != VK_NULL_HANDLE) vkDeviceWaitIdle(device);
+    }
     bool isCommandBatchInProgress() const {
         return commandBatchInProgress;
     }
@@ -172,6 +222,17 @@ public:
         sync_fence_wait_ns_.store(0u, std::memory_order_relaxed);
         sync_queue_submits_.store(0u, std::memory_order_relaxed);
     }
+
+protected:
+
+    void drain_shadow_for_cleanup();
+
+private:
+    bool shadow_active_ = false;
+    std::unique_ptr<ShadowResources> pending_shadow_;
+    void release_shadow_resources(ShadowResources& resources) noexcept;
+    void allocate_shadow_buffer(DeviceBuffer& buffer, size_t bytes, VkBufferUsageFlags usage,
+                                VkMemoryPropertyFlags properties);
 
 protected:
 
@@ -367,10 +428,14 @@ protected:
     void createHostReadbackBuffer(size_t size_bytes, VkBuffer& buffer, VkDeviceMemory& memory, void*& mapped_ptr);
     void destroyHostReadbackBuffer(VkBuffer& buffer, VkDeviceMemory& memory);
     void fullBarrier();
+    void record_optimizer_dispatch() noexcept { batch_has_optimizer_dispatch_ = true; }
 
     void _displayImage(Buffer<float>& pixels, int width, bool reverse_alpha);
 
 private:
+    uint64_t optimizer_cursor_ = 0;
+    bool optimizer_cursor_valid_ = true;
+    bool batch_has_optimizer_dispatch_ = false;
     std::atomic<uint64_t> sync_host_guard_calls_{0};
     std::atomic<uint64_t> sync_end_command_batch_calls_{0};
     std::atomic<uint64_t> sync_fence_wait_calls_{0};
@@ -389,6 +454,7 @@ public:
     DeviceGuard(VulkanGSPipeline* pipeline, const char* debugInfo1 = nullptr, const int debugInfo2 = -1) {
         // printf("DeviceGuard constructor\n");
         this->pipeline = pipeline;
+        pipeline->require_live_device();
         cbip = pipeline->isCommandBatchInProgress();
         if (!cbip) {
             pipeline->beginCommandBatch();
@@ -425,6 +491,7 @@ public:
         // printf("HostGuard constructor\n");
         this->pipeline = pipeline;
         pipeline->recordHostGuardCall();
+        pipeline->require_live_device();
         cbip = pipeline->isCommandBatchInProgress();
         if (cbip) {
             pipeline->endCommandBatch();

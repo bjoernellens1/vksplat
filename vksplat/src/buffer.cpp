@@ -1,6 +1,7 @@
 #include "gs_renderer.h"
 #include "perf_timer.h"
 
+#include <algorithm>
 
 size_t VulkanGSPipelineBuffers::getTotalAllocSize() {
     size_t total = 0;
@@ -61,6 +62,252 @@ uint32_t findMemoryType(VkPhysicalDevice physical_device, uint32_t type_filter, 
     }
     
     return UINT32_MAX;
+}
+
+static void check_shadow_result(VkResult result, const char* operation) {
+    if (result != VK_SUCCESS)
+        throw std::runtime_error(std::string(operation) + " failed with VkResult " + std::to_string(result));
+}
+
+VulkanGSPipeline::ShadowTransfer::ShadowTransfer(VulkanGSPipeline& pipeline)
+    : pipeline_(pipeline), resources_(std::make_unique<ShadowResources>()) {}
+
+VulkanGSPipeline::ShadowTransfer::~ShadowTransfer() noexcept {
+    if (submission_unconfirmed())
+        pipeline_.pending_shadow_ = std::move(resources_);
+    else
+        pipeline_.release_shadow_resources(*resources_);
+    pipeline_.shadow_active_ = false;
+}
+
+void VulkanGSPipeline::ShadowTransfer::require_recording() const {
+    if (state_ != State::Recording)
+        throw std::logic_error("Shadow transfer is no longer recording");
+}
+
+std::unique_ptr<VulkanGSPipeline::ShadowTransfer> VulkanGSPipeline::begin_shadow_transfer() {
+    require_live_device();
+    if (device == VK_NULL_HANDLE || commandBatchInProgress)
+        throw std::logic_error("Shadow transfer requires exclusive access to an initialized pipeline");
+    auto transfer = std::unique_ptr<ShadowTransfer>(new ShadowTransfer(*this));
+    shadow_active_ = true;
+    auto& resources = *transfer->resources_;
+    VkCommandBufferAllocateInfo alloc{};
+    alloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    alloc.commandPool = command_pool;
+    alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    alloc.commandBufferCount = 1;
+    VkCommandBuffer command = VK_NULL_HANDLE;
+    check_shadow_result(vkAllocateCommandBuffers(device, &alloc, &command),
+                        "Allocate shadow command buffer");
+    resources.command = command;
+    VkFenceCreateInfo fence_info{};
+    fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence fence_handle = VK_NULL_HANDLE;
+    check_shadow_result(vkCreateFence(device, &fence_info, nullptr, &fence_handle),
+                        "Create shadow fence");
+    resources.fence = fence_handle;
+    VkCommandBufferBeginInfo begin{};
+    begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    check_shadow_result(vkBeginCommandBuffer(resources.command, &begin), "Begin shadow commands");
+
+    VkMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(resources.command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+    return transfer;
+}
+
+void VulkanGSPipeline::allocate_shadow_buffer(
+    DeviceBuffer& buffer, size_t bytes, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties
+) {
+    VkBufferCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    info.size = bytes;
+    info.usage = usage;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer handle = VK_NULL_HANDLE;
+    check_shadow_result(vkCreateBuffer(device, &info, nullptr, &handle), "Create shadow buffer");
+    buffer.buffer = handle;
+    VkMemoryRequirements requirements;
+    vkGetBufferMemoryRequirements(device, buffer.buffer, &requirements);
+    VkMemoryAllocateInfo memory{};
+    memory.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    memory.allocationSize = requirements.size;
+    memory.memoryTypeIndex = findMemoryType(physical_device, requirements.memoryTypeBits, properties);
+    if (memory.memoryTypeIndex == UINT32_MAX)
+        throw std::runtime_error("No memory type for shadow buffer");
+    VkDeviceMemory memory_handle = VK_NULL_HANDLE;
+    check_shadow_result(vkAllocateMemory(device, &memory, nullptr, &memory_handle), "Allocate shadow memory");
+    buffer.memory = memory_handle;
+    check_shadow_result(vkBindBufferMemory(device, buffer.buffer, buffer.memory, 0), "Bind shadow memory");
+    buffer.size = bytes;
+    buffer.allocSize = bytes;
+}
+
+size_t VulkanGSPipeline::ShadowTransfer::allocate_device(size_t bytes, size_t reserved_bytes) {
+    require_recording();
+    // Vulkan requires a valid nonempty descriptor even for a logical zero-row buffer.
+    const size_t alloc_bytes = std::max({bytes, reserved_bytes, size_t(16)});
+    try {
+        auto& buffer = resources_->slots.emplace_back().buffer;
+        pipeline_.allocate_shadow_buffer(buffer, alloc_bytes,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        buffer.size = bytes;
+    } catch (...) {
+        state_ = State::Unsubmitted;
+        throw;
+    }
+    pipeline_.current_vram += alloc_bytes;
+    pipeline_.peak_vram = std::max(pipeline_.peak_vram, pipeline_.current_vram);
+    return resources_->slots.size() - 1;
+}
+
+const VulkanGSPipeline::DeviceBuffer& VulkanGSPipeline::ShadowTransfer::device_buffer(size_t slot) const {
+    return resources_->slots.at(slot).buffer;
+}
+
+VkBuffer VulkanGSPipeline::ShadowTransfer::upload_staging(const void* data, size_t bytes) {
+    require_recording();
+    auto& buffer = resources_->staging;
+    if (data == nullptr || bytes == 0 || buffer.buffer != VK_NULL_HANDLE)
+        throw std::invalid_argument("Shadow transfer accepts one nonempty staging upload");
+    void* mapped = nullptr;
+    try {
+        pipeline_.allocate_shadow_buffer(buffer, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        check_shadow_result(vkMapMemory(pipeline_.device, buffer.memory, 0, bytes, 0, &mapped),
+                            "Map shadow staging memory");
+    } catch (...) {
+        state_ = State::Unsubmitted;
+        throw;
+    }
+    std::memcpy(mapped, data, bytes);
+    vkUnmapMemory(pipeline_.device, buffer.memory);
+    return buffer.buffer;
+}
+
+VkBuffer VulkanGSPipeline::ShadowTransfer::allocate_readback(size_t bytes) {
+    require_recording();
+    auto& buffer = resources_->staging;
+    if (bytes == 0 || buffer.buffer != VK_NULL_HANDLE)
+        throw std::invalid_argument("Shadow transfer requires one nonempty readback buffer");
+    pipeline_.allocate_shadow_buffer(buffer, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    return buffer.buffer;
+}
+
+void VulkanGSPipeline::ShadowTransfer::read_staging(void* data, size_t bytes) {
+    auto& buffer = resources_->staging;
+    if (state_ != State::Complete || !data || bytes != buffer.size)
+        throw std::logic_error("Shadow readback requires a settled transfer of the requested size");
+    void* mapped = nullptr;
+    check_shadow_result(vkMapMemory(pipeline_.device, buffer.memory, 0, bytes, 0, &mapped),
+                        "Map shadow readback");
+    std::memcpy(data, mapped, bytes);
+    vkUnmapMemory(pipeline_.device, buffer.memory);
+}
+
+VkCommandBuffer VulkanGSPipeline::ShadowTransfer::command_buffer() const {
+    require_recording();
+    return resources_->command;
+}
+
+VkResult VulkanGSPipeline::ShadowTransfer::submit_and_wait(bool inject_unconfirmed) {
+    require_recording();
+    const auto command = resources_->command;
+    VkMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                         0, 1, &barrier, 0, nullptr, 0, nullptr);
+    state_ = State::Unsubmitted;
+    VkResult result = vkEndCommandBuffer(command);
+    if (result != VK_SUCCESS)
+        return result;
+    VkSubmitInfo submit{};
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &command;
+    state_ = State::Unconfirmed;
+    result = vkQueueSubmit(pipeline_.command_queue, 1, &submit, resources_->fence);
+    if (result != VK_SUCCESS)
+        return result;
+    if (inject_unconfirmed)
+        return VK_TIMEOUT;
+    ++PerfTimer::work_counters.fence_waits_total;
+    // An unconfirmed transfer owns both its staging and destination buffers until device teardown.
+    constexpr uint64_t timeout_ns = 5'000'000'000ULL;
+    result = vkWaitForFences(pipeline_.device, 1, &resources_->fence, VK_TRUE, timeout_ns);
+    if (result == VK_SUCCESS)
+        state_ = State::Complete;
+    return result;
+}
+
+bool VulkanGSPipeline::ShadowTransfer::submission_unconfirmed() const noexcept {
+    return state_ == State::Unconfirmed;
+}
+
+bool VulkanGSPipeline::ShadowTransfer::can_publish(size_t slot) const noexcept {
+    return state_ == State::Complete && slot < resources_->slots.size()
+        && !resources_->slots[slot].published && resources_->slots[slot].buffer.buffer != VK_NULL_HANDLE;
+}
+
+bool VulkanGSPipeline::ShadowTransfer::publish(size_t slot, DeviceBuffer& live) noexcept {
+    if (!can_publish(slot))
+        return false;
+    auto& target = resources_->slots[slot];
+    std::swap(target.buffer.buffer, live.buffer);
+    std::swap(target.buffer.memory, live.memory);
+    std::swap(target.buffer.allocSize, live.allocSize);
+    std::swap(target.buffer.size, live.size);
+    target.published = true;
+    return true;
+}
+
+void VulkanGSPipeline::release_shadow_resources(ShadowResources& resources) noexcept {
+    if (resources.command != VK_NULL_HANDLE)
+        vkFreeCommandBuffers(device, command_pool, 1, &resources.command);
+    if (resources.fence != VK_NULL_HANDLE)
+        vkDestroyFence(device, resources.fence, nullptr);
+    auto release_buffer = [&](const DeviceBuffer& buffer) {
+        if (buffer.buffer != VK_NULL_HANDLE)
+            vkDestroyBuffer(device, buffer.buffer, nullptr);
+        if (buffer.memory != VK_NULL_HANDLE)
+            vkFreeMemory(device, buffer.memory, nullptr);
+    };
+    release_buffer(resources.staging);
+    for (const auto& slot : resources.slots) {
+        release_buffer(slot.buffer);
+        current_vram -= slot.buffer.allocSize;
+    }
+}
+
+void VulkanGSPipeline::drain_shadow_for_cleanup() {
+    if (shadow_active_)
+        throw std::logic_error("Release the shadow transfer lease before pipeline cleanup");
+    if (!pending_shadow_)
+        return;
+    const VkResult result = vkDeviceWaitIdle(device);
+    // Device loss permits destroying resources even though their contents cannot be used.
+    if (result != VK_ERROR_DEVICE_LOST)
+        check_shadow_result(result, "Drain shadow transfer");
+    release_shadow_resources(*pending_shadow_);
+    pending_shadow_.reset();
+}
+
+void VulkanGSPipeline::require_live_device() const {
+    if (pending_shadow_)
+        throw std::logic_error("Native Gaussian device is quarantined; rebuild from the last verified checkpoint");
+    if (shadow_active_)
+        throw std::logic_error("Live Vulkan access during a Gaussian transaction is unsupported");
 }
 
 

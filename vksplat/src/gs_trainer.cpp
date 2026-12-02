@@ -1,5 +1,7 @@
 #include "gs_trainer.h"
 
+#include <cstddef>
+
 #include "knn.h"
 
 #define GLM_ENABLE_EXPERIMENTAL
@@ -94,6 +96,7 @@ VulkanGSTrainer::~VulkanGSTrainer() {
 }
 
 void VulkanGSTrainer::cleanup() {
+    drain_shadow_for_cleanup();
     // Safely drain and destroy NonBlockingGpuExecutor command buffers and fences before device teardown.
     ago_gpu_executor_.shutdown();
     ago_ram_snapshots_.clear();
@@ -2688,6 +2691,7 @@ VulkanGSTrainer::AgoWorkloadFunnel VulkanGSTrainer::compute_ago_workload_funnel(
 vksplat::ago::SubmitResult VulkanGSTrainer::ago_gpu_submit_action(
     const vksplat::ago::AGOAction& action
 ) {
+    require_live_device();
     return ago_gpu_executor_.try_submit(action);
 }
 
@@ -3187,6 +3191,7 @@ void VulkanGSTrainer::executeFusedProjectionBackwardOptimizerStep(
             nullptr
         );
     }
+    record_optimizer_dispatch();
 
     if (selective_active && anchored_xyz_snapshot_valid && num_anchored_splats <= num_splats) {
         bufferMemoryBarrier({
@@ -5533,6 +5538,7 @@ void VulkanGSTrainer::reanchor_splats_sparse(
     const uint32_t* states,
     size_t count
 ) {
+    require_live_device();
     if (count == 0 || buffers.num_splats == 0)
         return;
     bumpMapGeneration();
@@ -5635,6 +5641,7 @@ VulkanGSTrainer::ReanchorByUidReceipt VulkanGSTrainer::reanchor_splats_by_uid(
     const uint32_t* states,
     size_t count
 ) {
+    require_live_device();
     ReanchorByUidReceipt rc;
     rc.proposed = count;
     rc.map_generation = map_generation_;
@@ -6504,6 +6511,467 @@ VulkanGSTrainer::RemoveUidsResult VulkanGSTrainer::remove_uids(
     result.surviving_count = buffers.num_splats;
     result.new_map_generation = map_generation_;
     return result;
+}
+
+std::vector<VulkanGSTrainer::GeometryPermission> VulkanGSTrainer::read_checked_geometry_permissions(
+    const VulkanGSPipelineBuffers& buffers, const uint64_t* uids, size_t count
+) {
+    settled_optimizer_cursor();
+    const size_t n = buffers.num_splats;
+    if (!uids || !count || count > n || splat_uids.size() != n || splat_group_ids.size() != n)
+        throw std::invalid_argument("Geometry permission read requires complete live UID and group tables");
+    if (per_gaussian_param_mask_count_ != n)
+        throw std::invalid_argument("Geometry permission read requires concrete resident parameter masks");
+
+    std::unordered_map<uint64_t, size_t> targets;
+    targets.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        if (!uids[i] || !targets.emplace(uids[i], i).second)
+            throw std::invalid_argument("Geometry permission UIDs must be unique and nonzero");
+    }
+    std::vector<size_t> rows(count, SIZE_MAX);
+    for (size_t row = 0; row < n; ++row) {
+        const auto requested = targets.find(splat_uids[row]);
+        if (requested == targets.end())
+            continue;
+        auto& dst = rows[requested->second];
+        if (dst != SIZE_MAX)
+            throw std::logic_error("Duplicate live geometry permission UID");
+        dst = row;
+    }
+    for (const size_t row : rows) {
+        if (row == SIZE_MAX || splat_group_ids[row] < 0)
+            throw std::invalid_argument("Geometry permission UID must identify a resident grouped row");
+    }
+
+    std::vector<GeometryPermission> permissions(count);
+    auto transfer = begin_shadow_transfer();
+    const auto command = transfer->command_buffer();
+    const size_t bytes = count * sizeof(GeometryPermission);
+    const auto staging = transfer->allocate_readback(bytes);
+    const auto copy_word = [&](const DeviceBuffer& src, size_t word, size_t byte_offset) {
+        if (src.buffer == VK_NULL_HANDLE || word >= src.size / sizeof(uint32_t))
+            throw std::invalid_argument("Geometry permission buffer does not cover the requested UID");
+        const VkBufferCopy copy{word * sizeof(uint32_t), byte_offset, sizeof(uint32_t)};
+        vkCmdCopyBuffer(command, src.buffer, staging, 1, &copy);
+    };
+    for (size_t i = 0; i < count; ++i) {
+        const size_t row = rows[i];
+        const size_t offset = i * sizeof(GeometryPermission);
+        copy_word(buffers.group_ids.deviceBuffer, row, offset + offsetof(GeometryPermission, group_id));
+        copy_word(buffers.group_state.deviceBuffer, static_cast<size_t>(splat_group_ids[row]),
+                  offset + offsetof(GeometryPermission, group_state));
+        copy_word(buffers.splat_state.deviceBuffer, row, offset + offsetof(GeometryPermission, splat_state));
+        copy_word(per_gaussian_param_masks_buf_.deviceBuffer, row, offset + offsetof(GeometryPermission, param_mask));
+        if (row < buffers.splat_anchor.deviceSize() / 8) {
+            copy_word(buffers.splat_anchor.deviceBuffer, 8 * row + 3,
+                      offset + offsetof(GeometryPermission, depth_anchor_weight));
+            copy_word(buffers.splat_anchor.deviceBuffer, 8 * row + 7,
+                      offset + offsetof(GeometryPermission, plane_anchor_weight));
+        }
+    }
+    const VkResult result = transfer->submit_and_wait();
+    if (result != VK_SUCCESS) {
+        if (transfer->submission_unconfirmed())
+            throw std::runtime_error("Geometry permission readback unconfirmed; device quarantined");
+        throw std::runtime_error("Geometry permission readback command recording failed");
+    }
+    transfer->read_staging(permissions.data(), bytes);
+    for (size_t i = 0; i < count; ++i) {
+        if (permissions[i].group_id != splat_group_ids[rows[i]])
+            throw std::logic_error("Resident geometry permission group disagrees with live UID membership");
+        if (rows[i] >= buffers.splat_anchor.deviceSize() / 8) {
+            permissions[i].depth_anchor_weight = 0.0f;
+            permissions[i].plane_anchor_weight = 0.0f;
+        }
+    }
+    return permissions;
+}
+
+void VulkanGSTrainer::apply_gaussian_transaction(
+    VulkanGSPipelineBuffers& buffers, uint64_t generation,
+    const uint64_t* retract_uids, size_t n_retract,
+    const GaussianRows& updates, const GaussianRows& inserts,
+    const uint64_t* tentative_uids, size_t n_tentative,
+    const uint64_t* verified_uids, size_t n_verified,
+    const std::function<void(uint64_t, size_t)>& before_publish,
+    TransactionFault fault,
+    const CheckedGeometryRows* geometry
+) {
+    require_live_device();
+    if (generation != map_generation_)
+        throw std::invalid_argument("Stale native map generation");
+    const size_t old_n = buffers.num_splats;
+    const bool changes_rows = n_retract || updates.count || inserts.count;
+    if (!geometry && !changes_rows && !n_tentative && !n_verified) {
+        before_publish(generation, old_n);
+        return;
+    }
+    if (device == VK_NULL_HANDLE)
+        throw std::logic_error("Native Gaussian transaction requires an initialized pipeline");
+    if (num_anchored_splats || ago_gpu_evicted_ || gateActive())
+        throw std::logic_error("Native Gaussian transaction requires a resident map without an anchored snapshot or active gate");
+    if (changes_rows && (has_per_gaussian_param_masks() || use_active_index_dispatch_ || use_ago_indirect_dispatch_))
+        throw std::invalid_argument("Full-row transaction does not support a map with row-indexed permissions or dispatch");
+    if (geometry && (changes_rows || n_tentative || n_verified || !geometry->count || !generation))
+        throw std::invalid_argument("Checked geometry requires an explicit, nonempty geometry-only transaction");
+    if (splat_uids.size() != old_n)
+        throw std::logic_error("Native Gaussian transaction requires complete live UIDs");
+    constexpr size_t max_shader_rows = UINT32_MAX / 48;
+    if (n_retract > old_n)
+        throw std::invalid_argument("Too many native Gaussian retractions");
+    const size_t n_survivors = old_n - n_retract;
+    if (n_survivors > max_shader_rows || updates.count > n_survivors ||
+        inserts.count > max_shader_rows - n_survivors || generation == UINT64_MAX ||
+        (geometry && geometry->count > old_n))
+        throw std::invalid_argument("Invalid native Gaussian transaction size");
+
+    std::unordered_map<uint64_t, size_t> live_rows;
+    live_rows.reserve(old_n);
+    for (size_t row = 0; row < old_n; ++row) {
+        if (splat_uids[row] == 0 || !live_rows.emplace(splat_uids[row], row).second)
+            throw std::logic_error("Live native UIDs must be unique and nonzero");
+    }
+    constexpr size_t missing = SIZE_MAX;
+    std::vector<bool> removed(old_n, false);
+    std::vector<size_t> updated(old_n, missing);
+    const auto lookup = [&](uint64_t uid) {
+        auto it = live_rows.find(uid);
+        if (it == live_rows.end())
+            throw std::invalid_argument("Native edit UID is not live");
+        return it->second;
+    };
+    for (size_t i = 0; i < n_retract; ++i) {
+        const size_t row = lookup(retract_uids[i]);
+        if (removed[row])
+            throw std::invalid_argument("Duplicate native retraction UID");
+        removed[row] = true;
+    }
+    for (size_t i = 0; i < updates.count; ++i) {
+        const size_t row = lookup(updates.uids[i]);
+        if (removed[row] || updated[row] != missing)
+            throw std::invalid_argument("Duplicate native edit UID");
+        updated[row] = i;
+    }
+    if (geometry) {
+        if (geometry->optimizer_cursor != settled_optimizer_cursor())
+            throw std::invalid_argument("Stale optimizer cursor for checked geometry");
+        if (use_ago_indirect_dispatch_)
+            throw std::invalid_argument("Checked geometry requires settled non-indirect dispatch");
+        const auto permissions = read_checked_geometry_permissions(buffers, geometry->uids, geometry->count);
+        // PREDICTED_UNOBSERVED may carry representation bits only. Legacy or observed rows,
+        // frozen-invisible flags, protected groups and physical anchors cannot be reanchored.
+        constexpr uint32_t representation_bits = 0x00030000u;
+        constexpr uint32_t known_param_bits = 63u;
+        constexpr uint32_t geometry_writes = 1u | 4u; // PG_MASK_POS | PG_MASK_ROT
+        for (size_t i = 0; i < geometry->count; ++i) {
+            const auto& permission = permissions[i];
+            if (permission.group_id != geometry->groups[i] || permission.group_state > 1u ||
+                permission.splat_state != geometry->states[i] || (permission.splat_state & ~representation_bits) ||
+                permission.param_mask != geometry->masks[i] || (permission.param_mask & ~known_param_bits) ||
+                (permission.param_mask & geometry_writes) != geometry_writes ||
+                permission.depth_anchor_weight != 0.0f || permission.plane_anchor_weight != 0.0f)
+                throw std::invalid_argument("Checked geometry UID is stale, observed or protected");
+            updated[lookup(geometry->uids[i])] = i;
+        }
+    }
+    // Native evidence states match utils.slang. The foreground owns physical admission.
+    constexpr uint32_t predicted_unobserved = 0u;
+    constexpr uint32_t metric_verified = 3u;
+    std::vector<bool> verify(old_n, false);
+    for (size_t i = 0; i < n_verified; ++i) {
+        const size_t row = lookup(verified_uids[i]);
+        if (removed[row] || updated[row] != missing || verify[row] ||
+            row >= splat_states.size() || splat_states[row] != predicted_unobserved)
+            throw std::invalid_argument("Verification requires a live untouched tentative UID");
+        verify[row] = true;
+    }
+    auto next_uid = next_splat_uid_;
+    std::unordered_set<uint64_t> input_uids;
+    for (size_t i = 0; i < inserts.count; ++i) {
+        const auto uid = inserts.uids[i];
+        if (uid < next_splat_uid_ || uid == UINT64_MAX || live_rows.count(uid) ||
+            !input_uids.insert(uid).second)
+            throw std::invalid_argument("New native UID must be fresh and unique");
+        next_uid = std::max(next_uid, uid + 1);
+    }
+
+    std::unordered_set<uint64_t> tentative;
+    for (size_t i = 0; i < n_tentative; ++i)
+        if (!input_uids.count(tentative_uids[i]) || !tentative.insert(tentative_uids[i]).second)
+            throw std::invalid_argument("Tentative UID must identify one insertion");
+
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(physical_device, &properties);
+    const size_t maximum_bytes = properties.limits.maxStorageBufferRange;
+    const size_t new_n = n_survivors + inserts.count;
+    const size_t sh_words = _CEIL_ROUND(new_n, SH_REORDER_SIZE) * 48;
+    if (sh_words > maximum_bytes / sizeof(float))
+        throw std::invalid_argument("Native Gaussian transaction exceeds the device storage buffer range");
+
+    std::vector<size_t> old_rows;
+    std::vector<uint64_t> uids;
+    std::vector<int32_t> groups, entities, cells;
+    std::vector<uint32_t> states;
+    std::vector<float> anchors;
+    std::vector<uint32_t> group_state(buffers.group_state.begin(), buffers.group_state.end());
+    old_rows.reserve(new_n);
+    uids.reserve(new_n);
+    groups.reserve(new_n);
+    states.reserve(new_n);
+    if (!splat_entity_ids.empty())
+        entities.reserve(new_n);
+    if (use_local_cell_credits_)
+        cells.reserve(new_n);
+    if (!splat_anchors_host.empty())
+        anchors.reserve(8 * new_n);
+
+    const auto get = [](const auto& values, size_t i, auto fallback) {
+        return i < values.size() ? values[i] : fallback;
+    };
+    const auto group_permission = [&](int32_t gid) {
+        return gid < 0 ? 0u : get(group_state, static_cast<size_t>(gid), 0u);
+    };
+    for (size_t src = 0; src < old_n; ++src) {
+        if (removed[src])
+            continue;
+        if (geometry) {
+            old_rows.push_back(src);
+            continue;
+        }
+        const auto edit = updated[src];
+        const int32_t old_group = get(splat_group_ids, src, int32_t(-1));
+        const int32_t group = edit == missing ? old_group : updates.groups[edit];
+        const uint32_t state = get(splat_states, src, uint32_t(UINT32_MAX));
+        if (edit != missing && (group_permission(old_group) != 0u || group_permission(group) != 0u ||
+                                (state != UINT32_MAX && state != 2u && state != metric_verified && state != 5u)))
+            throw std::invalid_argument("Native Gaussian update would bypass an existing permission");
+        if (verify[src] && group_permission(old_group) != 0u)
+            throw std::invalid_argument("Verification cannot override a group permission");
+        old_rows.push_back(src);
+        uids.push_back(splat_uids[src]);
+        groups.push_back(group);
+        states.push_back(verify[src] ? metric_verified : state);
+        if (!splat_entity_ids.empty())
+            entities.push_back(get(splat_entity_ids, src, int32_t(-1)));
+        if (use_local_cell_credits_)
+            cells.push_back(get(splat_cell_ids, src, int32_t(-1)));
+        if (!splat_anchors_host.empty())
+            for (size_t k = 0; k < 8; ++k)
+                anchors.push_back(get(splat_anchors_host, 8 * src + k, 0.0f));
+    }
+    for (size_t i = 0; i < inserts.count; ++i) {
+        const int32_t group = inserts.groups[i];
+        if (group_permission(group) != 0u)
+            throw std::invalid_argument("Native Gaussian insertion requests a non-active group permission");
+        old_rows.push_back(missing);
+        uids.push_back(inserts.uids[i]);
+        groups.push_back(group);
+        states.push_back(tentative.count(inserts.uids[i]) ? predicted_unobserved : UINT32_MAX);
+        if (!splat_entity_ids.empty())
+            entities.push_back(-1);
+        if (use_local_cell_credits_)
+            cells.push_back(-1);
+        if (!splat_anchors_host.empty())
+            anchors.insert(anchors.end(), 8, 0.0f);
+    }
+    const auto max_group = std::max_element(groups.begin(), groups.end());
+    const size_t required_groups = max_group == groups.end() || *max_group < 0 ? 1 : size_t(*max_group) + 1;
+    if (required_groups > maximum_bytes / sizeof(uint32_t))
+        throw std::invalid_argument("Native Gaussian group exceeds the device storage buffer range");
+    group_state.resize(std::max(group_state.size(), required_groups), 0u);
+
+    struct Destination {
+        DeviceBuffer& live;
+        size_t slot;
+        std::vector<VkBufferCopy> uploads;
+    };
+    auto transfer = begin_shadow_transfer();
+    const auto command = transfer->command_buffer();
+    std::vector<Destination> destinations;
+    std::vector<uint32_t> staging;
+    const auto add_copy = [](std::vector<VkBufferCopy>& copies, size_t src, size_t dst, size_t words) {
+        constexpr size_t word_bytes = sizeof(uint32_t);
+        const VkBufferCopy next{src * word_bytes, dst * word_bytes, words * word_bytes};
+        if (!copies.empty() &&
+            copies.back().srcOffset + copies.back().size == next.srcOffset &&
+            copies.back().dstOffset + copies.back().size == next.dstOffset)
+            copies.back().size += next.size;
+        else
+            copies.push_back(next);
+    };
+    const auto stage_copy = [&](Destination& dst, const void* data, size_t words, size_t offset) {
+        const size_t start = staging.size();
+        staging.resize(start + words);
+        std::memcpy(staging.data() + start, data, words * sizeof(uint32_t));
+        add_copy(dst.uploads, start, offset, words);
+    };
+    const auto target = [&](DeviceBuffer& live, size_t words) -> Destination& {
+        const size_t slot = transfer->allocate_device(words * sizeof(uint32_t), geometry ? live.allocSize : 0);
+        const auto& shadow = transfer->device_buffer(slot);
+        // Clear new Adam/telemetry/densification rows and the unused lanes of packed SH.
+        vkCmdFillBuffer(command, shadow.buffer, 0, shadow.allocSize, 0u);
+        VkBufferMemoryBarrier barrier{};
+        barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.buffer = shadow.buffer;
+        barrier.size = VK_WHOLE_SIZE;
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, nullptr, 1, &barrier, 0, nullptr);
+        return destinations.emplace_back(Destination{live, slot, {}});
+    };
+    const auto write_attributes = [&](DeviceBuffer& live, size_t width, bool packed_sh,
+                                      const auto& value, bool parameters) {
+        const size_t live_words = live.size / sizeof(uint32_t);
+        const size_t row_words = packed_sh ? sh_words : new_n * width;
+        auto& dst = target(live, geometry ? live_words : row_words);
+        const size_t bands = packed_sh ? 12 : 1;
+        const size_t chunk = width / bands;
+        const auto offset = [&](size_t row, size_t band) {
+            if (!packed_sh)
+                return width * row;
+            constexpr size_t block = SH_REORDER_SIZE;
+            return ((row / block * 12 + band) * block + row % block) * 4;
+        };
+        std::vector<VkBufferCopy> copies;
+        const auto row_block = packed_sh ? size_t(SH_REORDER_SIZE) : std::max(size_t(1), new_n);
+        for (size_t base = 0; base < new_n; base += row_block) {
+            for (size_t band = 0; band < bands; ++band) {
+                for (size_t row = base; row < std::min(base + row_block, new_n); ++row) {
+                    const size_t old = old_rows[row];
+                    const size_t edit = old == missing ? missing : updated[old];
+                    const size_t dest_offset = offset(row, band);
+                    if (old != missing && edit == missing) {
+                        const size_t source = offset(old, band);
+                        if (live.buffer != VK_NULL_HANDLE && (source + chunk) * sizeof(uint32_t) <= live.size)
+                            add_copy(copies, source, dest_offset, chunk);
+                        else if (parameters)
+                            throw std::logic_error("Incomplete live Gaussian parameter buffer");
+                    } else if (parameters) {
+                        const size_t row_in_edit = old == missing ? row - (new_n - inserts.count) : edit;
+                        value(old == missing ? inserts : updates, row_in_edit, band, [&](const float* data) {
+                            stage_copy(dst, data, chunk, dest_offset);
+                        });
+                    }
+                }
+            }
+        }
+        if (geometry && live_words > row_words)
+            add_copy(copies, row_words, row_words, live_words - row_words);
+        if (!copies.empty())
+            vkCmdCopyBuffer(command, live.buffer, transfer->device_buffer(dst.slot).buffer,
+                            static_cast<uint32_t>(copies.size()), copies.data());
+    };
+
+    if (geometry) {
+        const auto edit_geometry = [&](DeviceBuffer& parameter, DeviceBuffer& moments, size_t width, const float* values) {
+            if (parameter.buffer == VK_NULL_HANDLE || parameter.size < new_n * width * sizeof(float) ||
+                moments.buffer == VK_NULL_HANDLE || moments.size < 2 * new_n * width * sizeof(float))
+                throw std::logic_error("Checked geometry requires complete settled geometry and optimizer buffers");
+            write_attributes(parameter, width, false,
+                [&](const GaussianRows&, size_t i, size_t, const auto& write) { write(values + width * i); }, true);
+            write_attributes(moments, 2 * width, false, [](const auto&, size_t, size_t, const auto&) {}, false);
+        };
+        edit_geometry(buffers.xyz_ws.deviceBuffer, buffers.g_xyz_ws.deviceBuffer, 3, geometry->xyz);
+        edit_geometry(buffers.rotations.deviceBuffer, buffers.g_rotations.deviceBuffer, 4, geometry->rotation);
+    } else if (changes_rows) {
+        write_attributes(buffers.xyz_ws.deviceBuffer, 3, false,
+            [](const GaussianRows& rows, size_t i, size_t, const auto& write) { write(rows.xyz + 3 * i); }, true);
+        write_attributes(buffers.rotations.deviceBuffer, 4, false,
+            [](const GaussianRows& rows, size_t i, size_t, const auto& write) { write(rows.rotation + 4 * i); }, true);
+        write_attributes(buffers.scales_opacs.deviceBuffer, 4, false,
+            [](const GaussianRows& rows, size_t i, size_t, const auto& write) {
+                const float value[]{rows.scale[3 * i], rows.scale[3 * i + 1], rows.scale[3 * i + 2], rows.opacity[i]};
+                write(value);
+            }, true);
+        write_attributes(buffers.sh_coeffs.deviceBuffer, 48, true,
+            [](const GaussianRows& rows, size_t i, size_t band, const auto& write) { write(rows.sh + 48 * i + 4 * band); }, true);
+
+        const auto zero_changed = [&](DeviceBuffer& live, size_t width, bool packed_sh = false) {
+            write_attributes(live, width, packed_sh, [](const auto&, size_t, size_t, const auto&) {}, false);
+        };
+        zero_changed(buffers.g_xyz_ws.deviceBuffer, 6);
+        zero_changed(buffers.g_rotations.deviceBuffer, 8);
+        zero_changed(buffers.g_scales_opacs.deviceBuffer, 8);
+        zero_changed(buffers.g_sh_coeffs_1.deviceBuffer, 48, true);
+        zero_changed(buffers.g_sh_coeffs_2.deviceBuffer, 48, true);
+        zero_changed(buffers.default_grad.deviceBuffer, 2);
+        zero_changed(buffers.default_radii.deviceBuffer, 1);
+        if (ago_telemetry_enabled_ || ago_telemetry_buf_.deviceBuffer.buffer != VK_NULL_HANDLE)
+            zero_changed(ago_telemetry_buf_.deviceBuffer, 8);
+    }
+
+    const auto stage_vector = [&](DeviceBuffer& live, const auto& values) {
+        auto& dst = target(live, values.size());
+        if (!values.empty())
+            stage_copy(dst, values.data(), values.size(), 0);
+    };
+    if (!geometry)
+        stage_vector(buffers.splat_state.deviceBuffer, states);
+    if (changes_rows) {
+        stage_vector(buffers.group_ids.deviceBuffer, groups);
+        stage_vector(buffers.group_state.deviceBuffer, group_state);
+        if (use_local_cell_credits_)
+            stage_vector(buffers.splat_cell_ids.deviceBuffer, cells);
+        if (!splat_anchors_host.empty())
+            stage_vector(buffers.splat_anchor.deviceBuffer, anchors);
+    }
+
+    if (!staging.empty()) {
+        auto stage = transfer->upload_staging(staging.data(), staging.size() * sizeof(uint32_t));
+        for (const auto& dst : destinations) {
+            if (!dst.uploads.empty())
+                vkCmdCopyBuffer(command, stage, transfer->device_buffer(dst.slot).buffer,
+                                static_cast<uint32_t>(dst.uploads.size()), dst.uploads.data());
+        }
+    }
+    if (fault == TransactionFault::BeforeSubmit)
+        throw std::runtime_error("Injected Gaussian transaction failure before submission");
+    const VkResult result = transfer->submit_and_wait(fault == TransactionFault::Unconfirmed);
+    if (result != VK_SUCCESS) {
+        if (transfer->submission_unconfirmed())
+            throw std::runtime_error("Native Gaussian submission unconfirmed; device quarantined");
+        throw std::runtime_error("Native Gaussian shadow command recording failed");
+    }
+    if (fault == TransactionFault::AfterFence)
+        throw std::runtime_error("Injected Gaussian transaction failure after fence");
+    for (const auto& dst : destinations) {
+        if (!transfer->can_publish(dst.slot))
+            throw std::logic_error("Invalid Gaussian shadow buffer at publication");
+    }
+    if (fault == TransactionFault::BeforePublication)
+        throw std::runtime_error("Injected Gaussian transaction failure before publication");
+
+    // Old GPU and host state remain live throughout the caller's paired host commit.
+    // From callback return through publication, only non-allocating operations remain.
+    before_publish(generation + 1, new_n);
+    for (auto& dst : destinations)
+        transfer->publish(dst.slot, dst.live);
+    if (!geometry)
+        splat_states.swap(states);
+    if (changes_rows) {
+        splat_uids.swap(uids);
+        splat_group_ids.swap(groups);
+        splat_entity_ids.swap(entities);
+        splat_cell_ids.swap(cells);
+        splat_anchors_host.swap(anchors);
+        buffers.group_state.swap(group_state);
+        buffers.num_splats = new_n;
+        next_splat_uid_ = next_uid;
+        splat_cell_ids_dirty_ = false;
+    }
+    invalidateAllComputeDescriptors();
+    if (geometry) {
+        // Explicit indices still describe the same rows and permissions.
+        if (use_active_index_dispatch_ && active_set_generation_ == generation)
+            active_set_generation_ = generation + 1;
+        map_generation_ = generation + 1;
+    } else {
+        bumpMapGeneration();
+    }
 }
 
 // Reserved-capacity append. The logical splat count (buffers.num_splats, uniforms, dispatch sizes) is

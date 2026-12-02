@@ -71,6 +71,7 @@ VulkanGSPipeline::~VulkanGSPipeline() {
 }
 
 void VulkanGSPipeline::initialize(int device_id) {
+    require_live_device();
 
 #if ENABLE_VULKAN_VALIDATION_LAYER
     do {
@@ -102,6 +103,7 @@ void VulkanGSPipeline::initialize(int device_id) {
 
 
 void VulkanGSPipeline::cleanupBuffers(VulkanGSPipelineBuffers& buffers) {
+    drain_shadow_for_cleanup();
     HOST_GUARD;
     #define _(name) { \
         destroyBuffer(buffers.name.deviceBuffer); \
@@ -124,6 +126,7 @@ void VulkanGSPipeline::cleanupBuffers(VulkanGSPipelineBuffers& buffers) {
 }
 
 void VulkanGSPipeline::cleanup() {
+    drain_shadow_for_cleanup();
     HOST_GUARD;
 
     if (stager.buffer != VK_NULL_HANDLE) {
@@ -698,10 +701,19 @@ void VulkanGSPipeline::createShaderModule(const std::vector<uint32_t>& spirv_cod
 }
 
 
+uint64_t VulkanGSPipeline::settled_optimizer_cursor() const {
+    require_live_device();
+    if (commandBatchInProgress || !optimizer_cursor_valid_)
+        throw std::logic_error("Optimizer cursor is not settled");
+    return optimizer_cursor_;
+}
+
 void VulkanGSPipeline::beginCommandBatch() {
+    require_live_device();
     if (commandBatchInProgress)
         _THROW_ERROR("Command batch already in progress");
     commandBatchInProgress = true;
+    batch_has_optimizer_dispatch_ = false;
 
     PerfTimer::hostToc();
     
@@ -737,6 +749,8 @@ void VulkanGSPipeline::endCommandBatch(bool use_fence) {
     
     if (vkQueueSubmit(command_queue, 1, &submit_info,
         use_fence ? fence : VK_NULL_HANDLE) != VK_SUCCESS) {
+        if (batch_has_optimizer_dispatch_)
+            optimizer_cursor_valid_ = false;
         _THROW_ERROR("Failed to submit batch");
     }
     sync_queue_submits_.fetch_add(1u, std::memory_order_relaxed);
@@ -745,6 +759,7 @@ void VulkanGSPipeline::endCommandBatch(bool use_fence) {
 
     const auto wait_t0 = std::chrono::steady_clock::now();
     sync_fence_wait_calls_.fetch_add(1u, std::memory_order_relaxed);
+    VkResult completion = VK_SUCCESS;
     if (use_fence) {
         PerfTimer::work_counters.fence_waits_total++;
       #if SSE2_AVAILABLE
@@ -763,12 +778,24 @@ void VulkanGSPipeline::endCommandBatch(bool use_fence) {
           #endif
         }
       #else
-        vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+        completion = vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
       #endif
+    } else {
+        completion = vkQueueWaitIdle(command_queue);
+    }
+    if (batch_has_optimizer_dispatch_) {
+        // A gated dispatch may skip work. The cursor is an invalidation token for
+        // potentially changed optimizer state, independent of caller step labels.
+        if (completion == VK_SUCCESS && optimizer_cursor_ != UINT64_MAX)
+            ++optimizer_cursor_;
+        else
+            optimizer_cursor_valid_ = false;
+        batch_has_optimizer_dispatch_ = false;
+    }
+    if (use_fence) {
         if (vkResetFences(device, 1, &fence) != VK_SUCCESS)
             _THROW_ERROR("Failed to reset fence");
     }
-    else vkQueueWaitIdle(command_queue);
     const auto wait_t1 = std::chrono::steady_clock::now();
     const uint64_t wait_ns = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(wait_t1 - wait_t0).count());

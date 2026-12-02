@@ -11,13 +11,17 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
+#include <utility>
 #ifdef __linux__
 #include <unistd.h>
 #endif
@@ -147,6 +151,7 @@ public:
         py::array_t<T> array,
         Buffer<T> &buffer
     ) {
+        require_outside_gaussian_publication();
         std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         auto array_buf = array.request();
         buffer.assign((T*)(array_buf.ptr), (T*)(array_buf.ptr) + array_buf.size);
@@ -172,6 +177,7 @@ public:
     }
 
     void initialize(std::string spirv_dir, int device_id) {
+        trainer.require_live_device();
         check_shader_freshness(spirv_dir);
         buffers.num_splats = 0;
 
@@ -510,9 +516,11 @@ public:
     }
 
     void reset_anchored_snapshot(size_t new_num_anchored) {
+        require_outside_gaussian_publication();
         trainer.reset_anchored_snapshot(new_num_anchored);
     }
     void set_splat_group_ids(py::array_t<int32_t> gids_arr) {
+        require_outside_gaussian_publication();
         std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         auto buf = gids_arr.request();
         std::vector<int32_t> vec((int32_t*)buf.ptr, (int32_t*)buf.ptr + buf.size);
@@ -550,6 +558,7 @@ public:
         return py::array_t<uint32_t>({out.size()}, {sizeof(uint32_t)}, out.data());
     }
     void set_splat_states(py::array_t<uint32_t, py::array::c_style | py::array::forcecast> states_arr) {
+        require_outside_gaussian_publication();
         std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         auto buf = states_arr.request();
         std::vector<uint32_t> vec((uint32_t*)buf.ptr, (uint32_t*)buf.ptr + buf.size);
@@ -705,6 +714,7 @@ public:
         py::array_t<float, py::array::c_style | py::array::forcecast> sh_dc,
         py::array_t<uint32_t, py::array::c_style | py::array::forcecast> states
     ) {
+        require_outside_gaussian_publication();
         size_t n = static_cast<size_t>(rows.size());
         if (n == 0)
             return;
@@ -724,6 +734,7 @@ public:
         py::array_t<float, py::array::c_style | py::array::forcecast> sh_dc,
         py::array_t<uint32_t, py::array::c_style | py::array::forcecast> states
     ) {
+        require_outside_gaussian_publication();
         size_t n = static_cast<size_t>(uids.size());
         if (n > 0 && ((size_t)xyz.size() != 3 * n || (size_t)scales.size() != 3 * n || (size_t)quats.size() != 4 * n))
             throw std::invalid_argument("reanchor_splats_by_uid expects xyz(R,3), scales(R,3), quats(R,4)");
@@ -967,12 +978,14 @@ public:
         return out;
     }
     void set_splat_entity_ids(py::array_t<int32_t> eids_arr) {
+        require_outside_gaussian_publication();
         auto buf = eids_arr.request();
         std::vector<int32_t> vec((int32_t*)buf.ptr, (int32_t*)buf.ptr + buf.size);
         trainer.set_splat_entity_ids(vec);
     }
 
     void clear_train_frames() {
+        require_outside_gaussian_publication();
         std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         trainer.clear_train_images();
     }
@@ -1137,6 +1150,198 @@ public:
             n_add,
             st_ptr
         );
+    }
+
+    using FloatRows = py::array_t<float, py::array::c_style | py::array::forcecast>;
+    using GroupRows = py::array_t<int32_t, py::array::c_style | py::array::forcecast>;
+    using UidRows = py::array_t<uint64_t, py::array::c_style>;
+    using PermissionRows = py::array_t<uint32_t, py::array::c_style>;
+
+    static VulkanGSTrainer::GaussianRows gaussian_rows(
+        const UidRows& uids, const FloatRows& xyz, const FloatRows& sh, const FloatRows& rot,
+        const FloatRows& scale, const FloatRows& opacity, const GroupRows& groups
+    ) {
+        const auto n = uids.size();
+        const auto rows = [n](const auto& a, py::ssize_t cols) {
+            return a.ndim() == 2 && a.shape(0) == n && a.shape(1) == cols;
+        };
+        if (uids.ndim() != 1 || !rows(xyz, 3) || !rows(rot, 4) || !rows(scale, 3) ||
+            sh.ndim() != 3 || sh.shape(0) != n || sh.shape(1) != 16 || sh.shape(2) != 3 ||
+            opacity.ndim() != 1 || opacity.size() != n || groups.ndim() != 1 || groups.size() != n)
+            throw std::invalid_argument("Gaussian transaction arrays must align with the UID rows");
+        const auto finite = [](const FloatRows& a) {
+            return std::all_of(a.data(), a.data() + a.size(), [](float value) { return std::isfinite(value); });
+        };
+        if (!finite(xyz) || !finite(sh) || !finite(rot) || !finite(scale) || !finite(opacity))
+            throw std::invalid_argument("Gaussian transaction parameters must be finite");
+        for (py::ssize_t i = 0; i < n; ++i) {
+            const float* q = rot.data() + 4 * i;
+            if (std::all_of(q, q + 4, [](float value) { return value == 0.0f; }) ||
+                scale.data()[3 * i] <= 0.0f || scale.data()[3 * i + 1] <= 0.0f || scale.data()[3 * i + 2] <= 0.0f ||
+                opacity.data()[i] < 0.0f || opacity.data()[i] > 1.0f || groups.data()[i] < -1)
+                throw std::invalid_argument("Invalid Gaussian transaction scale, rotation, opacity or group");
+        }
+        return {uids.data(), xyz.data(), sh.data(), rot.data(), scale.data(), opacity.data(),
+                groups.data(), static_cast<size_t>(n)};
+    }
+
+    VulkanGSTrainer::TransactionFault next_gaussian_fault = VulkanGSTrainer::TransactionFault::Disabled;
+    std::atomic<bool> gaussian_publication_active_{false};
+
+    void require_outside_gaussian_publication() const {
+        if (gaussian_publication_active_.load())
+            throw std::logic_error("Trainer mutation during a Gaussian publication callback is unsupported");
+    }
+
+    void run_gaussian_publication(const py::object& callback) {
+        if (callback.is_none())
+            return;
+        struct PublicationScope {
+            std::atomic<bool>& active;
+            explicit PublicationScope(std::atomic<bool>& flag) : active(flag) { active.store(true); }
+            ~PublicationScope() { active.store(false); }
+        } publication(gaussian_publication_active_);
+        callback();
+    }
+
+    py::dict apply_gaussian_transaction(
+        uint64_t generation, const UidRows& retract_uids,
+        const UidRows& update_uids, const FloatRows& update_xyz, const FloatRows& update_sh,
+        const FloatRows& update_rotation, const FloatRows& update_scale, const FloatRows& update_opacity,
+        const GroupRows& update_groups,
+        const UidRows& insert_uids, const FloatRows& insert_xyz, const FloatRows& insert_sh,
+        const FloatRows& insert_rotation, const FloatRows& insert_scale, const FloatRows& insert_opacity,
+        const GroupRows& insert_groups,
+        const std::optional<UidRows>& tentative_insert_uids,
+        const std::optional<UidRows>& verified_uids,
+        const py::object& before_publish
+    ) {
+        require_outside_gaussian_publication();
+        if (retract_uids.ndim() != 1 || (tentative_insert_uids && tentative_insert_uids->ndim() != 1) ||
+            (verified_uids && verified_uids->ndim() != 1))
+            throw std::invalid_argument("Retraction and evidence UIDs must be one-dimensional arrays");
+        if (!before_publish.is_none() && !PyCallable_Check(before_publish.ptr()))
+            throw std::invalid_argument("before_publish must be callable");
+        if (verified_uids && verified_uids->size() && before_publish.is_none())
+            throw std::invalid_argument("Native verification requires foreground physical authorization");
+        const auto updates = gaussian_rows(update_uids, update_xyz, update_sh, update_rotation,
+                                           update_scale, update_opacity, update_groups);
+        const auto inserts = gaussian_rows(insert_uids, insert_xyz, insert_sh, insert_rotation,
+                                           insert_scale, insert_opacity, insert_groups);
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        py::dict receipt;
+        const auto fault = std::exchange(next_gaussian_fault, VulkanGSTrainer::TransactionFault::Disabled);
+        trainer.apply_gaussian_transaction(
+            buffers, generation, retract_uids.data(), static_cast<size_t>(retract_uids.size()),
+            updates, inserts,
+            tentative_insert_uids ? tentative_insert_uids->data() : nullptr,
+            tentative_insert_uids ? static_cast<size_t>(tentative_insert_uids->size()) : 0,
+            verified_uids ? verified_uids->data() : nullptr,
+            verified_uids ? static_cast<size_t>(verified_uids->size()) : 0,
+            [&](uint64_t published_generation, size_t num_splats) {
+                // Allocate the externally visible receipt before the coupled Rust commit.
+                receipt["map_generation"] = published_generation;
+                receipt["num_splats"] = num_splats;
+                run_gaussian_publication(before_publish);
+            }, fault
+        );
+        return receipt;
+    }
+
+    py::dict read_checked_geometry_permissions(const UidRows& uids) {
+        require_outside_gaussian_publication();
+        if (uids.ndim() != 1 || !uids.size())
+            throw std::invalid_argument("Geometry permission UIDs must be a nonempty vector");
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        const auto permissions = trainer.read_checked_geometry_permissions(
+            buffers, uids.data(), static_cast<size_t>(uids.size()));
+        py::list reported_uids, groups, group_states, states, masks;
+        for (size_t i = 0; i < permissions.size(); ++i) {
+            const auto& permission = permissions[i];
+            reported_uids.append(uids.data()[i]);
+            groups.append(permission.group_id);
+            group_states.append(permission.group_state);
+            states.append(permission.splat_state);
+            masks.append(permission.param_mask);
+        }
+        py::dict result;
+        result["map_generation"] = trainer.get_map_generation();
+        result["optimizer_cursor"] = trainer.settled_optimizer_cursor();
+        result["uids"] = reported_uids;
+        result["group_ids"] = groups;
+        result["group_states"] = group_states;
+        result["splat_states"] = states;
+        result["param_masks"] = masks;
+        return result;
+    }
+
+    py::dict apply_checked_geometry_transaction(
+        uint64_t generation, uint64_t optimizer_cursor, const UidRows& uids,
+        const GroupRows& groups, const PermissionRows& states, const PermissionRows& masks,
+        const FloatRows& xyz, const FloatRows& rotations, const py::object& before_publish
+    ) {
+        require_outside_gaussian_publication();
+        const auto n = uids.size();
+        const auto is_vector = [n](const auto& a) { return a.ndim() == 1 && a.size() == n; };
+        const auto is_matrix = [n](const auto& a, py::ssize_t cols) {
+            return a.ndim() == 2 && a.shape(0) == n && a.shape(1) == cols;
+        };
+        if (!generation || !n || uids.ndim() != 1 ||
+            !is_vector(groups) || !is_vector(states) || !is_vector(masks) ||
+            !is_matrix(xyz, 3) || !is_matrix(rotations, 4))
+            throw std::invalid_argument("Checked geometry needs a generation, optimizer cursor and aligned UID payload");
+        if (!PyCallable_Check(before_publish.ptr()))
+            throw std::invalid_argument("Checked geometry requires foreground physical authorization");
+        if (!std::all_of(xyz.data(), xyz.data() + xyz.size(), [](float v) { return std::isfinite(v); }))
+            throw std::invalid_argument("Checked geometry means must be finite");
+        for (py::ssize_t i = 0; i < n; ++i) {
+            const float* q = rotations.data() + 4 * i;
+            const float norm2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+            if (!std::isfinite(norm2) || std::abs(norm2 - 1.0f) > 1e-4f)
+                throw std::invalid_argument("Checked geometry rotations must be WXYZ unit quaternions");
+        }
+
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
+        {
+            std::lock_guard<std::mutex> worker_lock(async_opt_mutex_);
+            if (async_opt_in_flight_ || !async_opt_queue_.empty())
+                throw std::logic_error("Checked geometry requires a drained optimizer");
+        }
+        const VulkanGSTrainer::CheckedGeometryRows geometry{
+            uids.data(), groups.data(), states.data(), masks.data(),
+            xyz.data(), rotations.data(), static_cast<size_t>(n), optimizer_cursor,
+        };
+        py::dict receipt;
+        const auto fault = std::exchange(next_gaussian_fault, VulkanGSTrainer::TransactionFault::Disabled);
+        trainer.apply_gaussian_transaction(
+            buffers, generation, nullptr, 0, {}, {}, nullptr, 0, nullptr, 0,
+            [&](uint64_t published_generation, size_t num_splats) {
+                py::list committed;
+                for (py::ssize_t i = 0; i < n; ++i)
+                    committed.append(uids.data()[i]);
+                receipt["map_generation"] = published_generation;
+                receipt["num_splats"] = num_splats;
+                receipt["optimizer_cursor"] = optimizer_cursor;
+                receipt["committed_uids"] = committed;
+                run_gaussian_publication(before_publish);
+            }, fault, &geometry
+        );
+        return receipt;
+    }
+
+    void fail_next_gaussian_transaction_for_test(const std::string& stage) {
+        require_outside_gaussian_publication();
+        using Fault = VulkanGSTrainer::TransactionFault;
+        if (stage == "before_submit")
+            next_gaussian_fault = Fault::BeforeSubmit;
+        else if (stage == "after_fence")
+            next_gaussian_fault = Fault::AfterFence;
+        else if (stage == "before_publication")
+            next_gaussian_fault = Fault::BeforePublication;
+        else if (stage == "unconfirmed_submission")
+            next_gaussian_fault = Fault::Unconfirmed;
+        else
+            throw std::invalid_argument("Unknown Gaussian transaction fault stage");
     }
 
     // Device readback of the Adam moments and densification statistics (test/diagnostic)
@@ -1501,6 +1706,7 @@ public:
     }
 
     void set_ago_param_mask(uint32_t mask) {
+        require_outside_gaussian_publication();
         config.ago_param_mask = mask;
     }
 
@@ -1512,6 +1718,7 @@ public:
         py::array_t<uint32_t, py::array::c_style | py::array::forcecast> masks,
         bool sync_active_indices = false
     ) {
+        require_outside_gaussian_publication();
         std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         auto info = masks.request();
         if (info.ndim != 1) {
@@ -1538,6 +1745,7 @@ public:
     }
 
     void clear_per_gaussian_param_masks(bool clear_active_indices = false) {
+        require_outside_gaussian_publication();
         std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         trainer.clear_per_gaussian_param_masks();
         if (clear_active_indices) {
@@ -1591,6 +1799,7 @@ public:
     }
 
     void clear_active_indices() {
+        require_outside_gaussian_publication();
         std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         trainer.invalidateActiveIndexDispatch();
     }
@@ -1742,6 +1951,8 @@ public:
     }
 
     vksplat::ago::SubmitResult ago_gpu_submit_action(const vksplat::ago::AGOAction& action) {
+        require_outside_gaussian_publication();
+        std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         return trainer.ago_gpu_submit_action(action);
     }
 
@@ -1758,6 +1969,7 @@ public:
     }
 
     void ago_gpu_shutdown() {
+        require_outside_gaussian_publication();
         trainer.ago_gpu_shutdown();
     }
 
@@ -1811,6 +2023,12 @@ public:
     }
 
     vksplat::ago::TickResult ago_scheduler_tick() {
+        require_outside_gaussian_publication();
+        std::unique_lock<std::recursive_mutex> vk_lock(vk_queue_mutex_, std::defer_lock);
+        if (ago_scheduler_use_gpu_exec_) {
+            vk_lock.lock();
+            trainer.require_live_device();
+        }
 #ifdef VKSPLAT_HAS_RUST_CONTROL_PLANE
         if (ago_scheduler_backend_ == "rust") {
             if (!ago_rust_cp_) {
@@ -2244,6 +2462,7 @@ public:
 
     // Explicit optimization active-set API (independent of evidence-based freezing)
     void set_active_set(py::array_t<int64_t, py::array::c_style | py::array::forcecast> indices) {
+        require_outside_gaussian_publication();
         std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         auto buf = indices.request();
         if (buf.ndim != 1) {
@@ -2712,6 +2931,7 @@ public:
         py::array_t<float> opacities,
         py::array_t<float> sh_coeffs
     ) {
+        require_outside_gaussian_publication();
         // Validate input arrays
         auto xyz_buf = xyz_ws.request();
         auto sh_buf = sh_coeffs.request();
@@ -3275,6 +3495,7 @@ public:
     }
 
     float train_steps(const std::vector<int>& indices, int first_step) {
+        require_outside_gaussian_publication();
         float last_loss = std::numeric_limits<float>::quiet_NaN();
         {
             std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
@@ -3374,6 +3595,7 @@ public:
     }
 
     void start_async_opt_worker(int initial_step = -1, size_t max_queue_size = 256u, size_t batch_size = 2u) {
+        require_outside_gaussian_publication();
         std::lock_guard<std::mutex> lock(async_opt_mutex_);
         if (async_opt_running_) {
             return;
@@ -3391,6 +3613,7 @@ public:
     }
 
     void stop_async_opt_worker() {
+        require_outside_gaussian_publication();
         std::thread worker_to_join;
         {
             std::lock_guard<std::mutex> lock(async_opt_mutex_);
@@ -3415,6 +3638,7 @@ public:
     }
 
     void enqueue_opt_slots(const std::vector<int>& slots, int start_step = -1) {
+        require_outside_gaussian_publication();
         if (slots.empty()) {
             return;
         }
@@ -3436,6 +3660,7 @@ public:
     }
 
     void flush_async_opt_worker() {
+        require_outside_gaussian_publication();
         std::unique_lock<std::mutex> lock(async_opt_mutex_);
         async_opt_drained_cv_.wait(lock, [this]() {
             return (!async_opt_running_) || (async_opt_queue_.empty() && !async_opt_in_flight_);
@@ -4402,6 +4627,7 @@ public:
     }
 
     void cleanup() {
+        require_outside_gaussian_publication();
         stop_async_opt_worker();
         std::lock_guard<std::recursive_mutex> vk_lock(vk_queue_mutex_);
         trainer.cleanupBuffers(buffers);
@@ -5104,6 +5330,32 @@ PYBIND11_MODULE(vksplat, m) {
              py::arg("min_cos_angle") = 0.0f)
         .def("get_ago_step_gain_summary", &VkSplat::get_ago_step_gain_summary,
              "Return cached 16-byte GPU AGO-2 step-gain summary without per-Gaussian readback")
+        .def("apply_gaussian_transaction", &VkSplat::apply_gaussian_transaction,
+             "Prepare a checked native UID edit and run before_publish before swapping live state",
+             py::arg("map_generation"), py::arg("retract_uids").noconvert(),
+             py::arg("update_uids").noconvert(), py::arg("update_xyz"), py::arg("update_sh"),
+             py::arg("update_rotation"), py::arg("update_scale"), py::arg("update_opacity"),
+             py::arg("update_groups"), py::arg("insert_uids").noconvert(), py::arg("insert_xyz"),
+             py::arg("insert_sh"), py::arg("insert_rotation"), py::arg("insert_scale"),
+             py::arg("insert_opacity"), py::arg("insert_groups"),
+             py::kw_only(), py::arg("tentative_insert_uids").noconvert() = py::none(),
+             py::arg("verified_uids").noconvert() = py::none(), py::arg("before_publish") = py::none())
+        .def("apply_checked_geometry_transaction", &VkSplat::apply_checked_geometry_transaction,
+             "Settle XYZ and WXYZ by speculative UID, then publish paired host state",
+             py::arg("map_generation"), py::arg("optimizer_cursor"), py::arg("uids").noconvert(),
+             py::arg("expected_group_ids"), py::arg("expected_splat_states").noconvert(),
+             py::arg("expected_param_masks").noconvert(), py::arg("xyz"), py::arg("rotations"),
+             py::kw_only(), py::arg("before_publish"))
+        .def("read_checked_geometry_permissions", &VkSplat::read_checked_geometry_permissions,
+             "Read settled per-UID permission words from resident buffers", py::arg("uids").noconvert())
+        .def("native_transaction_quarantined",
+             [](const VkSplat& self) {
+                 std::lock_guard<std::recursive_mutex> vk_lock(self.vk_queue_mutex_);
+                 return self.trainer.native_transaction_quarantined();
+             },
+             "Whether a native submission requires device teardown and checkpoint replay")
+        .def("_fail_next_gaussian_transaction_for_test", &VkSplat::fail_next_gaussian_transaction_for_test,
+             py::arg("stage"))
         .def("snapshot_ago_state", &VkSplat::snapshot_ago_state,
              "Take an exact byte-identical snapshot of Gaussian parameters, all Adam moments, strategy state, active set, and step for AGO-1 counterfactual probes")
         .def("restore_ago_state", &VkSplat::restore_ago_state,
