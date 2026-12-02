@@ -20,6 +20,27 @@ int main(void) {
     CHECK(vksplat_session_get_map_generation(first, NULL) == VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(vksplat_session_get_map_generation(first, &generation) == VKSPLAT_SESSION_OK);
     CHECK(generation == 1);
+    VkSplatMeasuredOptimizeV1 optimization = {1, 0, 1, VKSPLAT_MEASURED_OPTIMIZER_WINDOWED};
+    VkSplatMeasuredOptimizeReceiptV1 optimizer_receipt = {0};
+    optimizer_receipt.queue_submissions = 99;
+    CHECK(vksplat_session_optimize_measured_v1(NULL, &optimization, &optimizer_receipt) ==
+          VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_optimize_measured_v1(first, &optimization, &optimizer_receipt) ==
+          VKSPLAT_SESSION_BAD_STATE);
+    optimization.backward_mode = 255;
+    CHECK(vksplat_session_optimize_measured_v1(first, &optimization, &optimizer_receipt) ==
+          VKSPLAT_SESSION_INVALID_ARGUMENT);
+    optimization.backward_mode = VKSPLAT_MEASURED_OPTIMIZER_CONCURRENT;
+    optimization.optimizer_step = 0;
+    CHECK(vksplat_session_optimize_measured_v1(first, &optimization, &optimizer_receipt) ==
+          VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(optimizer_receipt.queue_submissions == 99);
+    float moments[5] = {1, 2, 3, 4, 5};
+    const VkSplatMeasuredAdamOutputV1 adam = {
+        1, 48, &moments[0], &moments[1], &moments[2], &moments[3], &moments[4]
+    };
+    CHECK(vksplat_session_read_measured_adam_v1(first, 1, 0, &adam) == VKSPLAT_SESSION_BAD_STATE);
+    CHECK(moments[0] == 1 && moments[4] == 5);
     vksplat_session_destroy(first);
     generation = 99;
     CHECK(vksplat_session_get_map_generation(second, &generation) == VKSPLAT_SESSION_OK);

@@ -229,7 +229,7 @@ typedef struct VkSplatMeasuredMapOutputV1 {
     int32_t *device_group_ids;
 } VkSplatMeasuredMapOutputV1;
 
-/* Diagnostic snapshot of the settled transfer-written measured map, including
+/* Diagnostic snapshot of the settled measured map, including
  * bootstrap rows. splat_count must equal the current live count and cannot
  * exceed 1,048,576. Destinations must be distinct spans of splat_count rows
  * and must not overlap the descriptor. Row widths are 1 UID, 3 XYZ,
@@ -239,6 +239,61 @@ typedef struct VkSplatMeasuredMapOutputV1 {
  * quarantines the session. */
 VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_read_measured_map_v1(
     VkSplatSession *session, uint64_t expected_generation, const VkSplatMeasuredMapOutputV1 *output
+);
+
+enum {
+    VKSPLAT_MEASURED_OPTIMIZER_CONCURRENT = 0,
+    VKSPLAT_MEASURED_OPTIMIZER_WINDOWED = 1,
+};
+
+typedef struct VkSplatMeasuredOptimizeV1 {
+    uint64_t expected_generation;
+    uint64_t train_slot;
+    uint32_t optimizer_step;
+    uint32_t backward_mode;
+} VkSplatMeasuredOptimizeV1;
+
+typedef struct VkSplatMeasuredOptimizeReceiptV1 {
+    uint64_t train_slot;
+    uint64_t map_generation;
+    uint64_t live_splats;
+    uint64_t queue_submissions;
+    uint64_t forward_passes;
+    uint64_t backward_dispatches;
+    uint64_t backward_tiles;
+    uint64_t tile_intersections;
+    uint32_t optimizer_step;
+    uint32_t backward_mode;
+    float loss_l1;
+} VkSplatMeasuredOptimizeReceiptV1;
+
+/* Runs one explicit synchronous RGB optimization step on the latest measured
+ * append. Steps start at 1 and advance only after success, with at most one
+ * step per appended slot. Windowed mode requires a completed deterministic
+ * backward receipt. A failure during native work quarantines the session and
+ * leaves the output unchanged. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_optimize_measured_v1(
+    VkSplatSession *session, const VkSplatMeasuredOptimizeV1 *input, VkSplatMeasuredOptimizeReceiptV1 *out
+);
+
+typedef struct VkSplatMeasuredAdamOutputV1 {
+    uint64_t splat_count;
+    uint64_t sh_values;
+    float *xyz;
+    float *sh_first;
+    float *sh_second;
+    float *rotations;
+    float *scales_opacity;
+} VkSplatMeasuredAdamOutputV1;
+
+/* Reads the five raw settled Adam buffers after the last optimized slot.
+ * XYZ uses 6 FP32 values per row and rotation and scale/opacity use 8 each.
+ * Both SH spans contain sh_values floats in the device's padded layout.
+ * Destination arrays and the descriptor must not overlap. On failure all
+ * destination arrays remain untouched. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_read_measured_adam_v1(
+    VkSplatSession *session, uint64_t expected_generation, uint64_t train_slot,
+    const VkSplatMeasuredAdamOutputV1 *output
 );
 
 #ifdef __cplusplus

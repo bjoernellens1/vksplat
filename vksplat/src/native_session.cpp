@@ -1,9 +1,10 @@
 #include "vksplat_session.h"
 
-#include "gs_trainer.h"
+#include "gs_training.h"
 #include "perf_timer.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -57,6 +58,28 @@ bool valid_frame_calibration(const VkSplatRgbdFrameV1& frame) {
     return std::isfinite(determinant) && determinant > 1e-6;
 }
 
+void configure_measured_optimizer(VulkanGSTraining& training) {
+    auto& config = training.config;
+    // Measured SceneWeave streaming profile. Lifecycle is external, so the
+    // trainer cannot densify, prune, sort or reset the scene during this step.
+    config.strategy = TrainerConfig::Strategy::Default;
+    config.external_strategy_mode = true;
+    config.max_steps = 50'000;
+    config.ssim_lambda = 0.2f;
+    config.means_lr = 1.6e-4f;
+    config.means_lr_final = 1.6e-6f;
+    config.features_dc_lr = 0.0025f;
+    config.features_rest_lr = 0.000125f;
+    config.opacities_lr = 0.05f;
+    config.scales_lr = 0.005f;
+    config.quats_lr = 0.001f;
+    config.refine_start_iter = 100'000;
+    config.refine_stop_iter = 200'000;
+    config.refine_every = 100;
+    config.cap_max = 400'000;
+    training.trainer.forceBackwardImpl(1);
+}
+
 struct VulkanSessionLease {
     bool active = false;
 
@@ -75,20 +98,22 @@ struct VulkanSessionLease {
 
 struct VkSplatSession {
     VulkanSessionLease vulkan_lease;
-    VulkanGSTrainer trainer;
+    VulkanGSTraining training{};
     VkSplatDeviceInfoV1 device_info{};
-    std::unique_ptr<VulkanGSPipelineBuffers> map;
     enum class MapState { Empty, Seeded, Failed };
     MapState map_state = MapState::Empty;
     bool bootstrap_muted = false;
     double last_frame_timestamp_s = -std::numeric_limits<double>::infinity();
     uint64_t last_measured_append_slot = UINT64_MAX;
+    uint64_t last_optimized_slot = UINT64_MAX;
+    uint32_t last_optimizer_step = 0;
+    bool optimizer_work_unsettled = false;
 
     ~VkSplatSession() {
-        trainer.discardCommandBatch();
-        if (map) {
-            trainer.waitIdle();
-            trainer.cleanupBuffers(*map);
+        training.trainer.discardCommandBatch();
+        if (map_state != MapState::Empty) {
+            training.trainer.waitIdle();
+            training.trainer.cleanupBuffers(training.buffers);
         }
     }
 };
@@ -113,7 +138,8 @@ VkSplatSessionStatus vksplat_session_create(VkSplatSession **out) {
 }
 
 void vksplat_session_destroy(VkSplatSession *session) {
-    if (session && session->map_state == VkSplatSession::MapState::Failed && !session->trainer.drainFailedSession()) {
+    if (session && session->map_state == VkSplatSession::MapState::Failed &&
+        !session->training.trainer.drainFailedSession(!session->optimizer_work_unsettled)) {
         std::fputs("VkSplat quarantined a device whose driver could not confirm queue retirement.\n", stderr);
         return;
     }
@@ -126,7 +152,7 @@ VkSplatSessionStatus vksplat_session_get_map_generation(const VkSplatSession *se
     }
     if (session->map_state == VkSplatSession::MapState::Failed)
         return VKSPLAT_SESSION_BAD_STATE;
-    *generation = session->trainer.get_map_generation();
+    *generation = session->training.trainer.get_map_generation();
     return VKSPLAT_SESSION_OK;
 }
 
@@ -169,11 +195,11 @@ VkSplatSessionStatus vksplat_session_create_vulkan_v1(
             const auto& shader = shaders[i];
             inputs.emplace(kShaderNamesV1[i], std::vector<uint32_t>(shader.words, shader.words + shader.word_count));
         }
-        VulkanGSPipeline::SubmissionProbe submissions(session->trainer, true);
+        VulkanGSPipeline::SubmissionProbe submissions(session->training.trainer, true);
         try {
-            session->trainer.initialize(inputs, device_ordinal, true);
+            session->training.trainer.initialize(inputs, device_ordinal, true);
         } catch (...) {
-            session->trainer.waitIdle();
+            session->training.trainer.waitIdle();
             throw;
         }
         VkPhysicalDeviceIDProperties identity{};
@@ -182,15 +208,15 @@ VkSplatSessionStatus vksplat_session_create_vulkan_v1(
         properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         properties.pNext = &identity;
         auto& info = session->device_info;
-        info.queue_family = session->trainer.readPhysicalDeviceIdentity(properties);
+        info.queue_family = session->training.trainer.readPhysicalDeviceIdentity(properties);
         static_assert(sizeof(info.device_uuid) == VK_UUID_SIZE);
         std::memcpy(info.device_uuid, identity.deviceUUID, VK_UUID_SIZE);
         info.vendor_id = properties.properties.vendorID;
         info.device_id = properties.properties.deviceID;
         info.driver_version = properties.properties.driverVersion;
         info.initialization_submissions = submissions.count;
-        info.train_slots = session->trainer.num_train();
-        info.validation_slots = session->trainer.num_val();
+        info.train_slots = session->training.trainer.num_train();
+        info.validation_slots = session->training.trainer.num_val();
         PerfTimer::reset();
         *out = session.release();
         return VKSPLAT_SESSION_OK;
@@ -223,7 +249,7 @@ VkSplatSessionStatus vksplat_session_bootstrap_colmap_v1(
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
     if (!session->vulkan_lease.active || session->map_state != VkSplatSession::MapState::Empty)
         return VKSPLAT_SESSION_BAD_STATE;
-    if (input->expected_generation != session->trainer.get_map_generation())
+    if (input->expected_generation != session->training.trainer.get_map_generation())
         return VKSPLAT_SESSION_STALE_GENERATION;
 
     try {
@@ -240,22 +266,21 @@ VkSplatSessionStatus vksplat_session_bootstrap_colmap_v1(
         config.init_scale = input->init_scale;
         config.init_opacity = input->init_opacity;
 
-        session->map = std::make_unique<VulkanGSPipelineBuffers>();
         session->map_state = VkSplatSession::MapState::Failed;
-        VulkanGSPipeline::SubmissionProbe submissions(session->trainer, true);
-        session->trainer.load_colmap_dataset(config, *session->map, input->expected_seed_splats);
-        session->trainer.clear_train_images();
+        VulkanGSPipeline::SubmissionProbe submissions(session->training.trainer, true);
+        session->training.trainer.load_colmap_dataset(config, session->training.buffers, input->expected_seed_splats);
+        session->training.trainer.clear_train_images();
 
-        const auto& uids = session->trainer.get_splat_uids();
-        const auto generation = session->trainer.get_map_generation();
-        const auto train_slots = session->trainer.num_train();
-        const auto validation_slots = session->trainer.num_val();
-        if (session->map->num_splats != input->expected_seed_splats || uids.size() != input->expected_seed_splats ||
+        const auto& uids = session->training.trainer.get_splat_uids();
+        const auto generation = session->training.trainer.get_map_generation();
+        const auto train_slots = session->training.trainer.num_train();
+        const auto validation_slots = session->training.trainer.num_val();
+        if (session->training.buffers.num_splats != input->expected_seed_splats || uids.size() != input->expected_seed_splats ||
             generation != input->expected_generation + 1 || train_slots != 0 || validation_slots != 1 ||
             submissions.count == 0)
             return VKSPLAT_SESSION_INTERNAL_ERROR;
-        for (const auto* row_data : {&session->map->xyz_ws, &session->map->scales_opacs,
-                                     &session->map->rotations, &session->map->sh_coeffs}) {
+        for (const auto* row_data : {&session->training.buffers.xyz_ws, &session->training.buffers.scales_opacs,
+                                     &session->training.buffers.rotations, &session->training.buffers.sh_coeffs}) {
             if (!std::all_of(row_data->begin(), row_data->end(), [](float value) { return std::isfinite(value); }))
                 return VKSPLAT_SESSION_INTERNAL_ERROR;
         }
@@ -267,8 +292,9 @@ VkSplatSessionStatus vksplat_session_bootstrap_colmap_v1(
         receipt.seed_splats = static_cast<uint32_t>(uids.size());
         receipt.train_slots = static_cast<uint32_t>(train_slots);
         receipt.validation_slots = static_cast<uint32_t>(validation_slots);
-        if (!copy_finite_row_major(session->trainer.get_dataparser_transform(), receipt.world_to_normalized_row_major))
+        if (!copy_finite_row_major(session->training.trainer.get_dataparser_transform(), receipt.world_to_normalized_row_major))
             return VKSPLAT_SESSION_INTERNAL_ERROR;
+        configure_measured_optimizer(session->training);
         session->map_state = VkSplatSession::MapState::Seeded;
         *out = receipt;
         return VKSPLAT_SESSION_OK;
@@ -292,10 +318,10 @@ VkSplatSessionStatus vksplat_session_mute_bootstrap_v1(
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
     if (session->map_state != VkSplatSession::MapState::Seeded)
         return VKSPLAT_SESSION_BAD_STATE;
-    auto& trainer = session->trainer;
+    auto& trainer = session->training.trainer;
     if (trainer.get_map_generation() != expected_generation)
         return VKSPLAT_SESSION_STALE_GENERATION;
-    auto& map = *session->map;
+    auto& map = session->training.buffers;
     const auto& uids = trainer.get_splat_uids();
     const auto& groups = trainer.get_splat_group_ids();
     if (session->bootstrap_muted || trainer.num_train() != 0 || map.num_splats != expected_seed_splats ||
@@ -361,7 +387,7 @@ VkSplatSessionStatus vksplat_session_admit_rgbd_v1(
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
     if (session->map_state != VkSplatSession::MapState::Seeded)
         return VKSPLAT_SESSION_BAD_STATE;
-    auto& trainer = session->trainer;
+    auto& trainer = session->training.trainer;
     const uint64_t generation = trainer.get_map_generation();
     if (input->expected_generation != generation)
         return VKSPLAT_SESSION_STALE_GENERATION;
@@ -421,7 +447,7 @@ VkSplatSessionStatus vksplat_session_read_rgbd_v1(
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
     if (session->map_state != VkSplatSession::MapState::Seeded)
         return VKSPLAT_SESSION_BAD_STATE;
-    auto& trainer = session->trainer;
+    auto& trainer = session->training.trainer;
     if (generation != trainer.get_map_generation())
         return VKSPLAT_SESSION_STALE_GENERATION;
     if (slot >= trainer.num_train())
@@ -477,7 +503,7 @@ VkSplatSessionStatus vksplat_session_append_measured_v1(
     }
     if (session->map_state != VkSplatSession::MapState::Seeded)
         return VKSPLAT_SESSION_BAD_STATE;
-    auto& trainer = session->trainer;
+    auto& trainer = session->training.trainer;
     const uint64_t generation = trainer.get_map_generation();
     if (input->expected_generation != generation)
         return VKSPLAT_SESSION_STALE_GENERATION;
@@ -485,7 +511,7 @@ VkSplatSessionStatus vksplat_session_append_measured_v1(
         input->train_slot == session->last_measured_append_slot)
         return VKSPLAT_SESSION_BAD_STATE;
 
-    const size_t old_count = session->map->num_splats;
+    const size_t old_count = session->training.buffers.num_splats;
     const auto& resident_uids = trainer.get_splat_uids();
     const uint64_t next_uid = trainer.get_next_splat_uid();
     if (old_count > UINT32_MAX - rows || next_uid > UINT64_MAX - rows || generation == UINT64_MAX ||
@@ -498,7 +524,7 @@ VkSplatSessionStatus vksplat_session_append_measured_v1(
         session->map_state = VkSplatSession::MapState::Failed;
         VulkanGSPipeline::SubmissionProbe submissions(trainer, true);
         const size_t live_count = trainer.append_splats_preserving_optimizer(
-            *session->map, input->xyz_normalized, input->sh, input->rotations_wxyz,
+            session->training.buffers, input->xyz_normalized, input->sh, input->rotations_wxyz,
             input->scales_normalized, input->opacity, group_ids.data(), rows);
         trainer.settleAppendRecording();
         const uint64_t after = trainer.get_map_generation();
@@ -537,10 +563,10 @@ VkSplatSessionStatus vksplat_session_read_measured_map_v1(
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
     if (session->map_state != VkSplatSession::MapState::Seeded)
         return VKSPLAT_SESSION_BAD_STATE;
-    auto& trainer = session->trainer;
+    auto& trainer = session->training.trainer;
     if (generation != trainer.get_map_generation())
         return VKSPLAT_SESSION_STALE_GENERATION;
-    const auto& map = *session->map;
+    const auto& map = session->training.buffers;
     const size_t count = output->splat_count;
     const auto& uids = trainer.get_splat_uids();
     if (count != map.num_splats || count != uids.size())
@@ -570,6 +596,139 @@ VkSplatSessionStatus vksplat_session_read_measured_map_v1(
         std::copy(rotations.begin(), rotations.end(), output->rotations_wxyz);
         std::copy(scales_opacity.begin(), scales_opacity.end(), output->scales_opacity);
         std::copy(group_ids.begin(), group_ids.end(), output->device_group_ids);
+        session->map_state = VkSplatSession::MapState::Seeded;
+        return VKSPLAT_SESSION_OK;
+    } catch (const std::bad_alloc &) {
+        return VKSPLAT_SESSION_OUT_OF_MEMORY;
+    } catch (const std::runtime_error &) {
+        return VKSPLAT_SESSION_VULKAN_ERROR;
+    } catch (...) {
+        return VKSPLAT_SESSION_INTERNAL_ERROR;
+    }
+}
+
+VkSplatSessionStatus vksplat_session_optimize_measured_v1(
+    VkSplatSession *session, const VkSplatMeasuredOptimizeV1 *input, VkSplatMeasuredOptimizeReceiptV1 *out
+) {
+    if (!session || !aligned(input) || !aligned(out) || input->expected_generation == 0 ||
+        input->optimizer_step == 0 || input->optimizer_step >= std::numeric_limits<int>::max() ||
+        input->backward_mode > VKSPLAT_MEASURED_OPTIMIZER_WINDOWED)
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    if (session->map_state != VkSplatSession::MapState::Seeded || !session->bootstrap_muted)
+        return VKSPLAT_SESSION_BAD_STATE;
+
+    auto& training = session->training;
+    auto& trainer = training.trainer;
+    const uint64_t generation = trainer.get_map_generation();
+    if (generation != input->expected_generation)
+        return VKSPLAT_SESSION_STALE_GENERATION;
+    const size_t train_slots = trainer.num_train();
+    if (!train_slots || input->train_slot != train_slots - 1 ||
+        input->train_slot != session->last_measured_append_slot ||
+        input->train_slot == session->last_optimized_slot ||
+        input->optimizer_step != session->last_optimizer_step + 1)
+        return VKSPLAT_SESSION_BAD_STATE;
+
+    const bool windowed = input->backward_mode == VKSPLAT_MEASURED_OPTIMIZER_WINDOWED;
+    try {
+        const auto initial_uids = trainer.get_splat_uids();
+        if (initial_uids.empty() || initial_uids.size() != training.buffers.num_splats)
+            return VKSPLAT_SESSION_INTERNAL_ERROR;
+
+        // The native operation owns its synchronous batch. Once recording
+        // starts, only a fully settled, checked result can make the map usable.
+        session->map_state = VkSplatSession::MapState::Failed;
+        // An append fence cannot prove earlier compute work has retired.
+        session->optimizer_work_unsettled = true;
+        training.persplat_probe_mode_ = windowed ? VulkanGSTraining::PerSplatProbeMode::Windowed
+                                                : VulkanGSTraining::PerSplatProbeMode::Off;
+        training.persplat_probe_max_windows_ = windowed ? DeterministicBackward::kMaxWindows : 0;
+        training.persplat_probe_scratch_budget_ = windowed ? DeterministicBackward::kMaxWindowScratchBytes : 0;
+        training.persplat_probe_allow_legacy_group_freeze_ = windowed;
+
+        VulkanGSPipeline::SubmissionProbe submissions(trainer, true);
+        const auto before = PerfTimer::work_counters;
+        const auto loss = training.train_step_sync(static_cast<size_t>(input->train_slot),
+                                                   static_cast<int>(input->optimizer_step), true);
+        const auto after = PerfTimer::work_counters;
+        const auto& probe = trainer.perSplatProbeReceipt();
+        if (!submissions.count || !std::isfinite(loss) || trainer.get_map_generation() != generation ||
+            trainer.get_splat_uids() != initial_uids || training.buffers.num_splats != initial_uids.size() ||
+            after.forward_passes - before.forward_passes != 1 ||
+            after.backward_dispatches == before.backward_dispatches || !after.tile_intersections_last ||
+            (windowed && (!training.persplat_probe_completed_ || probe.fallback ||
+                          std::strcmp(probe.status, "deterministic") != 0)))
+            return VKSPLAT_SESSION_VULKAN_ERROR;
+
+        *out = {input->train_slot, generation, initial_uids.size(), submissions.count,
+                after.forward_passes - before.forward_passes, after.backward_dispatches - before.backward_dispatches,
+                after.backward_tiles_dispatched - before.backward_tiles_dispatched, after.tile_intersections_last,
+                input->optimizer_step, input->backward_mode, loss};
+        session->last_optimized_slot = input->train_slot;
+        session->last_optimizer_step = input->optimizer_step;
+        session->optimizer_work_unsettled = false;
+        session->map_state = VkSplatSession::MapState::Seeded;
+        return VKSPLAT_SESSION_OK;
+    } catch (const std::bad_alloc &) {
+        return VKSPLAT_SESSION_OUT_OF_MEMORY;
+    } catch (const std::runtime_error &) {
+        return VKSPLAT_SESSION_VULKAN_ERROR;
+    } catch (...) {
+        return VKSPLAT_SESSION_INTERNAL_ERROR;
+    }
+}
+
+VkSplatSessionStatus vksplat_session_read_measured_adam_v1(
+    VkSplatSession *session, uint64_t expected_generation, uint64_t train_slot,
+    const VkSplatMeasuredAdamOutputV1 *output
+) {
+    if (!session || !aligned(output) || !expected_generation ||
+        !output->splat_count || output->splat_count > kMaxMeasuredAppendRows ||
+        !aligned(output->xyz) || !aligned(output->sh_first) || !aligned(output->sh_second) ||
+        !aligned(output->rotations) || !aligned(output->scales_opacity))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    if (session->map_state != VkSplatSession::MapState::Seeded ||
+        !session->last_optimizer_step || train_slot != session->last_optimized_slot)
+        return VKSPLAT_SESSION_BAD_STATE;
+
+    auto& trainer = session->training.trainer;
+    if (trainer.get_map_generation() != expected_generation)
+        return VKSPLAT_SESSION_STALE_GENERATION;
+    const auto& map = session->training.buffers;
+    const size_t count = output->splat_count;
+    const size_t sh_values = 48 * _CEIL_ROUND(count, SH_REORDER_SIZE);
+    if (count != map.num_splats || output->sh_values != sh_values ||
+        train_slot != session->last_measured_append_slot)
+        return VKSPLAT_SESSION_BAD_STATE;
+
+    struct Span {
+        const Buffer<float>& buffer;
+        float *destination;
+        size_t values;
+    };
+    const std::array<Span, 5> spans{{
+        {map.g_xyz_ws, output->xyz, 6 * count},
+        {map.g_sh_coeffs_1, output->sh_first, sh_values},
+        {map.g_sh_coeffs_2, output->sh_second, sh_values},
+        {map.g_rotations, output->rotations, 8 * count},
+        {map.g_scales_opacs, output->scales_opacity, 8 * count},
+    }};
+    try {
+        std::array<std::vector<float>, spans.size()> snapshots;
+        for (size_t i = 0; i < spans.size(); ++i) {
+            if (spans[i].buffer.deviceSize() != spans[i].values)
+                return VKSPLAT_SESSION_INTERNAL_ERROR;
+            snapshots[i].resize(spans[i].values);
+        }
+        session->map_state = VkSplatSession::MapState::Failed;
+        session->optimizer_work_unsettled = true;
+        for (size_t i = 0; i < spans.size(); ++i) {
+            trainer.downloadDeviceSlice(spans[i].buffer.deviceBuffer, 0, snapshots[i].data(),
+                spans[i].values * sizeof(float), VulkanGSPipeline::DeviceReadbackSource::TransferAndComputeWrite);
+        }
+        for (size_t i = 0; i < spans.size(); ++i)
+            std::copy(snapshots[i].begin(), snapshots[i].end(), spans[i].destination);
+        session->optimizer_work_unsettled = false;
         session->map_state = VkSplatSession::MapState::Seeded;
         return VKSPLAT_SESSION_OK;
     } catch (const std::bad_alloc &) {
