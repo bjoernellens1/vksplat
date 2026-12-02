@@ -2,6 +2,7 @@
 
 #include "gs_training.h"
 #include "native_optimizer_cursor.h"
+#include "native_render_state.h"
 #include "perf_timer.h"
 
 #include <algorithm>
@@ -45,17 +46,26 @@ bool copy_finite_row_major(const glm::mat4& matrix, float (&output)[16]) {
     return true;
 }
 
-bool valid_frame_calibration(const VkSplatRgbdFrameV1& frame) {
-    if (!std::isfinite(frame.fx) || frame.fx <= 0.0f || !std::isfinite(frame.fy) || frame.fy <= 0.0f ||
-        !std::isfinite(frame.cx) || !std::isfinite(frame.cy))
+bool valid_camera_calibration(float fx, float fy, float cx, float cy, const float* m, bool rigid = false) {
+    if (!std::isfinite(fx) || fx <= 0.0f || !std::isfinite(fy) || fy <= 0.0f ||
+        !std::isfinite(cx) || !std::isfinite(cy))
         return false;
-    const float* m = frame.c2w_row_major;
     if (!std::all_of(m, m + 16, [](float x) { return std::isfinite(x); }) ||
         m[12] != 0.0f || m[13] != 0.0f || m[14] != 0.0f || m[15] != 1.0f)
         return false;
-    const double determinant = glm::determinant(glm::dmat3(
-        m[0], m[4], m[8], m[1], m[5], m[9], m[2], m[6], m[10]));
-    return std::isfinite(determinant) && determinant > 1e-6;
+    const glm::dmat3 rotation(m[0], m[4], m[8], m[1], m[5], m[9], m[2], m[6], m[10]);
+    const double determinant = glm::determinant(rotation);
+    if (!std::isfinite(determinant) || determinant <= 1e-6)
+        return false;
+    if (rigid) {
+        constexpr double tolerance = 1e-3;
+        const auto gram = glm::transpose(rotation) * rotation;
+        for (int c = 0; c < 3; ++c)
+            for (int r = 0; r < 3; ++r)
+                if (std::abs(gram[c][r] - (c == r ? 1.0 : 0.0)) > tolerance)
+                    return false;
+    }
+    return true;
 }
 
 void configure_measured_optimizer(VulkanGSTraining& training) {
@@ -382,7 +392,8 @@ VkSplatSessionStatus vksplat_session_admit_rgbd_v1(
         std::memchr(input->source_id, '\0', input->source_id_bytes) ||
         !std::isfinite(input->timestamp_s) || input->timestamp_s < 0.0 || input->expected_generation == 0 ||
         input->width == 0 || input->height == 0 || input->width > kMaxFrameDimension || input->height > kMaxFrameDimension ||
-        reinterpret_cast<uintptr_t>(input->depth_m) % alignof(float) != 0 || !valid_frame_calibration(*input))
+        reinterpret_cast<uintptr_t>(input->depth_m) % alignof(float) != 0 ||
+        !valid_camera_calibration(input->fx, input->fy, input->cx, input->cy, input->c2w_row_major))
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
     const size_t pixels = static_cast<size_t>(input->width) * input->height;
     if (input->rgba_bytes != 4 * pixels || input->depth_values != pixels)
@@ -856,24 +867,23 @@ VkSplatSessionStatus vksplat_session_read_measured_adam_v1(
     return readAdamSnapshot(session, output);
 }
 
-VkSplatSessionStatus vksplat_session_render_measured_v1(
-    VkSplatSession* session, const VkSplatMeasuredRenderV1* input,
-    const VkSplatMeasuredRenderOutputV1* output, VkSplatMeasuredRenderReceiptV1* receipt
-) {
-    if (!session || !aligned(input) || !aligned(output) || !aligned(receipt) ||
-        !input->expected_generation || !input->width || !input->height ||
-        input->width > kMaxFrameDimension || input->height > kMaxFrameDimension)
-        return VKSPLAT_SESSION_INVALID_ARGUMENT;
-    const size_t pixels = static_cast<size_t>(input->width) * input->height;
+namespace {
+template<typename Request>
+bool validRenderBuffers(const Request& input, const VkSplatMeasuredRenderOutputV1* output,
+                        VkSplatMeasuredRenderReceiptV1* receipt) {
+    if (!aligned(output) || !aligned(receipt) || !input.expected_generation || !input.width || !input.height ||
+        input.width > kMaxFrameDimension || input.height > kMaxFrameDimension)
+        return false;
+    const size_t pixels = static_cast<size_t>(input.width) * input.height;
     if (output->pixel_count != pixels || !aligned(output->rgb) || !aligned(output->depth_expected) ||
         !aligned(output->depth_first_surface) || !aligned(output->alpha))
-        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+        return false;
 
     const auto range = [](const void* pointer, size_t bytes) {
         return std::pair{reinterpret_cast<uintptr_t>(pointer), bytes};
     };
     const size_t depth_bytes = pixels * sizeof(float);
-    std::array ranges{range(input, sizeof(*input)), range(output, sizeof(*output)),
+    std::array ranges{range(&input, sizeof(input)), range(output, sizeof(*output)),
         range(receipt, sizeof(*receipt)), range(output->rgb, 3 * depth_bytes),
         range(output->depth_expected, depth_bytes), range(output->depth_first_surface, depth_bytes),
         range(output->alpha, depth_bytes)};
@@ -881,9 +891,73 @@ VkSplatSessionStatus vksplat_session_render_measured_v1(
     for (size_t i = 0; i < ranges.size(); ++i) {
         const auto [start, bytes] = ranges[i];
         if (start > UINTPTR_MAX - bytes || (i && start - ranges[i - 1].first < ranges[i - 1].second))
-            return VKSPLAT_SESSION_INVALID_ARGUMENT;
+            return false;
     }
+    return true;
+}
 
+template<typename SetView>
+VkSplatSessionStatus settleRender(VkSplatSession& session, VkSplatMeasuredRenderReceiptV1 pending,
+                                  const VkSplatMeasuredRenderOutputV1& output, VkSplatMeasuredRenderReceiptV1* receipt,
+                                  SetView set_view, const VkPhysicalDeviceLimits* render_limits = nullptr) {
+    auto& training = session.training;
+    auto& trainer = training.trainer;
+    const bool calibrated = render_limits != nullptr;
+    const float scale = trainer.get_world_to_normalized_scale();
+    if (!(scale > 0.0f) || !std::isfinite(scale) || !std::isfinite(1.0f / scale))
+        return VKSPLAT_SESSION_BAD_STATE;
+    const auto fail = [&](VkSplatSessionStatus status) -> VkSplatSessionStatus {
+        return calibrated && session.map_state == VkSplatSession::MapState::Failed
+            ? VKSPLAT_SESSION_RENDER_QUARANTINED : status;
+    };
+
+    try {
+        const auto initial_uids = calibrated ? trainer.get_splat_uids() : std::vector<uint64_t>{};
+        const auto train_slots = trainer.num_train();
+        const auto adam_step = trainer.get_ago_last_step();
+        if (calibrated && initial_uids.size() != training.buffers.num_splats)
+            return VKSPLAT_SESSION_BAD_STATE;
+        ScopedNativeRenderView saved_view(training);
+        session.map_state = VkSplatSession::MapState::Failed;
+        session.requires_full_queue_drain = true;
+        VulkanGSPipeline::SubmissionProbe submissions(trainer, true);
+        const auto before = PerfTimer::work_counters;
+        set_view();
+        training.render_rgbd(render_limits);
+        const auto after = PerfTimer::work_counters;
+        if (trainer.get_map_generation() != pending.map_generation || !submissions.count ||
+            after.forward_passes - before.forward_passes != 1 ||
+            after.backward_dispatches != before.backward_dispatches)
+            return fail(VKSPLAT_SESSION_VULKAN_ERROR);
+        if (calibrated && (trainer.num_train() != train_slots || trainer.get_ago_last_step() != adam_step ||
+            trainer.get_splat_uids() != initial_uids || training.buffers.num_splats != initial_uids.size() ||
+            after.fence_waits_total - before.fence_waits_total != submissions.count))
+            return VKSPLAT_SESSION_RENDER_QUARANTINED;
+
+        pending.queue_submissions = submissions.count;
+        pending.forward_passes = 1;
+        pending.tile_intersections = after.tile_intersections_last;
+        training.copy_rendered_rgbd(output.rgb, output.depth_expected, output.depth_first_surface, output.alpha);
+        *receipt = pending;
+        session.requires_full_queue_drain = false;
+        session.map_state = VkSplatSession::MapState::Seeded;
+        return VKSPLAT_SESSION_OK;
+    } catch (const std::bad_alloc&) {
+        return fail(VKSPLAT_SESSION_OUT_OF_MEMORY);
+    } catch (const std::runtime_error&) {
+        return fail(VKSPLAT_SESSION_VULKAN_ERROR);
+    } catch (...) {
+        return fail(VKSPLAT_SESSION_INTERNAL_ERROR);
+    }
+}
+}  // namespace
+
+VkSplatSessionStatus vksplat_session_render_measured_v1(
+    VkSplatSession* session, const VkSplatMeasuredRenderV1* input,
+    const VkSplatMeasuredRenderOutputV1* output, VkSplatMeasuredRenderReceiptV1* receipt
+) {
+    if (!session || !aligned(input) || !validRenderBuffers(*input, output, receipt))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
     auto& training = session->training;
     auto& trainer = training.trainer;
     if (session->map_state != VkSplatSession::MapState::Seeded || !training.buffers.num_splats ||
@@ -893,50 +967,64 @@ VkSplatSessionStatus vksplat_session_render_measured_v1(
     if (generation != input->expected_generation)
         return VKSPLAT_SESSION_STALE_GENERATION;
     const auto& camera = trainer.get_train_image(input->train_slot).camera;
-    VkSplatMeasuredRenderReceiptV1 settled{};
-    if (camera.w != input->width || camera.h != input->height ||
-        !copy_finite_row_major(camera.world_view_transform, settled.world_to_camera_normalized_row_major))
+    VkSplatMeasuredRenderReceiptV1 pending{};
+    if (camera.w != static_cast<int>(input->width) || camera.h != static_cast<int>(input->height) ||
+        !copy_finite_row_major(camera.world_view_transform, pending.world_to_camera_normalized_row_major))
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
-    const float scale = trainer.get_world_to_normalized_scale();
-    if (!(scale > 0.0f) || !std::isfinite(scale) || !std::isfinite(1.0f / scale))
+    pending.train_slot = input->train_slot;
+    pending.map_generation = generation;
+    pending.width = input->width;
+    pending.height = input->height;
+    return settleRender(*session, pending, *output, receipt, [&] { training.set_train_image(input->train_slot); });
+}
+
+VkSplatSessionStatus vksplat_session_render_calibrated_camera_v1(
+    VkSplatSession* session, const VkSplatCalibratedCameraRenderV1* input,
+    const VkSplatMeasuredRenderOutputV1* output, VkSplatMeasuredRenderReceiptV1* receipt
+) {
+    if (!session || !aligned(input) || !validRenderBuffers(*input, output, receipt) ||
+        !valid_camera_calibration(input->fx, input->fy, input->cx, input->cy, input->c2w_row_major, true))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    if (session->map_state == VkSplatSession::MapState::Failed)
+        return VKSPLAT_SESSION_RENDER_QUARANTINED;
+    auto& training = session->training;
+    auto& trainer = training.trainer;
+    if (session->map_state != VkSplatSession::MapState::Seeded || !training.buffers.num_splats ||
+        !trainer.requiresStrictResults() || trainer.isCommandBatchInProgress())
         return VKSPLAT_SESSION_BAD_STATE;
+    const auto generation = trainer.get_map_generation();
+    if (generation != input->expected_generation)
+        return VKSPLAT_SESSION_STALE_GENERATION;
 
-    try {
-        const auto saved_uniforms = training.uniforms;
-        const auto* saved_depth = training.current_train_depth_buf;
-        session->map_state = VkSplatSession::MapState::Failed;
-        session->requires_full_queue_drain = true;
-        VulkanGSPipeline::SubmissionProbe submissions(trainer, true);
-        const auto before = PerfTimer::work_counters;
-        training.set_train_image(input->train_slot);
-        training.render_rgbd();
-        const auto after = PerfTimer::work_counters;
-        if (trainer.get_map_generation() != generation || !submissions.count ||
-            after.forward_passes - before.forward_passes != 1 ||
-            after.backward_dispatches != before.backward_dispatches)
-            return VKSPLAT_SESSION_VULKAN_ERROR;
-
-        settled.train_slot = input->train_slot;
-        settled.map_generation = generation;
-        settled.queue_submissions = submissions.count;
-        settled.forward_passes = 1;
-        settled.tile_intersections = after.tile_intersections_last;
-        settled.width = input->width;
-        settled.height = input->height;
-        training.copy_rendered_rgbd(output->rgb, output->depth_expected, output->depth_first_surface, output->alpha);
-        training.uniforms = saved_uniforms;
-        training.current_train_depth_buf = saved_depth;
-        *receipt = settled;
-        session->requires_full_queue_drain = false;
-        session->map_state = VkSplatSession::MapState::Seeded;
-        return VKSPLAT_SESSION_OK;
-    } catch (const std::bad_alloc&) {
-        return VKSPLAT_SESSION_OUT_OF_MEMORY;
-    } catch (const std::runtime_error&) {
-        return VKSPLAT_SESSION_VULKAN_ERROR;
-    } catch (...) {
-        return VKSPLAT_SESSION_INTERNAL_ERROR;
-    }
+    auto view = training.uniforms;
+    trainer.pose_to_uniforms(static_cast<int>(input->height), static_cast<int>(input->width),
+                             input->fx, input->fy, input->cx, input->cy, input->c2w_row_major, view);
+    view.use_tile_list = 0;
+    glm::mat4 transform(1.0f);
+    for (int c = 0; c < 4; ++c)
+        for (int r = 0; r < 4; ++r)
+            transform[c][r] = view.world_view_transform[4*c+r];
+    VkSplatMeasuredRenderReceiptV1 pending{};
+    if (!copy_finite_row_major(transform, pending.world_to_camera_normalized_row_major))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    VkPhysicalDeviceProperties2 properties{};
+    properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    trainer.readPhysicalDeviceIdentity(properties);
+    const auto& limits = properties.properties.limits;
+    const auto& buffers = training.buffers;
+    const auto resident_range = std::max({buffers.pixel_state.deviceBuffer.allocSize,
+                                          buffers.pixel_depth.deviceBuffer.allocSize,
+                                          buffers.n_contributors.deviceBuffer.allocSize});
+    if (!calibratedRenderExtentFits(view, buffers.num_splats, limits) || resident_range > limits.maxStorageBufferRange)
+        return VKSPLAT_SESSION_CAPACITY_EXCEEDED;
+    pending.train_slot = UINT64_MAX;
+    pending.map_generation = generation;
+    pending.width = input->width;
+    pending.height = input->height;
+    return settleRender(*session, pending, *output, receipt, [&] {
+        training.uniforms = view;
+        training.current_train_depth_buf = nullptr;
+    }, &limits);
 }
 
 #ifdef VKSPLAT_C7B_TRANSPORT_FIXTURE

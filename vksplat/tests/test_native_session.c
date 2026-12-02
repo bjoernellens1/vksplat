@@ -66,6 +66,32 @@ int main(void) {
           VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(rgb[0] == 1 && expected[0] == 2 && first_depth[0] == 3 && alpha[0] == 4 &&
           render_receipt.queue_submissions == 99);
+    VkSplatCalibratedCameraRenderV1 camera = {1, 1, 1, 200, 201, 0.5f, 0.5f,
+                                              {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -2, 0, 0, 0, 1}};
+    CHECK(vksplat_session_render_calibrated_camera_v1(first, &camera, &pixels, &render_receipt) ==
+          VKSPLAT_SESSION_BAD_STATE);
+    camera.width = 2;
+    CHECK(vksplat_session_render_calibrated_camera_v1(first, &camera, &pixels, &render_receipt) ==
+          VKSPLAT_SESSION_INVALID_ARGUMENT);
+    camera.width = 1;
+    camera.c2w_row_major[1] = 0.25f;
+    CHECK(vksplat_session_render_calibrated_camera_v1(first, &camera, &pixels, &render_receipt) ==
+          VKSPLAT_SESSION_INVALID_ARGUMENT);
+    camera.c2w_row_major[1] = 0;
+    camera.c2w_row_major[0] = -1;
+    CHECK(vksplat_session_render_calibrated_camera_v1(first, &camera, &pixels, &render_receipt) ==
+          VKSPLAT_SESSION_INVALID_ARGUMENT);
+    camera.c2w_row_major[0] = 1;
+    camera.fx = 0;
+    CHECK(vksplat_session_render_calibrated_camera_v1(first, &camera, &pixels, &render_receipt) ==
+          VKSPLAT_SESSION_INVALID_ARGUMENT);
+    camera.fx = 200;
+    pixels.alpha = rgb + 2;
+    CHECK(vksplat_session_render_calibrated_camera_v1(first, &camera, &pixels, &render_receipt) ==
+          VKSPLAT_SESSION_INVALID_ARGUMENT);
+    pixels.alpha = alpha;
+    CHECK(rgb[0] == 1 && expected[0] == 2 && first_depth[0] == 3 && alpha[0] == 4 &&
+          render_receipt.queue_submissions == 99);
     float xyz[6] = {1}, sh_first[1536] = {2}, sh_second[1536] = {3};
     float rotation[8] = {4}, scales_opacity[8] = {5};
     const VkSplatMeasuredAdamOutputV1 adam = {1, 1536, xyz, sh_first, sh_second, rotation, scales_opacity};

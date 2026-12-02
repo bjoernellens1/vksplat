@@ -123,16 +123,9 @@ inline constexpr size_t rasterKeyReserve(size_t intersections, size_t rows) {
     return std::max(intersections + (intersections >> 1), rows * 16);
 }
 
-inline const char* streamingRasterFallback(size_t intersections, size_t rows, size_t key_bytes,
-                                           size_t tiles, size_t max_groups, size_t max_storage_range,
-                                           size_t retained_range, bool reserve_keys) {
-    // Each projected Gaussian can contribute at most one intersection per tile.
-    // The global prefix table uses a signed 32-bit count.
-    static_assert(kMaxRows * kExtendedTiles < INT32_MAX);
-    if (rows > kMaxRows || tiles != kExtendedTiles || intersections > rows * tiles)
-        return "invalid_intersection_count";
-    if (intersections > tiles * kMaxIntersections)
-        return "window_count_limit";
+inline const char* rasterSortFallback(size_t intersections, size_t rows, size_t key_bytes,
+                                      size_t max_groups, size_t max_storage_range,
+                                      size_t retained_range, bool reserve_keys) {
     const size_t parts = (intersections + kRadixPartition - 1) / kRadixPartition;
     const size_t range_groups = intersections / 256 + 1;
     if (std::max(parts, range_groups) > max_groups)
@@ -144,6 +137,20 @@ inline const char* streamingRasterFallback(size_t intersections, size_t rows, si
         histogram_words > max_storage_range / sizeof(uint32_t))
         return "raster_storage_range";
     return nullptr;
+}
+
+inline const char* streamingRasterFallback(size_t intersections, size_t rows, size_t key_bytes,
+                                           size_t tiles, size_t max_groups, size_t max_storage_range,
+                                           size_t retained_range, bool reserve_keys) {
+    // Each projected Gaussian can contribute at most one intersection per tile.
+    // The global prefix table uses a signed 32-bit count.
+    static_assert(kMaxRows * kExtendedTiles < INT32_MAX);
+    if (rows > kMaxRows || tiles != kExtendedTiles || intersections > rows * tiles)
+        return "invalid_intersection_count";
+    if (intersections > tiles * kMaxIntersections)
+        return "window_count_limit";
+    return rasterSortFallback(intersections, rows, key_bytes, max_groups, max_storage_range,
+                              retained_range, reserve_keys);
 }
 
 inline constexpr size_t layoutBytes(size_t rows, size_t windows) {

@@ -250,6 +250,12 @@ if(VKSPLAT_BUILD_NATIVE_ABI)
             add_test(NAME native_command_discard_cpu COMMAND test_native_command_discard)
             set_tests_properties(native_command_discard_cpu PROPERTIES
                 ENVIRONMENT "VK_DRIVER_FILES=/dev/null;VK_ICD_FILENAMES=/dev/null")
+            add_executable(test_native_render_state tests/test_native_render_state.cpp
+                $<TARGET_OBJECTS:vksplat_native_core>)
+            target_link_libraries(test_native_render_state PRIVATE Vulkan::Vulkan glm::glm Threads::Threads)
+            target_compile_definitions(test_native_render_state PRIVATE ${VKSPLAT_PLATFORM})
+            target_include_directories(test_native_render_state PRIVATE src)
+            add_test(NAME native_render_state_cpu COMMAND test_native_render_state)
             add_executable(test_native_loss_readback tests/test_native_loss_readback.cpp
                 $<TARGET_OBJECTS:vksplat_native_core>)
             target_link_libraries(test_native_loss_readback PRIVATE Vulkan::Vulkan glm::glm Threads::Threads)

@@ -33,7 +33,7 @@ void VulkanGSTraining::projection_forward(bool profile_counters) {
     }
 }
 
-void VulkanGSTraining::process_tiles() {
+void VulkanGSTraining::process_tiles(const VkPhysicalDeviceLimits* render_limits) {
     auto deviceGuard = DeviceGuard(&trainer);
 
     // calculate index buffer offset (prefix sum)
@@ -44,6 +44,10 @@ void VulkanGSTraining::process_tiles() {
     }
     if (buffers.num_indices == 0)
         return;
+    if (render_limits) {
+        const size_t tiles = static_cast<size_t>(uniforms.grid_width) * uniforms.grid_height;
+        trainer.checkRasterSortCapacity(buffers, tiles, *render_limits, false);
+    }
 
     // generate keys
     try {
@@ -112,14 +116,14 @@ void VulkanGSTraining::forward() {
     rasterize_forward();
 }
 
-void VulkanGSTraining::render_rgbd() {
+void VulkanGSTraining::render_rgbd(const VkPhysicalDeviceLimits* render_limits) {
     const size_t pixels = static_cast<size_t>(uniforms.image_height) * uniforms.image_width;
     if (!buffers.num_splats || !pixels)
         return;
     {
         auto deviceGuard = DeviceGuard(&trainer);
         projection_forward();
-        process_tiles();
+        process_tiles(render_limits);
         trainer.executeRasterizeForwardDepth(uniforms, buffers);
     }
     for (auto* buffer : {&buffers.pixel_state, &buffers.pixel_depth}) {

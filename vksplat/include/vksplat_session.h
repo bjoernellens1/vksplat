@@ -33,6 +33,7 @@ enum {
     VKSPLAT_SESSION_CAPACITY_EXCEEDED = 9,
     VKSPLAT_SESSION_OPTIMIZER_QUARANTINED = 10,
     VKSPLAT_SESSION_STALE_OPTIMIZER_CURSOR = 11,
+    VKSPLAT_SESSION_RENDER_QUARANTINED = 12,
 };
 
 VKSPLAT_SESSION_API uint32_t vksplat_session_abi_version(void);
@@ -222,6 +223,29 @@ typedef struct VkSplatMeasuredRenderReceiptV1 {
  * unchanged on failure. A native work failure quarantines the session. */
 VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_render_measured_v1(
     VkSplatSession *session, const VkSplatMeasuredRenderV1 *input,
+    const VkSplatMeasuredRenderOutputV1 *output, VkSplatMeasuredRenderReceiptV1 *receipt
+);
+
+typedef struct VkSplatCalibratedCameraRenderV1 {
+    uint64_t expected_generation;
+    uint32_t width;
+    uint32_t height;
+    float fx;
+    float fy;
+    float cx;
+    float cy;
+    float c2w_row_major[16];
+} VkSplatCalibratedCameraRenderV1;
+
+/* Renders a calibrated pinhole camera on a seeded map. The row-major rigid
+ * camera-to-world pose uses world metres and +Z forward. The camera has no
+ * train slot and requires no image input. Success returns train_slot ==
+ * UINT64_MAX with the same RGB-D/alpha output layout as render_measured_v1.
+ * Argument, generation and known pre-work refusals leave the owner usable.
+ * All failures leave output untouched. RENDER_QUARANTINED indicates that
+ * native settlement is unproved or the session was already quarantined. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_render_calibrated_camera_v1(
+    VkSplatSession *session, const VkSplatCalibratedCameraRenderV1 *input,
     const VkSplatMeasuredRenderOutputV1 *output, VkSplatMeasuredRenderReceiptV1 *receipt
 );
 

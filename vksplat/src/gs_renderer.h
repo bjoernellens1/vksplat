@@ -99,6 +99,8 @@ public:
                                     DeterministicBackward::WindowLayout layout = DeterministicBackward::WindowLayout::Standard,
                                     bool allow_legacy_group_freeze = false);
     void checkStreamingRasterCapacity(const VulkanGSPipelineBuffers& buffers, size_t tiles) const;
+    void checkRasterSortCapacity(const VulkanGSPipelineBuffers& buffers, size_t tiles,
+                                 const VkPhysicalDeviceLimits& limits, bool streaming) const;
     bool supportsPerSplatProbeControls(const VulkanGSRendererUniforms& uniforms,
                                       const VulkanGSPipelineBuffers& buffers, bool external_strategy,
                                       bool allow_legacy_group_freeze) const;

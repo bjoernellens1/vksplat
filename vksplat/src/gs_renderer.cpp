@@ -706,17 +706,26 @@ bool VulkanGSRenderer::preparePerSplatProbeShaders(bool windowed) {
 }
 
 void VulkanGSRenderer::checkStreamingRasterCapacity(const VulkanGSPipelineBuffers& buffers, size_t tiles) const {
-    using namespace DeterministicBackward;
     VkPhysicalDeviceProperties properties{};
     vkGetPhysicalDeviceProperties(physical_device, &properties);
+    checkRasterSortCapacity(buffers, tiles, properties.limits, true);
+}
+
+void VulkanGSRenderer::checkRasterSortCapacity(const VulkanGSPipelineBuffers& buffers, size_t tiles,
+                                                const VkPhysicalDeviceLimits& limits, bool streaming) const {
+    using namespace DeterministicBackward;
     const auto retained_range = std::max({
         buffers.sorting_keys_1.deviceBuffer.allocSize, buffers.sorting_keys_2.deviceBuffer.allocSize,
         buffers.sorting_gauss_idx_1.deviceBuffer.allocSize, buffers.sorting_gauss_idx_2.deviceBuffer.allocSize,
         buffers._sorting_histogram_cumsum.deviceBuffer.allocSize});
     const bool reserve_keys = buffers.num_indices > buffers.sorting_keys_1.deviceBuffer.allocSize / sizeof(sortingKey_t);
-    const char* reason = streamingRasterFallback(buffers.num_indices, buffers.num_splats, sizeof(sortingKey_t),
-        tiles, properties.limits.maxComputeWorkGroupCount[0], properties.limits.maxStorageBufferRange,
-        retained_range, reserve_keys);
+    if (!streaming && buffers.num_indices > buffers.num_splats * tiles)
+        throw std::runtime_error("invalid_intersection_count");
+    const char* reason = streaming
+        ? streamingRasterFallback(buffers.num_indices, buffers.num_splats, sizeof(sortingKey_t),
+            tiles, limits.maxComputeWorkGroupCount[0], limits.maxStorageBufferRange, retained_range, reserve_keys)
+        : rasterSortFallback(buffers.num_indices, buffers.num_splats, sizeof(sortingKey_t),
+            limits.maxComputeWorkGroupCount[0], limits.maxStorageBufferRange, retained_range, reserve_keys);
     if (reason) {
         if (std::strcmp(reason, "invalid_intersection_count") == 0)
             throw std::runtime_error(reason);
