@@ -134,11 +134,20 @@ int main(int argc, char** argv) {
         return uids;
     };
     admit(0, false);
-    const auto initial = append_measured(Rows(24, seeded.world_to_normalized_row_major, 0, .65f), 0);
+    Rows initial_rows(24, seeded.world_to_normalized_row_major, 0, .65f);
+    initial_rows.opacity[0] = 1e-6f;
+    initial_rows.scales[3] *= 8;
+    initial_rows.scales[8] *= .01f; // Thin planar control with equal long and middle axes.
+    const auto initial = append_measured(initial_rows, 0);
     const VkSplatTrainSlotDepthOptimizeV1 measured_in{{generation, 0, step, 0}, .5f, .1f};
     VkSplatTrainSlotDepthOptimizeReceiptV1 depth_out{};
     require(vksplat_session_optimize_train_slot_depth_v1(handle, &measured_in, &depth_out), "measured optimize");
     assert(depth_out.step.optimizer_step == ++step);
+
+    const VkSplatAdcStepConfigV1 measured_config{generation, 0, 0, 0, 1, 4, 0, 0};
+    VkSplatAdcStepReceiptV1 no_op{};
+    require(vksplat_session_adc_step_v1(handle, &measured_config, &no_op), "measured no-op ADC");
+    assert(no_op.generation_after == generation && no_op.live_splats_after == map.num_splats);
 
     const Rows prior(3, seeded.world_to_normalized_row_major, .15f, .35f);
     const VkSplatSpeculativeAppendV1 proposal{generation, prior.opacity.size(), step, 0,
@@ -245,6 +254,86 @@ int main(int argc, char** argv) {
         assert(checked[i].splat_state == expected_states[i] && checked[i].param_mask == expected_masks[i]);
         assert(checked[i].group_id == (i == 0 || i == 4 ? 3 : published.group_id));
     }
+    const Adam before_adc(handle, generation, step);
+    const auto next_uid = trainer.get_next_splat_uid();
+    const float max_scale = initial_rows.scales[3] * 0.6f;
+    const VkSplatAdcStepConfigV1 adc{generation, 0, .0001f, 0.0005f, max_scale, 2, 1, VKSPLAT_ADC_ENABLE_ALL};
+    VkSplatAdcStepReceiptV1 adc_out{};
+    require(vksplat_session_adc_step_v1(handle, &adc, &adc_out), "mixed split, prune and clamp ADC");
+    assert(adc_out.generation_before == generation && adc_out.generation_after == ++generation);
+    assert(adc_out.splits_applied == 1 && adc_out.pruned_measured == 1 && adc_out.rods_clamped > 0);
+    assert(adc_out.protected_priors_untouched == 3 && adc_out.live_splats_after == n &&
+           trainer.get_splat_uids().back() == next_uid);
+    assert(vksplat_session_adc_step_v1(handle, &adc, &adc_out) == VKSPLAT_SESSION_STALE_GENERATION);
+    assert(adc_out.generation_after == generation);
+
+    std::vector<uint64_t> after_uids(n);
+    std::vector<int32_t> after_groups(n);
+    std::vector<float> after_xyz(3*n), after_sh(48*n), after_rotation(4*n), after_scale(4*n);
+    const VkSplatMeasuredMapOutputV1 after_read{n, after_uids.data(), after_xyz.data(), after_sh.data(),
+        after_rotation.data(), after_scale.data(), after_groups.data()};
+    require(vksplat_session_read_measured_map_v1(handle, generation, &after_read), "ADC map readback");
+    assert(!std::binary_search(after_uids.begin(), after_uids.end(), initial.front()));
+    assert(after_uids.back() == next_uid && after_groups.back() == 3);
+    const Adam after_adc(handle, generation, step);
+    const auto same = [](const auto& a, size_t i, const auto& b, size_t j, size_t count) {
+        return std::memcmp(a.data() + i, b.data() + j, count * sizeof(float)) == 0;
+    };
+    const auto sh_offset = [](size_t row, size_t band) {
+        return ((row / SH_REORDER_SIZE * 12 + band) * SH_REORDER_SIZE + row % SH_REORDER_SIZE) * 4;
+    };
+    const auto check_adam_row = [&](const Adam& a, size_t old, const Adam& b, size_t now) {
+        assert(same(a.xyz, 6*old, b.xyz, 6*now, 6));
+        assert(same(a.rotations, 8*old, b.rotations, 8*now, 8));
+        assert(same(a.scale_opacity, 8*old, b.scale_opacity, 8*now, 8));
+        for (size_t band = 0; band < 12; ++band) {
+            assert(same(a.sh_first, sh_offset(old, band), b.sh_first, sh_offset(now, band), 4));
+            assert(same(a.sh_second, sh_offset(old, band), b.sh_second, sh_offset(now, band), 4));
+        }
+    };
+    const auto prior_perms = trainer.read_checked_geometry_permissions(map, predicted, std::size(predicted));
+    for (size_t i = 0; i < std::size(predicted); ++i) {
+        const auto old = std::lower_bound(uids.begin(), uids.end(), predicted[i]) - uids.begin();
+        const auto now = std::lower_bound(after_uids.begin(), after_uids.end(), predicted[i]) - after_uids.begin();
+        assert(now == old - 1 && after_uids[now] == predicted[i] && after_groups[now] == published.group_id);
+        assert(same(xyz, 3*old, after_xyz, 3*now, 3));
+        assert(same(sh, 48*old, after_sh, 48*now, 48));
+        assert(same(rotations, 4*old, after_rotation, 4*now, 4));
+        assert(same(scale_opacity, 4*old, after_scale, 4*now, 4));
+        check_adam_row(before_adc, old, after_adc, now);
+        assert(prior_perms[i].group_id == published.group_id &&
+               prior_perms[i].splat_state == expected_states[i + 1] &&
+               prior_perms[i].param_mask == expected_masks[i + 1]);
+    }
+
+    // The real split child has zero Adam in every family.
+    Adam zeros = after_adc;
+    for (auto* values : {&zeros.xyz, &zeros.rotations, &zeros.scale_opacity, &zeros.sh_first, &zeros.sh_second})
+        std::fill(values->begin(), values->end(), 0.0f);
+    check_adam_row(zeros, n - 1, after_adc, n - 1);
+    for (size_t row = 0; row < n; ++row) {
+        if (after_groups[row] != 3)
+            continue;
+        std::array<float, 3> sizes{after_scale[4*row], after_scale[4*row + 1], after_scale[4*row + 2]};
+        std::sort(sizes.begin(), sizes.end());
+        assert(sizes[2] <= max_scale && sizes[2] <= 2 * sizes[1]);
+    }
+
+    const VkSplatUidPermissionRowV1 promoted_after_adc{predicted[2], published.group_id, 0, 0, 3, 0x30, 0};
+    const VkSplatUidPermissionBatchV1 promote_after_adc{generation, &promoted_after_adc, 1, step};
+    require(vksplat_session_set_uid_permissions_v1(handle, &promote_after_adc, &permissions),
+            "promote shifted UID after ADC");
+    assert(permissions.generation_after == ++generation);
+    suppress(predicted[2]);
+    admit(slot_count, false);
+    const auto suffix = append_measured(Rows(1, seeded.world_to_normalized_row_major, .17f, .65f), slot_count);
+    assert(suffix.front() == next_uid + 1);
+    optimize(slot_count, false, true);
+    std::printf("PASS ADC split=%llu prune=%llu clamp=%llu protected=%llu\n",
+        static_cast<unsigned long long>(adc_out.splits_applied),
+        static_cast<unsigned long long>(adc_out.pruned_measured),
+        static_cast<unsigned long long>(adc_out.rods_clamped),
+        static_cast<unsigned long long>(adc_out.protected_priors_untouched));
     std::printf("PASS mixed lifecycle: %llu train slots, %u optimizer cursors, "
                 "%zu live UIDs, zero-verified dispatch %llu/%llu, verified Adam skips %llu\n",
         static_cast<unsigned long long>(slot_count), step, n,

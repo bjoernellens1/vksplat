@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include "gs_renderer.h"
 
 #include "colmap_reader.h"
@@ -14,6 +15,8 @@
 
 
 // see simple_trainer.py for details
+struct VulkanGSDefaultStrategyUniforms;
+
 struct TrainerConfig {
 
     std::string output_dir;
@@ -230,6 +233,13 @@ public:
     void executeFusedProjectionBackwardOptimizerStep(const TrainerConfig &config, const VulkanGSRendererUniforms& uniforms, VulkanGSPipelineBuffers& buffers, int step);
 
     void executeDefaultPostBackward(const TrainerConfig &config, const VulkanGSRendererUniforms& renderer_uniforms, VulkanGSPipelineBuffers& buffers, int step);
+    struct AdcScaleEdit {
+        uint32_t row;
+        std::array<float, 3> scales;
+    };
+    void applyMeasuredAdc(VulkanGSPipelineBuffers& buffers, int32_t measured_group,
+                          const std::vector<uint32_t>& keep, const std::vector<uint32_t>& split,
+                          const std::vector<AdcScaleEdit>& scale_edits);
     void executeMCMCStrategyPass(
         const TrainerConfig &config,
         VulkanGSPipelineBuffers& buffers,
@@ -934,9 +944,10 @@ private:
     std::vector<uint64_t> rayguard_uids_;
     void syncRayGuardEvidenceOnDevice(VulkanGSPipelineBuffers& buffers);
     std::vector<int32_t> compact_by_keep_indices(
-        VulkanGSPipelineBuffers& buffers,
-        const std::vector<uint32_t>& keep
-    );
+        VulkanGSPipelineBuffers& buffers, const std::vector<uint32_t>& keep, bool publish_generation = true);
+    void dispatchDefaultSplit(VulkanGSPipelineBuffers& buffers, const VulkanGSDefaultStrategyUniforms& uniforms,
+                              const DeviceBuffer& parents);
+    void applyAdcScaleEdits(VulkanGSPipelineBuffers& buffers, const std::vector<AdcScaleEdit>& edits);
 
     // Reusable device buffers for appearance_init.slang
     Buffer<float> appear_means_;

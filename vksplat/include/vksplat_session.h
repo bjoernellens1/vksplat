@@ -641,6 +641,39 @@ VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_optimize_mixed_train_sl
     VkSplatMixedOptimizeReceiptV1 *out
 );
 
+enum {
+    VKSPLAT_ADC_ENABLE_SPLIT = 1u << 0,
+    VKSPLAT_ADC_ENABLE_PRUNE = 1u << 1,
+    VKSPLAT_ADC_ENABLE_ROD_CLAMP = 1u << 2,
+    VKSPLAT_ADC_ENABLE_ALL = 7u,
+};
+
+typedef struct VkSplatAdcStepConfigV1 {
+    uint64_t expected_map_generation;
+    float split_grad_thresh;
+    float split_scale_thresh;
+    float prune_opacity_thresh;
+    float max_scale_normalized;
+    float max_rod_ratio;
+    uint32_t max_splits;
+    uint32_t flags;
+} VkSplatAdcStepConfigV1;
+
+typedef struct VkSplatAdcStepReceiptV1 {
+    uint64_t generation_before, generation_after;
+    uint64_t live_splats_before, live_splats_after;
+    uint64_t splits_applied, pruned_measured, rods_clamped, protected_priors_untouched;
+} VkSplatAdcStepReceiptV1;
+
+/* Measured group 3 only. Split uses the most recent settled concurrent
+ * projected gradient at this generation. Scale is linear and normalized.
+ * Compaction preserves surviving UIDs independently of their row indices.
+ * An edited packet advances generation once and retains the optimizer cursor.
+ * A settled no-op keeps the generation. Refusals leave the receipt unchanged. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_adc_step_v1(
+    VkSplatSession* session, const VkSplatAdcStepConfigV1* config, VkSplatAdcStepReceiptV1* out
+);
+
 typedef struct VkSplatMeasuredAdamOutputV1 {
     uint64_t splat_count;
     uint64_t sh_values;

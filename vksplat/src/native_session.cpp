@@ -170,6 +170,7 @@ struct VkSplatSession {
     double last_frame_timestamp_s = -std::numeric_limits<double>::infinity();
     uint64_t last_measured_append_slot = UINT64_MAX;
     NativeOptimizerCursor optimizer;
+    bool adc_gradients_valid = false;
     bool requires_full_queue_drain = false;
     uint32_t mode1_freeze_flags = 0;
     struct SpeculativeRange { uint64_t first_uid, last_uid; };
@@ -1134,6 +1135,7 @@ VkSplatSessionStatus settleOptimizer(VkSplatSession& session, const VkSplatMeasu
                 after.tile_intersections_last,
                 input.optimizer_step, input.backward_mode, loss};
         session.optimizer.commit(input.train_slot, session.last_measured_append_slot, generation);
+        session.adc_gradients_valid = !windowed && !empty_view;
         session.requires_full_queue_drain = false;
         session.map_state = VkSplatSession::MapState::Seeded;
         return VKSPLAT_SESSION_OK;
@@ -1525,20 +1527,28 @@ bool matchesSpeculativeRows(const VkSplatSession& session, const std::vector<uin
         return false;
     uint64_t previous_last = seed_rows;
     for (const auto& range : ranges) {
-        if (range.first_uid <= previous_last || range.last_uid < range.first_uid || range.last_uid > uids.size())
+        if (range.first_uid <= previous_last || range.last_uid < range.first_uid || range.last_uid > uids.back())
             return false;
         previous_last = range.last_uid;
     }
     size_t index = 0;
+    uint64_t next_prior = ranges.front().first_uid;
+    uint64_t previous_uid = 0;
     for (size_t row = 0; row < uids.size(); ++row) {
         const auto uid = uids[row];
-        if (uid != row + 1)
+        if (uid <= previous_uid || (row < seed_rows && uid != row + 1))
             return false;
+        previous_uid = uid;
         int32_t expected_group = row < seed_rows ? -1 : kMeasuredResidualGroup;
-        if (index < ranges.size() && uid >= ranges[index].first_uid) {
+        if (index < ranges.size() && uid >= next_prior) {
+            if (uid != next_prior)
+                return false;
             expected_group = kFirstSpeculativeGroup + static_cast<int32_t>(index);
-            if (uid == ranges[index].last_uid)
-                ++index;
+            if (uid < ranges[index].last_uid) {
+                ++next_prior;
+            } else if (++index < ranges.size()) {
+                next_prior = ranges[index].first_uid;
+            }
         }
         if (groups[row] != expected_group)
             return false;
@@ -2484,13 +2494,17 @@ VkSplatSessionStatus vksplat_session_set_uid_permissions_v1(
         std::vector<uint32_t> next_states, next_masks;
         next_states.reserve(input->row_count);
         next_masks.reserve(input->row_count);
+        const auto row_for_uid = [&](uint64_t uid) {
+            const auto row = std::lower_bound(resident_uids.begin(), resident_uids.end(), uid);
+            return static_cast<size_t>(row - resident_uids.begin());
+        };
         const auto& suppressed = session->suppressed_speculative_uids;
         for (size_t i = 0; i < input->row_count; ++i) {
             const auto& row = input->rows[i];
             if (!ownsSpeculativeUid(*session, {generation, row.uid, cursor, row.expected_group}) ||
-                std::binary_search(suppressed.begin(), suppressed.end(), row.uid) || row.uid < resident_uids.front())
+                std::binary_search(suppressed.begin(), suppressed.end(), row.uid))
                 return VKSPLAT_SESSION_BAD_STATE;
-            const auto index = row.uid - resident_uids.front();
+            const auto index = row_for_uid(row.uid);
             if (index >= live || resident_uids[index] != row.uid || groups[index] != row.expected_group ||
                 (index < states.size() ? states[index] : kLegacySplatState) != row.expected_state ||
                 (mask_count ? masks[index] : TrainerConfig::PG_PARAM_ALL) != row.expected_mask)
@@ -2529,7 +2543,7 @@ VkSplatSessionStatus vksplat_session_set_uid_permissions_v1(
         const auto matches_activation = [&](const auto& device, bool after) {
             for (size_t i = 0; i < device.size(); ++i) {
                 const auto& row = device[i];
-                if (row.group_id != groups[uids[i] - resident_uids.front()] ||
+                if (row.group_id != groups[row_for_uid(uids[i])] ||
                     row.group_state != kImaginedGroupState ||
                     row.splat_state != (after ? kUnverifiedSplatState : kLegacySplatState) ||
                     row.param_mask != (after ? 0u : TrainerConfig::PG_PARAM_ALL))
@@ -2555,6 +2569,173 @@ VkSplatSessionStatus vksplat_session_set_uid_permissions_v1(
 
         finishSpeculativeWork(*session);
         *out = {generation, generation + 1, submissions.count, cursor, input->row_count};
+        return VKSPLAT_SESSION_OK;
+    } catch (const std::bad_alloc&) {
+        return checkedFailure(*session, true, VKSPLAT_SESSION_OUT_OF_MEMORY);
+    } catch (...) {
+        return checkedFailure(*session, true, VKSPLAT_SESSION_INTERNAL_ERROR);
+    }
+}
+
+namespace {
+static_assert(sizeof(VkSplatAdcStepConfigV1) == 40);
+static_assert(sizeof(VkSplatAdcStepReceiptV1) == 64);
+
+bool validAdcConfig(const VkSplatAdcStepConfigV1& config) {
+    return config.expected_map_generation && !(config.flags & ~VKSPLAT_ADC_ENABLE_ALL) &&
+        std::isfinite(config.split_grad_thresh) && config.split_grad_thresh >= 0.0f &&
+        std::isfinite(config.split_scale_thresh) && config.split_scale_thresh >= 0.0f &&
+        std::isfinite(config.prune_opacity_thresh) && config.prune_opacity_thresh >= 0.0f &&
+        config.prune_opacity_thresh <= 1.0f && std::isfinite(config.max_scale_normalized) &&
+        config.max_scale_normalized > 0.0f && std::isfinite(config.max_rod_ratio) && config.max_rod_ratio >= 1.0f;
+}
+
+struct AdcPlan {
+    std::vector<uint32_t> keep;
+    std::vector<uint32_t> split;
+    std::vector<VulkanGSTrainer::AdcScaleEdit> clamp;
+};
+
+AdcPlan planMeasuredAdc(VkSplatSession& session, const VkSplatAdcStepConfigV1& config) {
+    auto& trainer = session.training.trainer;
+    const auto& map = session.training.buffers;
+    const auto& groups = trainer.get_splat_group_ids();
+    const auto live = map.num_splats;
+    std::vector<std::array<float, 4>> scales_opacity(live);
+    using Source = VulkanGSPipeline::DeviceReadbackSource;
+    trainer.downloadDeviceSlice(map.scales_opacs.deviceBuffer, 0, scales_opacity.data(),
+                                live * sizeof(scales_opacity[0]), Source::TransferAndComputeWrite);
+    std::vector<std::array<float, 2>> gradients;
+    const bool split_enabled = config.flags & VKSPLAT_ADC_ENABLE_SPLIT;
+    const bool fresh_gradient = session.adc_gradients_valid &&
+        session.optimizer.last_optimized_generation == config.expected_map_generation;
+    if (split_enabled && config.max_splits && fresh_gradient) {
+        gradients.resize(live);
+        trainer.downloadDeviceSlice(map.v_xy_vs.deviceBuffer, 0, gradients.data(),
+                                    live * sizeof(gradients[0]), Source::TransferAndComputeWrite);
+    }
+    const auto& uniforms = session.training.uniforms;
+    const bool prune_enabled = config.flags & VKSPLAT_ADC_ENABLE_PRUNE;
+    const bool clamp_enabled = config.flags & VKSPLAT_ADC_ENABLE_ROD_CLAMP;
+    auto measured = std::count(groups.begin(), groups.end(), kMeasuredResidualGroup);
+
+    AdcPlan plan;
+    plan.keep.reserve(live);
+    for (size_t row = 0; row < live; ++row) {
+        if (groups[row] != kMeasuredResidualGroup) {
+            plan.keep.push_back(static_cast<uint32_t>(row));
+            continue;
+        }
+        const auto& [x, y, z, opacity] = scales_opacity[row];
+        if (!std::isfinite(opacity))
+            throw std::runtime_error("Measured ADC received nonfinite opacity");
+        if (prune_enabled && opacity < config.prune_opacity_thresh && measured > 1) {
+            --measured;
+            continue;
+        }
+
+        const std::array<float, 3> original{x, y, z};
+        if (!std::all_of(original.begin(), original.end(), [](float v) { return std::isfinite(v) && v > 0.0f; }))
+            throw std::runtime_error("Measured ADC received invalid linear scales");
+        auto scales = original;
+        if (clamp_enabled) {
+            for (float& scale : scales)
+                scale = std::min(scale, config.max_scale_normalized);
+            std::array<size_t, 3> order{0, 1, 2};
+            std::sort(order.begin(), order.end(), [&](size_t i, size_t j) { return scales[i] < scales[j]; });
+            scales[order[2]] = std::min(scales[order[2]], config.max_rod_ratio * scales[order[1]]);
+            if (scales != original)
+                plan.clamp.push_back({static_cast<uint32_t>(row), scales});
+        }
+        if (!gradients.empty() && plan.split.size() < config.max_splits &&
+            *std::max_element(original.begin(), original.end()) > config.split_scale_thresh) {
+            const auto [gx, gy] = gradients[row];
+            const float gradient = 0.5f * std::hypot(gx * uniforms.image_width, gy * uniforms.image_height);
+            if (std::isfinite(gradient) && gradient > config.split_grad_thresh)
+                plan.split.push_back(static_cast<uint32_t>(plan.keep.size()));
+        }
+        plan.keep.push_back(static_cast<uint32_t>(row));
+    }
+    const auto max_children = std::min(kMaxMeasuredAppendRows - plan.keep.size(),
+                                      UINT64_MAX - trainer.get_next_splat_uid());
+    if (plan.split.size() > max_children)
+        plan.split.resize(max_children);
+    return plan;
+}
+}  // namespace
+
+VkSplatSessionStatus vksplat_session_adc_step_v1(
+    VkSplatSession* session, const VkSplatAdcStepConfigV1* config, VkSplatAdcStepReceiptV1* out
+) {
+    if (!session || !aligned(config) || !aligned(out) ||
+        !distinctSpans(std::array{spanOf(config, sizeof(*config)), spanOf(out, sizeof(*out))}) ||
+        !validAdcConfig(*config))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    const auto generation = config->expected_map_generation;
+    const auto cursor = session->optimizer.committed_step;
+    const auto status = speculativeBoundary(*session, generation, cursor);
+    if (status != VKSPLAT_SESSION_OK)
+        return status;
+
+    auto& trainer = session->training.trainer;
+    auto& map = session->training.buffers;
+    const auto live = map.num_splats;
+    const auto& uids = trainer.get_splat_uids();
+    const auto& groups = trainer.get_splat_group_ids();
+    const auto& masks = trainer.get_per_gaussian_param_masks_host();
+    const auto& states = trainer.get_splat_states();
+    if (!cursor || !live || live > kMaxMeasuredAppendRows || generation == UINT64_MAX ||
+        trainer.get_num_anchored_splats() || groups.size() != live || uids.size() != live ||
+        !std::is_sorted(uids.begin(), uids.end()) || std::adjacent_find(uids.begin(), uids.end()) != uids.end() ||
+        (!masks.empty() && masks.size() != live) || trainer.get_per_gaussian_param_mask_count() != masks.size() ||
+        (!states.empty() && states.size() != live))
+        return VKSPLAT_SESSION_BAD_STATE;
+    if (session->speculative_groups.empty()
+            ? !isMeasuredOptimizerMap(groups, session->muted_seed_splats, live)
+            : !matchesSpeculativeRows(*session, uids, groups))
+        return VKSPLAT_SESSION_BAD_STATE;
+    if (map.group_state.size() <= static_cast<size_t>(kMeasuredResidualGroup) ||
+        map.group_state[kMeasuredResidualGroup] != 0u)
+        return VKSPLAT_SESSION_BAD_STATE;
+    for (size_t row = session->muted_seed_splats; row < live; ++row) {
+        if (groups[row] == kMeasuredResidualGroup &&
+            ((!masks.empty() && masks[row] != TrainerConfig::PG_PARAM_ALL) ||
+             (!states.empty() && states[row] != kLegacySplatState && states[row] != kMeasuredActiveSplatState)))
+            return VKSPLAT_SESSION_BAD_STATE;
+    }
+
+    try {
+        const auto before = PerfTimer::work_counters;
+        const auto next_uid = trainer.get_next_splat_uid();
+        const auto slots = trainer.num_train();
+        const auto prior_count = std::count_if(groups.begin(), groups.end(),
+            [](int32_t group) { return group >= kFirstSpeculativeGroup; });
+        beginSpeculativeWork(*session);
+        const auto plan = planMeasuredAdc(*session, *config);
+        const auto pruned = live - plan.keep.size();
+        const bool changed = pruned || !plan.split.empty() || !plan.clamp.empty();
+        const auto expected_generation = generation + changed;
+        const auto expected_live = plan.keep.size() + plan.split.size();
+
+        std::vector<uint64_t> expected_uids;
+        expected_uids.reserve(expected_live);
+        for (const auto row : plan.keep)
+            expected_uids.push_back(uids[row]);
+        for (size_t i = 0; i < plan.split.size(); ++i)
+            expected_uids.push_back(next_uid + i);
+
+        trainer.applyMeasuredAdc(map, kMeasuredResidualGroup, plan.keep, plan.split, plan.clamp);
+        const auto& after = PerfTimer::work_counters;
+        if (trainer.get_map_generation() != expected_generation || map.num_splats != expected_live ||
+            trainer.get_next_splat_uid() != next_uid + plan.split.size() || uids != expected_uids ||
+            trainer.num_train() != slots || session->optimizer.committed_step != cursor ||
+            before.forward_passes != after.forward_passes || before.backward_dispatches != after.backward_dispatches ||
+            (!session->speculative_groups.empty() && !matchesSpeculativeRows(*session, uids, groups)))
+            return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
+
+        finishSpeculativeWork(*session);
+        *out = {generation, expected_generation, live, expected_live, plan.split.size(), pruned,
+                plan.clamp.size(), static_cast<uint64_t>(prior_count)};
         return VKSPLAT_SESSION_OK;
     } catch (const std::bad_alloc&) {
         return checkedFailure(*session, true, VKSPLAT_SESSION_OUT_OF_MEMORY);

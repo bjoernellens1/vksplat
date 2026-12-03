@@ -354,6 +354,15 @@ int main(void) {
     CHECK(check_speculative_refusals(first) == 0);
     CHECK(check_uid_permission_refusals(first) == 0);
     CHECK(check_mixed_optimizer_refusals(first) == 0);
+    _Static_assert(sizeof(VkSplatAdcStepConfigV1) == 40, "ADC config layout");
+    _Static_assert(sizeof(VkSplatAdcStepReceiptV1) == 64, "ADC receipt layout");
+    VkSplatAdcStepConfigV1 adc = {1, 0.0002f, 0.08f, 0.005f, 0.3f, 4.0f, 16, VKSPLAT_ADC_ENABLE_ALL};
+    VkSplatAdcStepReceiptV1 adc_result = {.generation_before = 99};
+    CHECK(vksplat_session_adc_step_v1(first, &adc, &adc_result) == VKSPLAT_SESSION_BAD_STATE);
+    adc.max_rod_ratio = NAN;
+    CHECK(vksplat_session_adc_step_v1(first, &adc, &adc_result) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(adc_result.generation_before == 99);
+
     vksplat_session_destroy(first);
     generation = 99;
     CHECK(vksplat_session_get_map_generation(second, &generation) == VKSPLAT_SESSION_OK);

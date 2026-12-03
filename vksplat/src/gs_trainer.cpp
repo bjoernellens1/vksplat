@@ -3303,6 +3303,95 @@ void VulkanGSTrainer::barrierAllGaussParams(VulkanGSPipelineBuffers& buffers) {
     }, COMPUTE_SHADER_READ_WRITE);
 }
 
+void VulkanGSTrainer::dispatchDefaultSplit(
+    VulkanGSPipelineBuffers& buffers, const VulkanGSDefaultStrategyUniforms& uniforms,
+    const DeviceBuffer& parents
+) {
+    DEVICE_GUARD;
+    memoryBarrier(TRANSFER_COMPUTE_SHADER_READ_WRITE, COMPUTE_SHADER_READ_WRITE);
+    executeCompute(
+        {{uniforms.num_splats - uniforms.old_num_splats, 256}},
+        &uniforms, sizeof(uniforms), pipeline_default.split,
+        {
+            parents, buffers.xyz_ws.deviceBuffer, buffers.sh_coeffs.deviceBuffer,
+            buffers.rotations.deviceBuffer, buffers.scales_opacs.deviceBuffer, buffers.g_xyz_ws.deviceBuffer,
+            buffers.g_sh_coeffs_1.deviceBuffer, buffers.g_sh_coeffs_2.deviceBuffer,
+            buffers.g_rotations.deviceBuffer, buffers.g_scales_opacs.deviceBuffer,
+            buffers.default_grad.deviceBuffer, buffers.default_radii.deviceBuffer,
+        }
+    );
+    barrierAllGaussParams(buffers);
+}
+
+void VulkanGSTrainer::applyAdcScaleEdits(
+    VulkanGSPipelineBuffers& buffers, const std::vector<AdcScaleEdit>& edits
+) {
+    if (edits.empty())
+        return;
+
+    std::vector<std::array<float, 3>> values;
+    std::vector<VkBufferCopy> scales, moments;
+    values.reserve(edits.size() + 1);
+    scales.reserve(edits.size());
+    moments.reserve(2 * edits.size());
+    constexpr size_t width = 3 * sizeof(float);
+    const auto zero_offset = width * edits.size();
+    for (const auto& edit : edits) {
+        const size_t param_offset = edit.row * 4 * sizeof(float);
+        scales.push_back({width * values.size(), param_offset, width});
+        moments.push_back({zero_offset, 2 * param_offset, width});
+        moments.push_back({zero_offset, 2 * param_offset + 4 * sizeof(float), width});
+        values.push_back(edit.scales);
+    }
+    values.push_back({});
+
+    auto transfer = begin_shadow_transfer();
+    const auto staging = transfer->upload_staging(values.data(), values.size() * width);
+    const auto command = transfer->command_buffer();
+    const auto barrier = [&](VkPipelineStageFlags source, VkAccessFlags writes,
+                             VkPipelineStageFlags target, VkAccessFlags access) {
+        VkMemoryBarrier memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, writes, access};
+        vkCmdPipelineBarrier(command, source, target, 0, 1, &memory, 0, nullptr, 0, nullptr);
+    };
+    constexpr auto stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    constexpr auto writes = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    constexpr auto access = writes | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+    barrier(stages, access, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    vkCmdCopyBuffer(command, staging, buffers.scales_opacs.deviceBuffer.buffer, scales.size(), scales.data());
+    vkCmdCopyBuffer(command, staging, buffers.g_scales_opacs.deviceBuffer.buffer, moments.size(), moments.data());
+    barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, stages, access);
+    if (transfer->submit_and_wait() != VK_SUCCESS)
+        throw std::runtime_error("Measured ADC scale edits did not settle");
+}
+
+void VulkanGSTrainer::applyMeasuredAdc(
+    VulkanGSPipelineBuffers& buffers, int32_t measured_group, const std::vector<uint32_t>& keep,
+    const std::vector<uint32_t>& split, const std::vector<AdcScaleEdit>& scale_edits
+) {
+    const auto old_count = buffers.num_splats;
+    applyAdcScaleEdits(buffers, scale_edits);
+    if (keep.size() != old_count)
+        compact_by_keep_indices(buffers, keep, split.empty());
+    if (!split.empty()) {
+        // The stock split shader writes all child parameters. The shared append
+        // path reserves storage and installs the UID, role and permission tables.
+        const std::vector<int32_t> groups(split.size(), measured_group);
+        const auto first_child = buffers.num_splats;
+        append_splats_preserving_optimizer(buffers, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                           groups.data(), split.size());
+        settleAppendRecording();
+        resizeDeviceBuffer(group_op_rows, split.size());
+        uploadDeviceSlice(group_op_rows.deviceBuffer, 0, split.data(), split.size() * sizeof(uint32_t));
+        VulkanGSDefaultStrategyUniforms uniforms{};
+        uniforms.num_splats = static_cast<uint32_t>(buffers.num_splats);
+        uniforms.old_num_splats = static_cast<uint32_t>(first_child);
+        uniforms.seed = std::uniform_int_distribution<uint32_t>()(rng);
+        dispatchDefaultSplit(buffers, uniforms, group_op_rows.deviceBuffer);
+    } else if (keep.size() == old_count && !scale_edits.empty()) {
+        bumpMapGeneration();
+    }
+}
+
 void VulkanGSTrainer::executeDefaultPostBackward(
     const TrainerConfig &config,
     const VulkanGSRendererUniforms& renderer_uniforms,
@@ -3666,32 +3755,9 @@ void VulkanGSTrainer::executeDefaultPostBackward(
 
         if (num_split > 0) {
             executeWhere(buffers, buffers.default_split_mask, buffers._temp_indices);
-            bufferMemoryBarrier({
-                { buffers._temp_indices.deviceBuffer, COMPUTE_SHADER_READ_WRITE },
-            }, TRANSFER_COMPUTE_SHADER_READ);
-
             uniforms.num_splats = (uint32_t)(num_splats + num_dupli + num_split);
             uniforms.old_num_splats = (uint32_t)(num_splats + num_dupli);
-            executeCompute(
-                {{num_split, 256}},
-                &uniforms, sizeof(uniforms),
-                pipeline_default.split,
-                {
-                    buffers._temp_indices.deviceBuffer,
-                    buffers.xyz_ws.deviceBuffer,
-                    buffers.sh_coeffs.deviceBuffer,
-                    buffers.rotations.deviceBuffer,
-                    buffers.scales_opacs.deviceBuffer,
-                    buffers.g_xyz_ws.deviceBuffer,
-                    buffers.g_sh_coeffs_1.deviceBuffer,
-                    buffers.g_sh_coeffs_2.deviceBuffer,
-                    buffers.g_rotations.deviceBuffer,
-                    buffers.g_scales_opacs.deviceBuffer,
-                    buffers.default_grad.deviceBuffer,
-                    buffers.default_radii.deviceBuffer,
-                }
-            );
-            barrierAllGaussParams(buffers);
+            dispatchDefaultSplit(buffers, uniforms, buffers._temp_indices.deviceBuffer);
             propagateSpawnedMetadata(num_splats + static_cast<size_t>(num_dupli), num_split);
         }
 
@@ -6590,7 +6656,7 @@ void VulkanGSTrainer::update_group_sparse(
 
 std::vector<int32_t> VulkanGSTrainer::compact_by_keep_indices(
     VulkanGSPipelineBuffers& buffers,
-    const std::vector<uint32_t>& keep
+    const std::vector<uint32_t>& keep, bool publish_generation
 ) {
     const size_t old_n = buffers.num_splats;
     requireAlignedParamMasks(old_n);
@@ -6665,7 +6731,7 @@ std::vector<int32_t> VulkanGSTrainer::compact_by_keep_indices(
                 continue;  // never sized for all splats (e.g. unused densification statistics)
             const size_t padded = _CEIL_ROUND(new_n, SH_REORDER_SIZE);
             bufferMemoryBarrier({
-                { *db, COMPUTE_SHADER_READ_WRITE },
+                { *db, TRANSFER_COMPUTE_SHADER_READ_WRITE },
                 { compact_scratch.deviceBuffer, COMPUTE_SHADER_READ },
                 { group_op_rows.deviceBuffer, TRANSFER_WRITE },
             }, TRANSFER_READ_WRITE);
@@ -6734,9 +6800,12 @@ std::vector<int32_t> VulkanGSTrainer::compact_by_keep_indices(
         commitParamMasks();
     }
     buffers.num_splats = new_n;
-    bumpMapGeneration();
+    if (publish_generation)
+        bumpMapGeneration();
+    else
+        invalidateActiveIndexDispatch();
 
-    if (had_active_dispatch) {
+    if (had_active_dispatch && publish_generation) {
         std::vector<uint32_t> remapped_active;
         remapped_active.reserve(old_active_indices.size());
         for (uint32_t old_idx : old_active_indices) {
@@ -7382,10 +7451,13 @@ size_t VulkanGSTrainer::append_splats_preserving_optimizer(
         }
     }
 
+    // A native GPU split owns every new parameter write and needs only the
+    // shared growth, optimizer storage and metadata tail.
+    const bool upload_params = new_xyz_norm != nullptr;
     const size_t off_xyz = 0;
-    const size_t off_rot = off_xyz + 3 * n_add * sizeof(float);
-    const size_t off_so = off_rot + 4 * n_add * sizeof(float);
-    const size_t off_gid = off_so + 4 * n_add * sizeof(float);
+    const size_t off_rot = off_xyz + (upload_params ? 3 * n_add * sizeof(float) : 0);
+    const size_t off_so = off_rot + (upload_params ? 4 * n_add * sizeof(float) : 0);
+    const size_t off_gid = off_so + (upload_params ? 4 * n_add * sizeof(float) : 0);
     const size_t off_sst = off_gid + n_add * sizeof(int32_t);
     const size_t off_cid = off_sst + n_add * sizeof(uint32_t);
     const size_t cid_bytes = use_local_cell_credits_ ? n_add * sizeof(int32_t) : 0;
@@ -7414,16 +7486,14 @@ size_t VulkanGSTrainer::append_splats_preserving_optimizer(
     const VkCommandBuffer cb = appendCommandBuffer();
     const VkBuffer src = appendStagingBuffer();
 
-    float* st_xyz = reinterpret_cast<float*>(stage + off_xyz);
-    float* st_rot = reinterpret_cast<float*>(stage + off_rot);
-    float* st_so = reinterpret_cast<float*>(stage + off_so);
-    std::memcpy(st_xyz, new_xyz_norm, 3 * n_add * sizeof(float));
-    std::memcpy(st_rot, new_rotations, 4 * n_add * sizeof(float));
-    for (size_t i = 0; i < n_add; ++i) {
-        st_so[4 * i + 0] = new_scales[3 * i + 0];
-        st_so[4 * i + 1] = new_scales[3 * i + 1];
-        st_so[4 * i + 2] = new_scales[3 * i + 2];
-        st_so[4 * i + 3] = new_opacities[i];
+    if (upload_params) {
+        std::memcpy(stage + off_xyz, new_xyz_norm, 3 * n_add * sizeof(float));
+        std::memcpy(stage + off_rot, new_rotations, 4 * n_add * sizeof(float));
+        auto* st_so = reinterpret_cast<float*>(stage + off_so);
+        for (size_t i = 0; i < n_add; ++i) {
+            std::copy_n(new_scales + 3 * i, 3, st_so + 4 * i);
+            st_so[4 * i + 3] = new_opacities[i];
+        }
     }
     std::memcpy(stage + off_gid, add_gids.data(), n_add * sizeof(int32_t));
     std::memcpy(stage + off_sst, add_sst.data(), n_add * sizeof(uint32_t));
@@ -7556,9 +7626,11 @@ size_t VulkanGSTrainer::append_splats_preserving_optimizer(
             buffers.group_state.resize(required_groups, 0u);
     }
 
-    upload(buffers.xyz_ws, off_xyz, 3 * old_n * sizeof(float), 3 * n_add * sizeof(float));
-    upload(buffers.rotations, off_rot, 4 * old_n * sizeof(float), 4 * n_add * sizeof(float));
-    upload(buffers.scales_opacs, off_so, 4 * old_n * sizeof(float), 4 * n_add * sizeof(float));
+    if (upload_params) {
+        upload(buffers.xyz_ws, off_xyz, 3 * old_n * sizeof(float), 3 * n_add * sizeof(float));
+        upload(buffers.rotations, off_rot, 4 * old_n * sizeof(float), 4 * n_add * sizeof(float));
+        upload(buffers.scales_opacs, off_so, 4 * old_n * sizeof(float), 4 * n_add * sizeof(float));
+    }
     {
         VkBufferCopy region{off_gid, old_n * sizeof(int32_t), n_add * sizeof(int32_t)};
         vkCmdCopyBuffer(cb, src, buffers.group_ids.deviceBuffer.buffer, 1, &region);
