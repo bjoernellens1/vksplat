@@ -719,7 +719,8 @@ public:
     // preimage only reads the settled opacity. This check is not a neighbor policy.
     CheckedC7bReceipt checked_c7b_opacity_by_uid(
         VulkanGSPipelineBuffers& buffers, uint64_t uid, uint64_t expected_generation,
-        int32_t expected_group, std::optional<uint32_t> expected_opacity_bits);
+        int32_t expected_group, std::optional<uint32_t> expected_opacity_bits,
+        bool allow_metric_verified = false);
     std::vector<int32_t> read_device_group_tail_checked(
         const VulkanGSPipelineBuffers& buffers, size_t first_row, uint64_t expected_generation);
     // GPU-resident incremental RayGuard: syncs per-splat evidence by persistent `splat_uids`,

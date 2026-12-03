@@ -84,6 +84,8 @@ constexpr int32_t kFirstSpeculativeGroup = 1000;
 constexpr uint32_t kImaginedGroupState = 1;
 constexpr float kC7bFloorOpacity = 1e-4f;
 constexpr uint32_t kLegacySplatState = UINT32_MAX;
+constexpr uint32_t kUnverifiedSplatState = 0;
+constexpr uint32_t kMeasuredActiveSplatState = 1;
 constexpr uint32_t kMetricVerifiedSplatState = 3;
 constexpr uint32_t kVerifiedAppearanceMask = TrainerConfig::PG_PARAM_OPACITY |
     TrainerConfig::PG_PARAM_SH_DC | TrainerConfig::PG_PARAM_SH_REST;
@@ -718,8 +720,19 @@ VkSplatSessionStatus vksplat_session_append_measured_v1(
         input->train_slot == session->last_measured_append_slot)
         return VKSPLAT_SESSION_BAD_STATE;
 
-    const size_t old_count = session->training.buffers.num_splats;
+    auto& map = session->training.buffers;
+    const size_t old_count = map.num_splats;
+    const bool mixed = !session->speculative_groups.empty();
     const auto& resident_uids = trainer.get_splat_uids();
+    const auto& resident_groups = trainer.get_splat_group_ids();
+    const auto& resident_states = trainer.get_splat_states();
+    const auto& resident_masks = trainer.get_per_gaussian_param_masks_host();
+    if (mixed && (!session->muted_seed_splats || session->mode1_freeze_flags ||
+        !trainer.requiresStrictResults() || trainer.isCommandBatchInProgress() ||
+        old_count > kMaxMeasuredAppendRows - rows || resident_groups.size() != old_count ||
+        resident_states.size() > old_count || resident_masks.size() != trainer.get_per_gaussian_param_mask_count() ||
+        (!resident_masks.empty() && resident_masks.size() != old_count)))
+        return VKSPLAT_SESSION_BAD_STATE;
     const uint64_t next_uid = trainer.get_next_splat_uid();
     if (old_count > UINT32_MAX - rows || next_uid > UINT64_MAX - rows || generation == UINT64_MAX ||
         resident_uids.size() != old_count)
@@ -727,15 +740,23 @@ VkSplatSessionStatus vksplat_session_append_measured_v1(
 
     try {
         const auto prefix = resident_uids;
+        const auto groups_before = mixed ? resident_groups : std::vector<int32_t>{};
+        const auto states_before = mixed ? resident_states : std::vector<uint32_t>{};
+        const auto masks_before = mixed ? resident_masks : std::vector<uint32_t>{};
+        const auto cursor = session->optimizer.committed_step;
+        const auto slots = trainer.num_train();
         const std::vector<int32_t> group_ids(rows, kMeasuredResidualGroup);
+        const std::vector<uint32_t> states(mixed ? rows : 0, kMeasuredActiveSplatState);
         session->map_state = VkSplatSession::MapState::Failed;
+        session->requires_full_queue_drain = mixed;
         VulkanGSPipeline::SubmissionProbe submissions(trainer, true);
+        const auto before = PerfTimer::work_counters;
         const size_t live_count = trainer.append_splats_preserving_optimizer(
-            session->training.buffers, input->xyz_normalized, input->sh, input->rotations_wxyz,
-            input->scales_normalized, input->opacity, group_ids.data(), rows);
+            map, input->xyz_normalized, input->sh, input->rotations_wxyz,
+            input->scales_normalized, input->opacity, group_ids.data(), rows,
+            mixed ? states.data() : nullptr);
         trainer.settleAppendRecording();
         const uint64_t after = trainer.get_map_generation();
-        const auto& resident_groups = trainer.get_splat_group_ids();
         if (live_count != old_count + rows || resident_uids.size() != live_count ||
             resident_groups.size() != live_count || after != generation + 1 || submissions.count == 0 ||
             !std::equal(prefix.begin(), prefix.end(), resident_uids.begin()) ||
@@ -746,9 +767,29 @@ VkSplatSessionStatus vksplat_session_append_measured_v1(
                 return VKSPLAT_SESSION_INTERNAL_ERROR;
         }
 
+        if (mixed) {
+            if (trainer.get_next_splat_uid() != next_uid + rows || trainer.num_train() != slots ||
+                session->optimizer.committed_step != cursor || resident_states.size() != live_count ||
+                !std::equal(groups_before.begin(), groups_before.end(), resident_groups.begin()) ||
+                !std::equal(states_before.begin(), states_before.end(), resident_states.begin()) ||
+                (masks_before.empty() ? !resident_masks.empty() :
+                    resident_masks.size() != live_count ||
+                    !std::equal(masks_before.begin(), masks_before.end(), resident_masks.begin())))
+                return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
+            const auto tail = trainer.read_checked_geometry_permissions(
+                map, resident_uids.data() + old_count, rows, masks_before.empty());
+            if (!std::all_of(tail.begin(), tail.end(), [](const auto& permission) {
+                    return permission.group_id == kMeasuredResidualGroup && permission.group_state == 0 &&
+                        permission.splat_state == kMeasuredActiveSplatState &&
+                        permission.param_mask == TrainerConfig::PG_PARAM_ALL;
+                }) || before.forward_passes != PerfTimer::work_counters.forward_passes ||
+                before.backward_dispatches != PerfTimer::work_counters.backward_dispatches)
+                return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
+        }
         std::copy_n(resident_uids.begin() + old_count, rows, uids);
         *out = {input->train_slot, generation, after, live_count, submissions.count};
         session->last_measured_append_slot = input->train_slot;
+        session->requires_full_queue_drain = false;
         session->map_state = VkSplatSession::MapState::Seeded;
         return VKSPLAT_SESSION_OK;
     } catch (const std::bad_alloc &) {
@@ -1013,11 +1054,22 @@ VkSplatSessionStatus settleOptimizer(VkSplatSession& session, const VkSplatMeasu
             mixed_before = trainer.get_work_elimination_receipt(false, true);
         }
         const auto loss = training.train_step_sync(static_cast<size_t>(input.train_slot),
-                                                   static_cast<int>(input.optimizer_step), true);
-        if (mixed && (!checkedMixedWork(mixed_before, trainer.get_work_elimination_receipt(false, true),
-                                       active_rows, initial_uids.size(), *mixed) ||
-                      trainer.get_next_splat_uid() != initial_next_uid))
-            return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
+                                                   static_cast<int>(input.optimizer_step), true, mixed != nullptr);
+        const bool empty_view = mixed && !training.buffers.num_indices;
+        if (mixed) {
+            const auto work = trainer.get_work_elimination_receipt(false, true);
+            const bool valid_work = empty_view
+                ? work.active_dispatch_steps == mixed_before.active_dispatch_steps &&
+                  work.active_dispatch_splats_total == mixed_before.active_dispatch_splats_total &&
+                  work.dense_dispatch_splats_total == mixed_before.dense_dispatch_splats_total &&
+                  work.skipped_adam_ops == mixed_before.skipped_adam_ops &&
+                  work.executed_adam_ops == mixed_before.executed_adam_ops &&
+                  work.skipped_grad_ops == mixed_before.skipped_grad_ops &&
+                  work.executed_grad_ops == mixed_before.executed_grad_ops
+                : checkedMixedWork(mixed_before, work, active_rows, initial_uids.size(), *mixed);
+            if (!valid_work || trainer.get_next_splat_uid() != initial_next_uid)
+                return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
+        }
         const auto after = PerfTimer::work_counters;
         const auto& probe = trainer.perSplatProbeReceipt();
         const uint64_t submission_count = windowed ? training.persplat_probe_submissions_ : submissions.count;
@@ -1026,13 +1078,15 @@ VkSplatSessionStatus settleOptimizer(VkSplatSession& session, const VkSplatMeasu
         if (!submission_count || !std::isfinite(loss) || trainer.get_map_generation() != generation ||
             trainer.get_splat_uids() != initial_uids || training.buffers.num_splats != initial_uids.size() ||
             after.forward_passes - before.forward_passes != 1 ||
-            !backward_dispatches || !after.tile_intersections_last ||
+            (empty_view ? backward_dispatches || after.tile_intersections_last :
+                          !backward_dispatches || !after.tile_intersections_last) ||
             (windowed && (!training.persplat_probe_completed_ || probe.fallback ||
                           std::strcmp(probe.status, "deterministic") != 0)))
             return general ? VKSPLAT_SESSION_OPTIMIZER_QUARANTINED : VKSPLAT_SESSION_VULKAN_ERROR;
         if (general && (trainer.get_splat_group_ids() != initial_groups ||
             after.fence_waits_total - before.fence_waits_total != submission_count ||
-            backward_tiles != expected_tiles || trainer.get_ago_last_step() != static_cast<int>(input.optimizer_step) + 1 ||
+            backward_tiles != (empty_view ? 0 : expected_tiles) ||
+            (!empty_view && trainer.get_ago_last_step() != static_cast<int>(input.optimizer_step) + 1) ||
             (windowed && (probe.window_count != backward_dispatches ||
                           training.persplat_probe_generation_ != generation ||
                           training.persplat_probe_slot_ != input.train_slot))))
@@ -1059,14 +1113,14 @@ VkSplatSessionStatus settleOptimizer(VkSplatSession& session, const VkSplatMeasu
                 uniforms.depth_width != frame.depth_width || uniforms.depth_height != frame.depth_height ||
                 uniforms.depth_format != 1 || uniforms.depth_pad ||
                 training.current_train_depth_buf != &frame.depth_weight.deviceBuffer ||
-                training.buffers.v_depths.deviceBuffer.buffer == VK_NULL_HANDLE ||
-                training.buffers.v_depths.deviceSize() < initial_uids.size() ||
+                (!empty_view && (training.buffers.v_depths.deviceBuffer.buffer == VK_NULL_HANDLE ||
+                                 training.buffers.v_depths.deviceSize() < initial_uids.size())) ||
                 (ordered_packed_depth
                     ? !probe.ordered_packed_depth || probe.emitter_dispatches != backward_dispatches ||
                         probe.gather_dispatches != backward_dispatches ||
                         probe.scratch_buffer_bytes > DeterministicBackward::kMaxWindowScratchBytes ||
                         probe.scratch_device_bytes > DeterministicBackward::kMaxWindowScratchBytes
-                    : backward_dispatches != 1))
+                    : backward_dispatches != (empty_view ? 0u : 1u)))
                 return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
             depth->depth_loss_scale = uniforms.depth_loss_scale;
             depth->depth_inv_scale = uniforms.depth_inv_scale;
@@ -1287,7 +1341,8 @@ uint32_t checkedMixedActiveRows(const VkSplatSession& session) {
             if (group != -1 || state != UINT32_MAX || mask)
                 return 0;
         } else if (group == kMeasuredResidualGroup) {
-            if (state != UINT32_MAX || mask != TrainerConfig::PG_PARAM_ALL)
+            if ((state != kLegacySplatState && state != kMeasuredActiveSplatState) ||
+                mask != TrainerConfig::PG_PARAM_ALL)
                 return 0;
         } else {
             if (group < kFirstSpeculativeGroup || static_cast<size_t>(group) >= map.group_state.size() ||
@@ -2162,7 +2217,7 @@ VkSplatSessionStatus settleC7b(VkSplatSession& session, const VkSplatC7bTargetV1
     beginSpeculativeWork(session);
     try {
         result = trainer.checked_c7b_opacity_by_uid(session.training.buffers, target.uid,
-            target.expected_generation, target.expected_group, opacity_bits);
+            target.expected_generation, target.expected_group, opacity_bits, /*allow_metric_verified=*/true);
         const auto& after = PerfTimer::work_counters;
         if (trainer.get_map_generation() != target.expected_generation || result.map_generation != target.expected_generation ||
             trainer.num_train() != slots || trainer.get_next_splat_uid() != next_uid ||
@@ -2383,8 +2438,13 @@ bool matchesUidPermissions(const std::vector<VulkanGSTrainer::GeometryPermission
 VkSplatSessionStatus vksplat_session_set_uid_permissions_v1(
     VkSplatSession* session, const VkSplatUidPermissionBatchV1* input, VkSplatUidPermissionReceiptV1* out
 ) {
-    if (!session || !aligned(input) || !aligned(out) || !aligned(input->rows) || !input->expected_generation ||
-        !input->row_count || input->row_count > kMaxMeasuredAppendRows ||
+    if (!session || !aligned(input) || !aligned(out) || !input->expected_generation ||
+        input->row_count > kMaxMeasuredAppendRows ||
+        !distinctSpans(std::array{spanOf(input, sizeof(*input)), spanOf(out, sizeof(*out))}))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    const bool activate_only = input->row_count == 0;
+    if (activate_only ? input->rows != nullptr :
+        !aligned(input->rows) ||
         !distinctSpans(std::array{spanOf(input, sizeof(*input)), spanOf(out, sizeof(*out)),
                                  spanOf(input->rows, input->row_count * sizeof(*input->rows))}) ||
         !std::all_of(input->rows, input->rows + input->row_count, validUidPermission))
@@ -2416,7 +2476,8 @@ VkSplatSessionStatus vksplat_session_set_uid_permissions_v1(
         const auto& states = trainer.get_splat_states_host();
         const auto& masks = trainer.get_per_gaussian_param_masks_host();
         const auto mask_count = trainer.get_per_gaussian_param_mask_count();
-        if (!live || input->row_count > live || resident_uids.size() != live || groups.size() != live ||
+        if (!live || session->speculative_groups.empty() || (activate_only && mask_count) ||
+            input->row_count > live || resident_uids.size() != live || groups.size() != live ||
             states.size() > live || masks.size() != mask_count || (mask_count && mask_count != live))
             return VKSPLAT_SESSION_BAD_STATE;
 
@@ -2438,6 +2499,21 @@ VkSplatSessionStatus vksplat_session_set_uid_permissions_v1(
             next_masks.push_back(row.new_mask);
         }
 
+        if (activate_only) {
+            for (size_t i = 0; i < live; ++i) {
+                if (groups[i] < kFirstSpeculativeGroup)
+                    continue;
+                if (!ownsSpeculativeUid(*session, {generation, resident_uids[i], cursor, groups[i]}) ||
+                    (i < states.size() && states[i] != kLegacySplatState))
+                    return VKSPLAT_SESSION_BAD_STATE;
+                uids.push_back(resident_uids[i]);
+            }
+            if (uids.empty())
+                return VKSPLAT_SESSION_BAD_STATE;
+            next_states.assign(uids.size(), kUnverifiedSplatState);
+            next_masks.assign(uids.size(), 0);
+        }
+
         std::vector<uint32_t> initial_masks;
         if (!mask_count) {
             initial_masks.reserve(live);
@@ -2450,7 +2526,18 @@ VkSplatSessionStatus vksplat_session_set_uid_permissions_v1(
         beginSpeculativeWork(*session);
         VulkanGSPipeline::SubmissionProbe submissions(trainer, true);
         const auto preimage = trainer.read_checked_geometry_permissions(map, uids.data(), uids.size(), true);
-        if (!matchesUidPermissions(preimage, *input, false))
+        const auto matches_activation = [&](const auto& device, bool after) {
+            for (size_t i = 0; i < device.size(); ++i) {
+                const auto& row = device[i];
+                if (row.group_id != groups[uids[i] - resident_uids.front()] ||
+                    row.group_state != kImaginedGroupState ||
+                    row.splat_state != (after ? kUnverifiedSplatState : kLegacySplatState) ||
+                    row.param_mask != (after ? 0u : TrainerConfig::PG_PARAM_ALL))
+                    return false;
+            }
+            return true;
+        };
+        if (activate_only ? !matches_activation(preimage, false) : !matchesUidPermissions(preimage, *input, false))
             return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
         if (!initial_masks.empty())
             trainer.set_per_gaussian_param_masks(initial_masks.data(), initial_masks.size());
@@ -2459,7 +2546,8 @@ VkSplatSessionStatus vksplat_session_set_uid_permissions_v1(
             return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
         const auto committed = trainer.read_checked_geometry_permissions(map, uids.data(), uids.size());
         const auto& after = PerfTimer::work_counters;
-        if (!matchesUidPermissions(committed, *input, true) || trainer.get_next_splat_uid() != next_uid ||
+        if ((activate_only ? !matches_activation(committed, true) : !matchesUidPermissions(committed, *input, true)) ||
+            trainer.get_next_splat_uid() != next_uid ||
             map.num_splats != live || trainer.num_train() != slots || session->optimizer.committed_step != cursor ||
             submissions.count <= 2 || after.fence_waits_total - before.fence_waits_total != submissions.count ||
             before.forward_passes != after.forward_passes || before.backward_dispatches != after.backward_dispatches)
@@ -2481,4 +2569,8 @@ VkSplatSessionStatus vksplat_session_set_uid_permissions_v1(
 
 #ifdef VKSPLAT_NATIVE_SESSION_CPU_TEST
 #include "native_live_slots_fixture.inc"
+#endif
+
+#ifdef VKSPLAT_NATIVE_MIXED_LIFECYCLE_TEST
+#include "native_mixed_lifecycle_fixture.inc"
 #endif

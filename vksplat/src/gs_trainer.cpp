@@ -6002,7 +6002,7 @@ VulkanGSTrainer::DecayByUidReceipt VulkanGSTrainer::decay_opacities_by_uid(
 
 VulkanGSTrainer::CheckedC7bReceipt VulkanGSTrainer::checked_c7b_opacity_by_uid(
     VulkanGSPipelineBuffers& buffers, uint64_t uid, uint64_t expected_generation,
-    int32_t expected_group, std::optional<uint32_t> expected_opacity_bits
+    int32_t expected_group, std::optional<uint32_t> expected_opacity_bits, bool allow_metric_verified
 ) {
     constexpr float delta_logit = 12.0f;
     constexpr float floor = 1e-4f;
@@ -6033,8 +6033,7 @@ VulkanGSTrainer::CheckedC7bReceipt VulkanGSTrainer::checked_c7b_opacity_by_uid(
     const auto covers = [](const auto& buffer, size_t count) {
         return buffer.deviceBuffer.buffer != VK_NULL_HANDLE && buffer.deviceSize() >= count;
     };
-    // Only a resident LEGACY_GROUP word inherits the group role. A missing
-    // per-splat word cannot establish that the row is safe to edit.
+    // Require a resident state word as well as a matching IMAGINED group.
     if (row > std::numeric_limits<uint32_t>::max() || !covers(buffers.group_ids, row + 1) ||
         !covers(buffers.group_state, group + 1) || !covers(buffers.splat_state, row + 1) ||
         !covers(buffers.scales_opacs, 4 * (row + 1)))
@@ -6078,7 +6077,9 @@ VulkanGSTrainer::CheckedC7bReceipt VulkanGSTrainer::checked_c7b_opacity_by_uid(
         constexpr uint32_t legacy_group = 0xFFFFFFFFu;
         constexpr uint32_t base_state_mask = 0xFFFFu;
         constexpr uint32_t frozen_invisible = 0x00040000u;
-        if (raw_state != legacy_group && (raw_state & (base_state_mask | frozen_invisible)) != 0u)
+        const uint32_t base_state = raw_state & base_state_mask;
+        const bool eligible = base_state == 0u || (allow_metric_verified && base_state == 3u);
+        if (raw_state != legacy_group && (!eligible || (raw_state & frozen_invisible)))
             return receipt;
 
         std::array<float, 4> before{};

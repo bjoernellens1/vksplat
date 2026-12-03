@@ -1,0 +1,254 @@
+#undef NDEBUG
+
+// Use the public ABI for mutations and private device access for permission parity.
+#include <cassert>
+#include <fstream>
+#include <string>
+
+namespace {
+uint32_t float_bits(float value) {
+    uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+void require(VkSplatSessionStatus status, const char* operation) {
+    if (status != VKSPLAT_SESSION_OK) {
+        std::fprintf(stderr, "%s returned status %d\n", operation, status);
+        std::abort();
+    }
+}
+
+struct Rows {
+    std::vector<float> xyz, sh, rotations, scales, opacity;
+
+    Rows(size_t n, const float* world_to_normalized, float y, float alpha)
+        : xyz(3 * n), sh(48 * n), rotations(4 * n), scales(3 * n), opacity(n, alpha) {
+        const float scale = std::hypot(world_to_normalized[0], world_to_normalized[1], world_to_normalized[2]);
+        std::fill(scales.begin(), scales.end(), scale * 0.065f);
+        for (size_t i = 0; i < n; ++i) {
+            const float x = 0.14f * (static_cast<int>(i % 7) - 3);
+            for (size_t axis = 0; axis < 3; ++axis) {
+                const auto* row = world_to_normalized + axis * 4;
+                xyz[3 * i + axis] = row[0] * x + row[1] * y + row[2] * 2.0f + row[3];
+            }
+            rotations[4 * i] = 1.0f;
+        }
+    }
+
+    VkSplatMeasuredAppendV1 measured(uint64_t generation, uint64_t slot) const {
+        return {generation, slot, opacity.size(), xyz.data(), xyz.size(), sh.data(), sh.size(),
+            rotations.data(), rotations.size(), scales.data(), scales.size(), opacity.data(), opacity.size()};
+    }
+};
+
+struct Adam {
+    std::vector<float> xyz, sh_first, sh_second, rotations, scale_opacity;
+
+    Adam(VkSplatSession* session, uint64_t generation, uint32_t step)
+        : xyz(6 * session->training.buffers.num_splats),
+          sh_first(48 * _CEIL_ROUND(session->training.buffers.num_splats, SH_REORDER_SIZE)),
+          sh_second(sh_first.size()), rotations(8 * session->training.buffers.num_splats),
+          scale_opacity(rotations.size()) {
+        const VkSplatMeasuredAdamOutputV1 out{session->training.buffers.num_splats, sh_first.size(),
+            xyz.data(), sh_first.data(), sh_second.data(), rotations.data(), scale_opacity.data()};
+        require(vksplat_session_read_speculative_adam_at_boundary_v1(session, generation, step, &out),
+                "mixed Adam snapshot");
+    }
+
+    void check_append(const Adam& before) const {
+        const auto check = [](const auto& old, const auto& now) {
+            assert(now.size() >= old.size());
+            assert(std::memcmp(old.data(), now.data(), old.size() * sizeof(float)) == 0);
+            assert(std::all_of(now.begin() + old.size(), now.end(), [](float value) { return float_bits(value) == 0; }));
+        };
+        check(before.xyz, xyz);
+        check(before.sh_first, sh_first);
+        check(before.sh_second, sh_second);
+        check(before.rotations, rotations);
+        check(before.scale_opacity, scale_opacity);
+    }
+};
+
+std::unique_ptr<VkSplatSession, decltype(&vksplat_session_destroy)> open(const std::filesystem::path& shader_dir) {
+    std::vector<std::vector<uint32_t>> words;
+    std::vector<VkSplatSpirvV1> roles;
+    for (uint32_t i = 0; const char* role = vksplat_session_shader_name_v1(i); ++i) {
+        const std::string name(role);
+        const auto relative = name.find('/') == std::string::npos ? "generated/" + name : name;
+        std::ifstream input(shader_dir / (relative + ".spv"), std::ios::binary | std::ios::ate);
+        const auto size = input.tellg();
+        assert(size > 0 && size % 4 == 0);
+        auto& binary = words.emplace_back(size / 4);
+        input.seekg(0);
+        assert(input.read(reinterpret_cast<char*>(binary.data()), size));
+        roles.push_back({role, binary.data(), static_cast<uint32_t>(binary.size())});
+    }
+    VkSplatSession* session = nullptr;
+    require(vksplat_session_create_vulkan_v1(0, roles.data(), roles.size(), &session), "device creation");
+    return {session, vksplat_session_destroy};
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc != 3) {
+        std::fprintf(stderr, "Usage: %s <shader> <registered COLMAP seed>\n", argv[0]);
+        return 2;
+    }
+    auto session = open(argv[1]);
+    auto* handle = session.get();
+    auto& trainer = handle->training.trainer;
+    auto& map = handle->training.buffers;
+    VkSplatDeviceInfoV1 device{};
+    require(vksplat_session_get_device_info_v1(handle, &device), "device identity");
+    assert(device.vendor_id == 0x1002 && device.device_id == 0x1586);
+
+    const VkSplatColmapBootstrapV1 seed{argv[2], static_cast<uint32_t>(std::strlen(argv[2])), 1, 16, 1, .05f, .5f};
+    VkSplatColmapBootstrapReceiptV1 seeded{};
+    require(vksplat_session_bootstrap_colmap_v1(handle, &seed, &seeded), "bootstrap");
+    VkSplatStreamingBootstrapReceiptV1 muted{};
+    require(vksplat_session_mute_bootstrap_v1(handle, seeded.map_generation, seeded.seed_splats, &muted), "mute");
+    uint64_t generation = muted.map_generation_after;
+    uint32_t step = 0;
+    const auto admit = [&](uint64_t slot, bool empty_view) {
+        constexpr uint32_t width = 64;
+        std::vector<uint8_t> rgba(4 * width * width, 230);
+        std::vector<uint16_t> depth(width * width, 2000);
+        const auto id = "mixed-test-" + std::to_string(slot);
+        const VkSplatRgbdFrameV1 frame{id.c_str(), static_cast<uint32_t>(id.size()), 1.0 + slot,
+            generation, slot, width, width, 45, 45, 32, 32,
+            {1, 0, 0, empty_view ? 50.0f : 0.0f, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1},
+            rgba.data(), rgba.size(), nullptr, 0};
+        const VkSplatRgbdU16FrameV1 packed{frame, width, width, depth.data(), depth.size()};
+        VkSplatRgbdU16ReceiptV1 accepted{};
+        require(vksplat_session_admit_rgbd_u16_v1(handle, &packed, &accepted), "admit packed RGB-D");
+        assert(accepted.frame.train_slot == slot && accepted.frame.map_generation_after == generation);
+    };
+    const auto append_measured = [&](const Rows& rows, uint64_t slot) {
+        const auto in = rows.measured(generation, slot);
+        std::vector<uint64_t> uids(rows.opacity.size());
+        VkSplatMeasuredAppendReceiptV1 out{};
+        require(vksplat_session_append_measured_v1(handle, &in, uids.data(), uids.size(), &out), "append measured");
+        assert(out.map_generation_before == generation && out.map_generation_after == ++generation);
+        assert(out.train_slot == slot && out.live_splats == map.num_splats && out.settled_submissions > 0);
+        return uids;
+    };
+    admit(0, false);
+    const auto initial = append_measured(Rows(24, seeded.world_to_normalized_row_major, 0, .65f), 0);
+    const VkSplatTrainSlotDepthOptimizeV1 measured_in{{generation, 0, step, 0}, .5f, .1f};
+    VkSplatTrainSlotDepthOptimizeReceiptV1 depth_out{};
+    require(vksplat_session_optimize_train_slot_depth_v1(handle, &measured_in, &depth_out), "measured optimize");
+    assert(depth_out.step.optimizer_step == ++step);
+
+    const Rows prior(3, seeded.world_to_normalized_row_major, .15f, .35f);
+    const VkSplatSpeculativeAppendV1 proposal{generation, prior.opacity.size(), step, 0,
+        prior.xyz.data(), prior.xyz.size(), prior.sh.data(), prior.sh.size(),
+        prior.rotations.data(), prior.rotations.size(), prior.scales.data(), prior.scales.size(),
+        prior.opacity.data(), prior.opacity.size()};
+    uint64_t predicted[3]{};
+    VkSplatSpeculativeAppendReceiptV1 published{};
+    require(vksplat_session_append_speculative_zero_step_v1(handle, &proposal, predicted, 3, &published),
+            "append speculative");
+    assert(published.generation_after == generation + 2 && published.optimizer_step == step);
+    generation = published.generation_after;
+
+    const VkSplatUidPermissionBatchV1 activate{generation, nullptr, 0, step};
+    VkSplatUidPermissionReceiptV1 permissions{};
+    require(vksplat_session_set_uid_permissions_v1(handle, &activate, &permissions), "activate zero verified");
+    assert(permissions.generation_after == ++generation && permissions.committed_count == 0);
+
+    const auto optimize = [&](uint64_t slot, bool empty_view, bool depth) {
+        const VkSplatTrainSlotDepthOptimizeV1 in{{generation, slot, step, 0},
+            depth ? .5f : 0.0f, depth ? .1f : 0.0f};
+        VkSplatMixedOptimizeReceiptV1 out{};
+        const std::string label = "mixed optimize slot " + std::to_string(slot) + " after step " + std::to_string(step);
+        require(vksplat_session_optimize_mixed_train_slot_v1(handle, &in, &out), label.c_str());
+        assert(out.depth.step.optimizer_step == ++step && out.depth.step.map_generation == generation);
+        assert(out.depth.step.forward_passes == 1 && out.depth.step.queue_submissions > 0);
+        assert(out.depth.step.backward_dispatches == (empty_view ? 0u : 1u));
+        assert(out.depth.depth_format == (depth ? 1u : 0u));
+        if (empty_view) {
+            assert(out.depth.step.tile_intersections == 0 && out.depth.step.backward_tiles == 0);
+            assert(out.depth.step.loss_l1 > 0 && out.depth.step.loss_l1 < 1);
+            assert(!out.dispatched_rows && !out.dense_rows && !out.executed_adam_ops && !out.skipped_adam_ops);
+        } else {
+            assert(out.depth.step.tile_intersections > 0 && out.dense_rows == map.num_splats);
+            assert(out.dispatched_rows < out.dense_rows && out.executed_adam_ops > 0);
+        }
+        return out;
+    };
+    const auto zero_verified = optimize(0, false, true);
+    assert(zero_verified.dense_rows - zero_verified.dispatched_rows == seeded.seed_splats + 3);
+
+    const VkSplatUidPermissionRowV1 promoted{predicted[1], published.group_id, 0, 0, 3, 0x30, 0};
+    const VkSplatUidPermissionBatchV1 promote{generation, &promoted, 1, step};
+    require(vksplat_session_set_uid_permissions_v1(handle, &promote, &permissions), "promote verified row");
+    assert(permissions.generation_after == ++generation && permissions.committed_count == 1);
+    const auto partial_mask = optimize(0, false, true);
+    assert(partial_mask.skipped_adam_ops > 0);
+
+    const Adam before(handle, generation, step);
+    admit(1, false);
+    const auto residual = append_measured(Rows(80, seeded.world_to_normalized_row_major, -0.15f, .65f), 1);
+    assert(residual.front() == published.last_uid + 1 && residual.back() == residual.front() + residual.size() - 1);
+    const Adam after(handle, generation, step);
+    after.check_append(before);
+
+    const auto suppress = [&](uint64_t uid) {
+        const VkSplatC7bTargetV1 target{generation, uid, step, published.group_id};
+        VkSplatC7bOpacityReceiptV1 opacity{};
+        require(vksplat_session_read_c7b_opacity_v1(handle, &target, &opacity), "C7b preimage");
+        const VkSplatC7bEditV1 edit{target, opacity.opacity_bits, 0};
+        VkSplatC7bEditReceiptV1 receipt{};
+        require(vksplat_session_apply_c7b_v1(handle, &edit, &receipt), "C7b suppression");
+        assert(receipt.generation == generation && receipt.committed_uid == uid && receipt.optimizer_step == step);
+        assert(receipt.opacity_after_bits == float_bits(1e-4f));
+    };
+    suppress(predicted[0]);
+    suppress(predicted[1]);
+    for (const auto uid : {uint64_t{1}, initial.front(), residual.front()}) {
+        const VkSplatC7bEditV1 edit{{generation, uid, step, published.group_id}, float_bits(.35f), 0};
+        VkSplatC7bEditReceiptV1 receipt{};
+        assert(vksplat_session_apply_c7b_v1(handle, &edit, &receipt) == VKSPLAT_SESSION_BAD_STATE);
+    }
+    for (const auto uid : {initial.front(), residual.front()})
+        assert(trainer.checked_c7b_opacity_by_uid(map, uid, generation, 3, float_bits(.65f)).skipped_protected == 1);
+
+    admit(2, true);
+    const Adam before_empty(handle, generation, step);
+    optimize(2, true, true);
+    optimize(2, true, false);
+    const Adam after_empty(handle, generation, step);
+    after_empty.check_append(before_empty);
+    constexpr uint64_t slot_count = 12;
+    for (uint64_t slot = 3; slot < slot_count; ++slot)
+        admit(slot, false);
+    for (uint64_t i = 0; i < 32; ++i)
+        optimize(i % slot_count, i % slot_count == 2, true);
+
+    const size_t n = map.num_splats;
+    std::vector<uint64_t> uids(n);
+    std::vector<int32_t> groups(n);
+    std::vector<float> xyz(3*n), sh(48*n), rotations(4*n), scale_opacity(4*n);
+    const VkSplatMeasuredMapOutputV1 read{n, uids.data(), xyz.data(), sh.data(), rotations.data(),
+        scale_opacity.data(), groups.data()};
+    require(vksplat_session_read_measured_map_v1(handle, generation, &read), "mixed map readback");
+    assert(uids == trainer.get_splat_uids() && groups == trainer.get_splat_group_ids());
+    assert(std::equal(initial.begin(), initial.end(), uids.begin() + seeded.seed_splats));
+    assert(std::equal(std::begin(predicted), std::end(predicted), uids.begin() + seeded.seed_splats + initial.size()));
+    assert(std::equal(residual.begin(), residual.end(), uids.end() - residual.size()));
+    const uint64_t selected[]{initial.front(), predicted[0], predicted[1], predicted[2], residual.front()};
+    const auto checked = trainer.read_checked_geometry_permissions(map, selected, std::size(selected));
+    const uint32_t expected_states[]{UINT32_MAX, 0, 3, 0, 1};
+    const uint32_t expected_masks[]{0x3f, 0, 0x30, 0, 0x3f};
+    for (size_t i = 0; i < checked.size(); ++i) {
+        assert(checked[i].splat_state == expected_states[i] && checked[i].param_mask == expected_masks[i]);
+        assert(checked[i].group_id == (i == 0 || i == 4 ? 3 : published.group_id));
+    }
+    std::printf("PASS mixed lifecycle: %llu train slots, %u optimizer cursors, "
+                "%zu live UIDs, zero-verified dispatch %llu/%llu, verified Adam skips %llu\n",
+        static_cast<unsigned long long>(slot_count), step, n,
+        static_cast<unsigned long long>(zero_verified.dispatched_rows),
+        static_cast<unsigned long long>(zero_verified.dense_rows),
+        static_cast<unsigned long long>(partial_mask.skipped_adam_ops));
+}

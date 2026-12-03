@@ -1607,6 +1607,8 @@ void VulkanGSRenderer::recordBatchLossL1(
     DEVICE_GUARD;
 
     if (uniforms.use_tile_list == 0u) {
+        if (!gate_active && buffers.num_indices == 0)
+            bufferMemoryBarrier({{buffers.pixel_state.deviceBuffer, TRANSFER_WRITE}}, COMPUTE_SHADER_READ);
         const uint32_t residual_uniforms[4] = {
             uniforms.image_width, uniforms.image_height, uniforms.grid_width, 0u
         };

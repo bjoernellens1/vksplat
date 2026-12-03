@@ -350,7 +350,10 @@ typedef struct VkSplatMeasuredAppendReceiptV1 {
  * 3 XYZ, 48 SH, 4 quaternion, 3 linear scale and 1 opacity values per row.
  * Output spans must be distinct and must not alias any input. A complete,
  * settled append returns exactly splat_count UIDs. Failure leaves outputs
- * unchanged. A failure during native work quarantines the session. */
+ * unchanged. On a mixed map the new rows have measured state 1 and full
+ * permissions. Existing UIDs, groups, permissions and Adam moments are
+ * retained, new Adam moments are zero, and the optimizer cursor is unchanged.
+ * A failure during native work quarantines the session. */
 VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_append_measured_v1(
     VkSplatSession *session, const VkSplatMeasuredAppendV1 *input,
     uint64_t *uids, uint64_t uid_count, VkSplatMeasuredAppendReceiptV1 *out
@@ -422,8 +425,9 @@ VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_read_c7b_opacity_v1(
 
 /* Apply one stock C7b suppression at the exact opacity preimage. Callers must
  * establish causal VERA authority for this UID independently of its group.
- * The resident group and row role are checked again. Success reaches the exact
- * floor and zeros opacity Adam moments without advancing generation or cursor.
+ * The resident group and row role are checked again. Eligible priors are
+ * legacy IMAGINED, unverified (0), or metric verified (3). Success reaches
+ * the exact floor and zeros opacity Adam moments without advancing generation or cursor.
  * queue_submissions includes verification; edit_submissions counts the write
  * interval. Refusals leave the receipt unchanged. Status 10 is quarantine. */
 VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_apply_c7b_v1(
@@ -604,7 +608,9 @@ typedef struct VkSplatUidPermissionReceiptV1 {
  * legacy row uses UINT32_MAX and mask 63 before any explicit masks exist.
  * The first commit installs the mixed profile: zero masks for the muted seed
  * and unverified priors, and full masks for measured rows. Later unverified
- * rows have mask zero. Suppressed UIDs are ineligible. Success advances the
+ * rows have mask zero. A first batch with row_count == 0 and rows == NULL
+ * activates this profile with every prior in state 0 and committed_count 0.
+ * Suppressed UIDs are ineligible for promotion. Success advances the
  * generation once and preserves UIDs, groups and the optimizer cursor.
  * Input spans and output must not alias. Refusals leave output unchanged.
  * OPTIMIZER_QUARANTINED means settlement is unproved; release the session. */
@@ -625,7 +631,9 @@ typedef struct VkSplatMixedOptimizeReceiptV1 {
  * settled masks. Receipt rows are the fused dispatch extent. Shader counters
  * report permission decisions for Adam parameter families and gradient
  * branches on rows with a nonzero differential. These are counts of logical
- * work. The nested step reports raster work and charged submissions.
+ * work. The nested step reports raster work and charged submissions. A
+ * settled empty view advances the cursor after measuring its background L1,
+ * with zero intersections, backward work, fused dispatch rows and Adam ops.
  * Train slot, generation and cursor use the same contract as the checked
  * measured optimizer. All refusals leave output unchanged. */
 VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_optimize_mixed_train_slot_v1(

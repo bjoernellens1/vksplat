@@ -310,7 +310,9 @@ void VulkanGSTraining::begin_step(size_t train_idx, int step) {
 
 // Steps with host-visible work (densify, prune, reset, Morton sort) and calls made inside an open
 // command batch: the intersection count is read back mid-forward (one extra fence per step).
-float VulkanGSTraining::train_step_sync(size_t train_idx, int step, bool measure_loss) {
+float VulkanGSTraining::train_step_sync(
+    size_t train_idx, int step, bool measure_loss, bool settle_empty_view
+) {
     const bool probe = persplat_probe_mode_ != PerSplatProbeMode::Off;
     using Layout = DeterministicBackward::WindowLayout;
     const auto layout = persplatProbeWindowLayout();
@@ -382,12 +384,17 @@ float VulkanGSTraining::train_step_sync(size_t train_idx, int step, bool measure
             trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_FwdEnd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
         }
 
-        compute_pixel_loss_grad(train_idx, step);
-        if (measure_loss && (trainer.gateActive() || buffers.num_indices > 0)) {
+        // The mixed provider can settle a camera outside the current map. Its
+        // black render still has a measurable loss, with no backward or Adam work.
+        if (settle_empty_view && buffers.num_indices == 0) {
             trainer.recordBatchLossL1(uniforms, buffers);
+        } else {
+            compute_pixel_loss_grad(train_idx, step);
+            if (measure_loss && (trainer.gateActive() || buffers.num_indices > 0))
+                trainer.recordBatchLossL1(uniforms, buffers);
+            backward_optimize(step, profile, probe);
+            post_backward_step(step);
         }
-        backward_optimize(step, profile, probe);
-        post_backward_step(step);
     }
     if (profile && !trainer.isCommandBatchInProgress()) {
         trainer.collectAgoStageTimings();

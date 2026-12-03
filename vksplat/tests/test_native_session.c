@@ -160,6 +160,9 @@ static int check_uid_permission_refusals(VkSplatSession *session) {
     batch.rows = rows;
     batch.row_count = 0;
     CHECK(vksplat_session_set_uid_permissions_v1(session, &batch, &receipt) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    batch.rows = NULL;
+    CHECK(vksplat_session_set_uid_permissions_v1(session, &batch, &receipt) == VKSPLAT_SESSION_BAD_STATE);
+    batch.rows = rows;
     batch.row_count = 2;
     rows[1].uid = rows[0].uid;
     CHECK(vksplat_session_set_uid_permissions_v1(session, &batch, &receipt) == VKSPLAT_SESSION_INVALID_ARGUMENT);

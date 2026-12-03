@@ -243,6 +243,12 @@ if(VKSPLAT_BUILD_NATIVE_ABI)
         add_executable(test_native_session tests/test_native_session.c)
         target_link_libraries(test_native_session PRIVATE vksplat_native_session)
         add_test(NAME native_session_cpu COMMAND test_native_session)
+        # Opt-in live Radeon test. Run with the external GPU lease and pinned shader/seed paths.
+        add_executable(test_native_mixed_lifecycle src/native_session.cpp $<TARGET_OBJECTS:vksplat_native_core>)
+        target_link_libraries(test_native_mixed_lifecycle PRIVATE Vulkan::Vulkan glm::glm Threads::Threads)
+        target_compile_definitions(test_native_mixed_lifecycle PRIVATE VKSPLAT_SESSION_BUILD
+            VKSPLAT_NATIVE_MIXED_LIFECYCLE_TEST ${VKSPLAT_PLATFORM})
+        target_include_directories(test_native_mixed_lifecycle PRIVATE include tests)
         add_executable(test_native_live_slots src/native_session.cpp $<TARGET_OBJECTS:vksplat_native_core>)
         target_link_libraries(test_native_live_slots PRIVATE Vulkan::Vulkan glm::glm Threads::Threads)
         target_compile_definitions(test_native_live_slots PRIVATE VKSPLAT_SESSION_BUILD VKSPLAT_NATIVE_SESSION_CPU_TEST

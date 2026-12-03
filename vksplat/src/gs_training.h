@@ -43,7 +43,7 @@ public:
     void set_render_exclude_flags(bool enable_gpu_counters = false);
     void set_freeze_flags();
     void begin_step(size_t train_idx, int step);
-    float train_step_sync(size_t train_idx, int step, bool measure_loss = false);
+    float train_step_sync(size_t train_idx, int step, bool measure_loss = false, bool settle_empty_view = false);
     void train_step_gated(size_t train_idx, int step, uint32_t step_in_batch, bool measure_loss = false);
     float train_steps_gated(
         const std::vector<int>& indices,
