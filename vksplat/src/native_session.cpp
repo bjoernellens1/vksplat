@@ -2802,10 +2802,13 @@ VkSplatSessionStatus vksplat_session_commit_prior_opacity_v1(
     auto& map = session->training.buffers;
     const auto& uids = trainer.get_splat_uids();
     const auto& groups = trainer.get_splat_group_ids();
-    if (uids.size() != map.num_splats || groups.size() != map.num_splats)
+    const auto& states = trainer.get_splat_states();
+    if (uids.size() != map.num_splats || groups.size() != map.num_splats || states.size() > map.num_splats)
         return VKSPLAT_SESSION_BAD_STATE;
 
     constexpr float kMaxCommitOpacity = 0.94f;
+    constexpr uint32_t kBaseStateMask = 0xFFFFu;
+    constexpr uint32_t kFrozenInvisibleMask = 0x00040000u;
     std::vector<VulkanGSTrainer::PriorOpacityEdit> edits;
     std::vector<uint64_t> seen_uids;
     edits.reserve(static_cast<size_t>(input->row_count));
@@ -2833,26 +2836,36 @@ VkSplatSessionStatus vksplat_session_commit_prior_opacity_v1(
         const size_t idx = static_cast<size_t>(it - uids.begin());
         if (groups[idx] != row.expected_group)
             return VKSPLAT_SESSION_BAD_STATE;
+        // Require metric-verified state (3) and not frozen-invisible/retracted (matches C7b).
+        const uint32_t raw_state = (idx < states.size()) ? states[idx] : kLegacySplatState;
+        const uint32_t base_state = raw_state & kBaseStateMask;
+        if (raw_state == kLegacySplatState || base_state != kMetricVerifiedSplatState ||
+            (raw_state & kFrozenInvisibleMask) != 0u)
+            return VKSPLAT_SESSION_BAD_STATE;
         seen_uids.push_back(row.uid);
         edits.push_back({static_cast<uint32_t>(idx), target_op});
     }
     std::sort(seen_uids.begin(), seen_uids.end());
     if (std::adjacent_find(seen_uids.begin(), seen_uids.end()) != seen_uids.end())
         return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    std::sort(edits.begin(), edits.end(),
+              [](const auto& a, const auto& b) { return a.row < b.row; });
 
     try {
         const auto before = PerfTimer::work_counters;
         beginSpeculativeWork(*session);
-        trainer.applyPriorOpacityEdits(map, edits);
+        VulkanGSPipeline::SubmissionProbe submissions(trainer, true);
+        const bool verified = trainer.applyPriorOpacityEdits(map, edits);
         const auto& after = PerfTimer::work_counters;
-        if (trainer.get_map_generation() != input->expected_generation ||
+        if (!verified || submissions.count < 2 ||
+            trainer.get_map_generation() != input->expected_generation ||
             session->optimizer.committed_step != input->expected_optimizer_step ||
             after.forward_passes != before.forward_passes ||
             after.backward_dispatches != before.backward_dispatches)
             return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
         finishSpeculativeWork(*session);
         *out = {input->expected_generation, input->expected_optimizer_step,
-                static_cast<uint64_t>(edits.size()), 1u};
+                static_cast<uint64_t>(edits.size()), submissions.count};
         return VKSPLAT_SESSION_OK;
     } catch (const std::bad_alloc&) {
         return checkedFailure(*session, true, VKSPLAT_SESSION_OUT_OF_MEMORY);
@@ -2878,37 +2891,60 @@ VkSplatSessionStatus vksplat_session_compact_faded_priors_v1(
     const auto live = map.num_splats;
     const auto& uids = trainer.get_splat_uids();
     const auto& groups = trainer.get_splat_group_ids();
+    const auto& states = trainer.get_splat_states();
     if (!live || live > kMaxMeasuredAppendRows || input->expected_generation == UINT64_MAX ||
         trainer.get_num_anchored_splats() || uids.size() != live || groups.size() != live ||
         !std::is_sorted(uids.begin(), uids.end()) ||
         std::adjacent_find(uids.begin(), uids.end()) != uids.end())
         return VKSPLAT_SESSION_BAD_STATE;
-    if (session->speculative_groups.empty() || session->suppressed_speculative_uids.empty()) {
+    if (session->speculative_groups.empty()) {
         *out = {input->expected_generation, input->expected_generation, live, live, 0};
         return VKSPLAT_SESSION_OK;
     }
     if (!matchesSpeculativeRows(*session, uids, groups))
         return VKSPLAT_SESSION_BAD_STATE;
 
-    std::vector<uint32_t> keep;
-    std::vector<uint64_t> newly_compacted;
-    keep.reserve(live);
-    newly_compacted.reserve(session->suppressed_speculative_uids.size());
-    for (size_t row = 0; row < live; ++row) {
-        if (groups[row] >= kFirstSpeculativeGroup &&
-            std::binary_search(session->suppressed_speculative_uids.begin(),
-                               session->suppressed_speculative_uids.end(), uids[row])) {
-            newly_compacted.push_back(uids[row]);
-        } else {
-            keep.push_back(static_cast<uint32_t>(row));
-        }
-    }
-    if (newly_compacted.empty()) {
-        *out = {input->expected_generation, input->expected_generation, live, live, 0};
-        return VKSPLAT_SESSION_OK;
-    }
-
     try {
+        // Check actual on-device opacity in one batched download (Item 5 & 6):
+        // compact only priors whose device opacity <= 2x C7b floor, including
+        // suppressed priors and optimizer-faded verified priors; skip any row
+        // whose opacity the optimizer raised above the threshold.
+        constexpr float kFadedOpacityThreshold = 2.0f * kC7bFloorOpacity;
+        constexpr uint32_t kBaseStateMask = 0xFFFFu;
+        const std::vector<float> device_opacities = trainer.readLiveOpacities(map);
+        if (device_opacities.size() != live)
+            return VKSPLAT_SESSION_BAD_STATE;
+
+        std::vector<uint32_t> keep;
+        std::vector<uint64_t> newly_compacted;
+        keep.reserve(live);
+        for (size_t row = 0; row < live; ++row) {
+            bool compact_row = false;
+            if (groups[row] >= kFirstSpeculativeGroup &&
+                std::isfinite(device_opacities[row]) &&
+                device_opacities[row] <= kFadedOpacityThreshold) {
+                const bool is_suppressed = std::binary_search(
+                    session->suppressed_speculative_uids.begin(),
+                    session->suppressed_speculative_uids.end(), uids[row]);
+                const bool is_verified_faded =
+                    row < states.size() && states[row] != kLegacySplatState &&
+                    (states[row] & kBaseStateMask) == kMetricVerifiedSplatState;
+                compact_row = is_suppressed || is_verified_faded;
+            }
+            if (compact_row) {
+                newly_compacted.push_back(uids[row]);
+            } else {
+                keep.push_back(static_cast<uint32_t>(row));
+            }
+        }
+        if (newly_compacted.empty()) {
+            *out = {input->expected_generation, input->expected_generation, live, live, 0};
+            return VKSPLAT_SESSION_OK;
+        }
+        // Reserve host tracking storage before starting GPU compaction (Item 9).
+        session->compacted_prior_uids.reserve(
+            session->compacted_prior_uids.size() + newly_compacted.size());
+
         const auto before = PerfTimer::work_counters;
         const auto next_uid = trainer.get_next_splat_uid();
         const auto slots = trainer.num_train();

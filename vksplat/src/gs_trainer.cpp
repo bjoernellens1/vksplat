@@ -3364,11 +3364,11 @@ void VulkanGSTrainer::applyAdcScaleEdits(
         throw std::runtime_error("Measured ADC scale edits did not settle");
 }
 
-void VulkanGSTrainer::applyPriorOpacityEdits(
+bool VulkanGSTrainer::applyPriorOpacityEdits(
     VulkanGSPipelineBuffers& buffers, const std::vector<PriorOpacityEdit>& edits
 ) {
     if (edits.empty())
-        return;
+        return true;
     if (append_pending)
         waitAppendFence(true);
 
@@ -3380,31 +3380,76 @@ void VulkanGSTrainer::applyPriorOpacityEdits(
     constexpr size_t width = sizeof(float);
     const auto zero_offset = width * edits.size();
     for (const auto& edit : edits) {
-        const size_t param_offset = (edit.row * 4 + 3) * sizeof(float);
+        const size_t row = static_cast<size_t>(edit.row);
+        const size_t param_offset = (row * 4 + 3) * sizeof(float);
         opacs.push_back({width * values.size(), param_offset, width});
-        moments.push_back({zero_offset, (edit.row * 8 + 3) * sizeof(float), width});
-        moments.push_back({zero_offset, (edit.row * 8 + 7) * sizeof(float), width});
+        moments.push_back({zero_offset, (row * 8 + 3) * sizeof(float), width});
+        moments.push_back({zero_offset, (row * 8 + 7) * sizeof(float), width});
         values.push_back(edit.opacity);
     }
     values.push_back(0.0f);
 
-    auto transfer = begin_shadow_transfer();
-    const auto staging = transfer->upload_staging(values.data(), values.size() * width);
-    const auto command = transfer->command_buffer();
-    const auto barrier = [&](VkPipelineStageFlags source, VkAccessFlags writes,
-                             VkPipelineStageFlags target, VkAccessFlags access) {
-        VkMemoryBarrier memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, writes, access};
-        vkCmdPipelineBarrier(command, source, target, 0, 1, &memory, 0, nullptr, 0, nullptr);
+    {
+        auto transfer = begin_shadow_transfer();
+        const auto staging = transfer->upload_staging(values.data(), values.size() * width);
+        const auto command = transfer->command_buffer();
+        const auto barrier = [&](VkPipelineStageFlags source, VkAccessFlags writes,
+                                 VkPipelineStageFlags target, VkAccessFlags access) {
+            VkMemoryBarrier memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, writes, access};
+            vkCmdPipelineBarrier(command, source, target, 0, 1, &memory, 0, nullptr, 0, nullptr);
+        };
+        constexpr auto stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        constexpr auto writes = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        constexpr auto access = writes | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+        barrier(stages, access, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        vkCmdCopyBuffer(command, staging, buffers.scales_opacs.deviceBuffer.buffer, opacs.size(), opacs.data());
+        vkCmdCopyBuffer(command, staging, buffers.g_scales_opacs.deviceBuffer.buffer, moments.size(), moments.data());
+        barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, stages, access);
+        if (transfer->submit_and_wait() != VK_SUCCESS)
+            throw std::runtime_error("Batched prior opacity edits did not settle");
+    }
+
+    // Batched verification readback (2 bulk downloads, zero per-UID syncs).
+    const size_t live = buffers.num_splats;
+    std::vector<float> verified_scales(4 * live);
+    std::vector<float> verified_moments(8 * live);
+    downloadDeviceSlice(buffers.scales_opacs.deviceBuffer, 0, verified_scales.data(),
+                        verified_scales.size() * sizeof(float),
+                        DeviceReadbackSource::TransferAndComputeWrite);
+    downloadDeviceSlice(buffers.g_scales_opacs.deviceBuffer, 0, verified_moments.data(),
+                        verified_moments.size() * sizeof(float),
+                        DeviceReadbackSource::TransferAndComputeWrite);
+    const auto fbits = [](float v) {
+        uint32_t raw = 0;
+        std::memcpy(&raw, &v, sizeof(raw));
+        return raw;
     };
-    constexpr auto stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-    constexpr auto writes = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    constexpr auto access = writes | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
-    barrier(stages, access, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-    vkCmdCopyBuffer(command, staging, buffers.scales_opacs.deviceBuffer.buffer, opacs.size(), opacs.data());
-    vkCmdCopyBuffer(command, staging, buffers.g_scales_opacs.deviceBuffer.buffer, moments.size(), moments.data());
-    barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, stages, access);
-    if (transfer->submit_and_wait() != VK_SUCCESS)
-        throw std::runtime_error("Batched prior opacity edits did not settle");
+    for (const auto& edit : edits) {
+        const size_t row = static_cast<size_t>(edit.row);
+        if (row >= live)
+            return false;
+        if (fbits(verified_scales[row * 4 + 3]) != fbits(edit.opacity) ||
+            fbits(verified_moments[row * 8 + 3]) != 0u ||
+            fbits(verified_moments[row * 8 + 7]) != 0u)
+            return false;
+    }
+    return true;
+}
+
+std::vector<float> VulkanGSTrainer::readLiveOpacities(VulkanGSPipelineBuffers& buffers) {
+    if (append_pending)
+        waitAppendFence(true);
+    const size_t live = buffers.num_splats;
+    std::vector<float> opacities(live, 0.0f);
+    if (live == 0)
+        return opacities;
+    std::vector<float> scales_opacs(4 * live);
+    downloadDeviceSlice(buffers.scales_opacs.deviceBuffer, 0, scales_opacs.data(),
+                        scales_opacs.size() * sizeof(float),
+                        DeviceReadbackSource::TransferAndComputeWrite);
+    for (size_t i = 0; i < live; ++i)
+        opacities[i] = scales_opacs[i * 4 + 3];
+    return opacities;
 }
 
 void VulkanGSTrainer::compactFadedPriors(
@@ -6763,6 +6808,8 @@ std::vector<int32_t> VulkanGSTrainer::compact_by_keep_indices(
         {&buffers.splat_anchor.deviceBuffer, 8, false}, {&buffers.g_xyz_ws.deviceBuffer, 6, false},
         {&buffers.g_rotations.deviceBuffer, 8, false}, {&buffers.g_scales_opacs.deviceBuffer, 8, false},
         {&buffers.default_grad.deviceBuffer, 2, false}, {&buffers.default_radii.deviceBuffer, 1, false},
+        {&ago_telemetry_buf_.deviceBuffer, 8, false}, {&ago_contrib_step_buf_.deviceBuffer, 1, false},
+        {&ago_abs_grad_step_buf_.deviceBuffer, 1, false},
     };
     auto new_bytes_of = [&](uint32_t words, bool sh) {
         return sh ? _CEIL_ROUND(new_n, SH_REORDER_SIZE) * 12 * 4 * sizeof(float) : new_n * words * sizeof(uint32_t);

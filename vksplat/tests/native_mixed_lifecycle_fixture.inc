@@ -329,6 +329,166 @@ int main(int argc, char** argv) {
     const auto suffix = append_measured(Rows(1, seeded.world_to_normalized_row_major, .17f, .65f), slot_count);
     assert(suffix.front() == next_uid + 1);
     optimize(slot_count, false, true);
+
+    // Phase 35 ABI 1.1 behavioural tests: commit_prior_opacity_v1 + compact_faded_priors_v1.
+    assert(vksplat_session_abi_minor_version() == 1);
+    {
+        // Append a fresh 3-prior speculative group: [0]=unverified, [1]=verified, [2]=unverified.
+        const Rows abi11_rows(3, seeded.world_to_normalized_row_major, 0.25f, 0.20f);
+        const VkSplatSpeculativeAppendV1 abi11_spec{
+            generation, 3, step, 0,
+            abi11_rows.xyz.data(), abi11_rows.xyz.size(),
+            abi11_rows.sh.data(), abi11_rows.sh.size(),
+            abi11_rows.rotations.data(), abi11_rows.rotations.size(),
+            abi11_rows.scales.data(), abi11_rows.scales.size(),
+            abi11_rows.opacity.data(), abi11_rows.opacity.size(),
+        };
+        uint64_t abi11_priors[3]{};
+        VkSplatSpeculativeAppendReceiptV1 abi11_pub{};
+        require(vksplat_session_append_speculative_zero_step_v1(
+                    handle, &abi11_spec, abi11_priors, 3, &abi11_pub),
+                "append ABI 1.1 speculative group");
+        assert(abi11_pub.generation_after > generation);
+        generation = abi11_pub.generation_after;
+        const VkSplatUidPermissionRowV1 abi11_prom{
+            abi11_priors[1], abi11_pub.group_id, UINT32_MAX, 0, 3, 0x30, 0};
+        const VkSplatUidPermissionBatchV1 abi11_prom_batch{generation, &abi11_prom, 1, step};
+        require(vksplat_session_set_uid_permissions_v1(handle, &abi11_prom_batch, &permissions),
+                "promote abi11_priors[1]");
+        assert(permissions.generation_after == ++generation);
+
+        const size_t n_cur = map.num_splats;
+        auto run_commit = [&](const std::vector<VkSplatCommitOpacityRowV1>& rows,
+                              uint64_t gen_arg, VkSplatCommitOpacityReceiptV1& rec) {
+            const VkSplatCommitOpacityBatchV1 batch{gen_arg, step, rows.size(), rows.data()};
+            return vksplat_session_commit_prior_opacity_v1(handle, &batch, &rec);
+        };
+        VkSplatCommitOpacityReceiptV1 crec{};
+        // Boundary & refusal checks (Item 1 & Item 2).
+        assert(run_commit({{abi11_priors[1], abi11_pub.group_id, float_bits(0.0001f)}}, generation, crec)
+               == VKSPLAT_SESSION_INVALID_ARGUMENT);
+        assert(run_commit({{abi11_priors[1], abi11_pub.group_id, float_bits(0.95f)}}, generation, crec)
+               == VKSPLAT_SESSION_INVALID_ARGUMENT);
+        // Unverified prior (state 0 / unset) must be refused (Item 2).
+        assert(run_commit({{abi11_priors[0], abi11_pub.group_id, float_bits(0.90f)}}, generation, crec)
+               == VKSPLAT_SESSION_BAD_STATE);
+        // Suppressed prior must be refused.
+        assert(run_commit({{predicted[2], published.group_id, float_bits(0.90f)}}, generation, crec)
+               == VKSPLAT_SESSION_BAD_STATE);
+        // Measured UID must be refused (both with measured group and with speculative group).
+        assert(run_commit({{residual.front(), 3, float_bits(0.90f)}}, generation, crec)
+               == VKSPLAT_SESSION_INVALID_ARGUMENT);
+        assert(run_commit({{residual.front(), abi11_pub.group_id, float_bits(0.90f)}}, generation, crec)
+               == VKSPLAT_SESSION_BAD_STATE);
+        // Duplicate UID must be refused.
+        assert(run_commit({{abi11_priors[1], abi11_pub.group_id, float_bits(0.90f)},
+                           {abi11_priors[1], abi11_pub.group_id, float_bits(0.90f)}}, generation, crec)
+               == VKSPLAT_SESSION_INVALID_ARGUMENT);
+        // Stale generation must be refused.
+        assert(run_commit({{abi11_priors[1], abi11_pub.group_id, float_bits(0.90f)}}, generation - 1, crec)
+               == VKSPLAT_SESSION_STALE_GENERATION);
+
+        // Snapshot before valid commit.
+        std::vector<uint64_t> pre_uids(n_cur);
+        std::vector<int32_t> pre_groups(n_cur);
+        std::vector<float> pre_xyz(3 * n_cur), pre_sh(48 * n_cur), pre_rot(4 * n_cur), pre_so(4 * n_cur);
+        const VkSplatMeasuredMapOutputV1 pre_map{n_cur, pre_uids.data(), pre_xyz.data(), pre_sh.data(),
+                                                 pre_rot.data(), pre_so.data(), pre_groups.data()};
+        require(vksplat_session_read_measured_map_v1(handle, generation, &pre_map), "pre-commit map");
+        const Adam pre_adam(handle, generation, step);
+
+        // Upper-bound commit at 0.94 succeeds, then commit at 0.90 succeeds with >= 2 submissions.
+        require(run_commit({{abi11_priors[1], abi11_pub.group_id, float_bits(0.94f)}}, generation, crec),
+                "commit opacity 0.94");
+        assert(crec.applied_count == 1 && crec.queue_submissions >= 2 && crec.map_generation == generation);
+        require(run_commit({{abi11_priors[1], abi11_pub.group_id, float_bits(0.90f)}}, generation, crec),
+                "commit opacity 0.90");
+        assert(crec.applied_count == 1 && crec.queue_submissions >= 2 && crec.map_generation == generation);
+
+        // Verify opacity == 0.90, opacity Adam m/v == 0, every other slot unchanged.
+        std::vector<uint64_t> post_uids(n_cur);
+        std::vector<int32_t> post_groups(n_cur);
+        std::vector<float> post_xyz(3 * n_cur), post_sh(48 * n_cur), post_rot(4 * n_cur), post_so(4 * n_cur);
+        const VkSplatMeasuredMapOutputV1 post_map{n_cur, post_uids.data(), post_xyz.data(), post_sh.data(),
+                                                  post_rot.data(), post_so.data(), post_groups.data()};
+        require(vksplat_session_read_measured_map_v1(handle, generation, &post_map), "post-commit map");
+        const Adam post_adam(handle, generation, step);
+        const size_t p1_row = static_cast<size_t>(
+            std::lower_bound(post_uids.begin(), post_uids.end(), abi11_priors[1]) - post_uids.begin());
+        assert(p1_row < n_cur && post_uids[p1_row] == abi11_priors[1]);
+        assert(float_bits(post_so[4 * p1_row + 3]) == float_bits(0.90f));
+        assert(float_bits(post_adam.scale_opacity[8 * p1_row + 3]) == 0u);
+        assert(float_bits(post_adam.scale_opacity[8 * p1_row + 7]) == 0u);
+        // Every non-opacity scale/Adam slot on p1_row and every other row is bit-identical.
+        assert(same(pre_so, 4 * p1_row, post_so, 4 * p1_row, 3));
+        assert(same(pre_adam.xyz, 6 * p1_row, post_adam.xyz, 6 * p1_row, 6));
+        assert(same(pre_adam.rotations, 8 * p1_row, post_adam.rotations, 8 * p1_row, 8));
+        assert(same(pre_adam.scale_opacity, 8 * p1_row, post_adam.scale_opacity, 8 * p1_row, 3));
+        assert(same(pre_adam.scale_opacity, 8 * p1_row + 4, post_adam.scale_opacity, 8 * p1_row + 4, 3));
+        for (size_t band = 0; band < 12; ++band) {
+            assert(same(pre_adam.sh_first, sh_offset(p1_row, band), post_adam.sh_first, sh_offset(p1_row, band), 4));
+            assert(same(pre_adam.sh_second, sh_offset(p1_row, band), post_adam.sh_second, sh_offset(p1_row, band), 4));
+        }
+        for (size_t r = 0; r < n_cur; ++r) {
+            if (r == p1_row)
+                continue;
+            assert(same(pre_so, 4 * r, post_so, 4 * r, 4));
+            check_adam_row(pre_adam, r, post_adam, r);
+        }
+
+        // Compact faded priors (predicted[0..2] were all suppressed to 1e-4).
+        const VkSplatCompactPriorsInputV1 cin{generation, step};
+        VkSplatCompactPriorsReceiptV1 cout{};
+        require(vksplat_session_compact_faded_priors_v1(handle, &cin, &cout), "compact faded priors");
+        assert(cout.generation_before == generation && cout.generation_after == ++generation);
+        assert(cout.live_splats_before == n_cur && cout.live_splats_after == n_cur - 3);
+        assert(cout.compacted_prior_rows == 3);
+
+        // Snapshot after compaction and verify EVERY surviving UID's params & Adam moments.
+        const size_t n_after = cout.live_splats_after;
+        std::vector<uint64_t> cmp_uids(n_after);
+        std::vector<int32_t> cmp_groups(n_after);
+        std::vector<float> cmp_xyz(3 * n_after), cmp_sh(48 * n_after), cmp_rot(4 * n_after), cmp_so(4 * n_after);
+        const VkSplatMeasuredMapOutputV1 cmp_map{n_after, cmp_uids.data(), cmp_xyz.data(), cmp_sh.data(),
+                                                 cmp_rot.data(), cmp_so.data(), cmp_groups.data()};
+        require(vksplat_session_read_measured_map_v1(handle, generation, &cmp_map), "post-compact map");
+        for (uint64_t p_uid : predicted)
+            assert(!std::binary_search(cmp_uids.begin(), cmp_uids.end(), p_uid));
+        const Adam cmp_adam(handle, generation, step);
+        for (size_t old_r = 0; old_r < n_cur; ++old_r) {
+            const uint64_t u = post_uids[old_r];
+            if (u == predicted[0] || u == predicted[1] || u == predicted[2])
+                continue;
+            const auto it = std::lower_bound(cmp_uids.begin(), cmp_uids.end(), u);
+            assert(it != cmp_uids.end() && *it == u);
+            const size_t new_r = static_cast<size_t>(it - cmp_uids.begin());
+            assert(cmp_groups[new_r] == post_groups[old_r]);
+            assert(same(post_xyz, 3 * old_r, cmp_xyz, 3 * new_r, 3));
+            assert(same(post_sh, 48 * old_r, cmp_sh, 48 * new_r, 48));
+            assert(same(post_rot, 4 * old_r, cmp_rot, 4 * new_r, 4));
+            assert(same(post_so, 4 * old_r, cmp_so, 4 * new_r, 4));
+            check_adam_row(post_adam, old_r, cmp_adam, new_r);
+        }
+
+        // Post-compact C7b, permission, and commit calls on compacted UID return BAD_STATE.
+        const VkSplatC7bTargetV1 compacted_target{generation, predicted[2], step, published.group_id};
+        const VkSplatC7bEditV1 compacted_edit{compacted_target, float_bits(0.50f), 0};
+        VkSplatC7bEditReceiptV1 c7b_rec{};
+        assert(vksplat_session_apply_c7b_v1(handle, &compacted_edit, &c7b_rec) == VKSPLAT_SESSION_BAD_STATE);
+        const VkSplatUidPermissionRowV1 compacted_perm{predicted[2], published.group_id, 0, 0, 3, 0x30, 0};
+        const VkSplatUidPermissionBatchV1 compacted_perm_batch{generation, &compacted_perm, 1, step};
+        assert(vksplat_session_set_uid_permissions_v1(handle, &compacted_perm_batch, &permissions)
+               == VKSPLAT_SESSION_BAD_STATE);
+        assert(run_commit({{predicted[2], published.group_id, float_bits(0.90f)}}, generation, crec)
+               == VKSPLAT_SESSION_BAD_STATE);
+
+        // No-op second compact leaves generation unchanged.
+        const VkSplatCompactPriorsInputV1 cin2{generation, step};
+        VkSplatCompactPriorsReceiptV1 cout2{};
+        require(vksplat_session_compact_faded_priors_v1(handle, &cin2, &cout2), "compact no-op");
+        assert(cout2.compacted_prior_rows == 0 && cout2.generation_after == generation);
+        std::printf("PASS ABI 1.1 commit_opacity + compact_faded_priors (live %zu -> %zu)\n", n_cur, n_after);
+    }
     std::printf("PASS ADC split=%llu prune=%llu clamp=%llu protected=%llu\n",
         static_cast<unsigned long long>(adc_out.splits_applied),
         static_cast<unsigned long long>(adc_out.pruned_measured),

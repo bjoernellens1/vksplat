@@ -65,3 +65,34 @@ Raw evidence, editable header diff and the minimal Rust consumer patch
 are at `/home/bjoern/git/sceneweave/outputs/phase33/104_measured_adc/`.
 The integration owner can reconcile the accompanying scorecard with
 SceneWeave PROGRESS and INDEX.
+
+## Phase 35 ABI 1.1 — Batched Verify-Then-Commit Opacity & Faded Prior Compaction
+
+Additive ABI 1.1 (`vksplat_session_abi_version() == 1`, `vksplat_session_abi_minor_version() == 1`)
+preserves all existing ABI 1.0 symbols and behaviour unchanged, and adds two batched prior lifecycle
+entry points on `phase35-commit-opacity`:
+
+1. **`vksplat_session_commit_prior_opacity_v1`** (`VkSplatCommitOpacityRowV1` 16 B,
+   `VkSplatCommitOpacityBatchV1` 32 B, `VkSplatCommitOpacityReceiptV1` 32 B):
+   - Updates linear opacity for a batch of active, metric-verified (`state == 3`, not frozen-invisible,
+     not suppressed) speculative prior UIDs in one GPU transfer submission, zeroing their opacity Adam
+     first/second moments (`m`, `v`).
+   - Strictly bounded in `(kC7bFloorOpacity = 1e-4, 0.94]` (below the `0.9422` C7b decay ceiling) and
+     checked via `reachesC7bFloor`.
+   - Performs one batched readback of `scales_opacs` and `g_scales_opacs` after submission to verify
+     exact opacity bits and zeroed opacity Adam moments, reporting the real `SubmissionProbe` count.
+2. **`vksplat_session_compact_faded_priors_v1`** (`VkSplatCompactPriorsInputV1` 16 B,
+   `VkSplatCompactPriorsReceiptV1` 40 B):
+   - Performs one batched download of live `scales_opacs` and compacts only prior rows whose actual
+     on-device opacity is `<= 2 * kC7bFloorOpacity` (both C7b-suppressed priors and optimizer-faded
+     verified priors; skips any row whose opacity the optimizer raised above threshold).
+   - Uses `compact_by_keep_indices(..., bump_generation=true)` which also compacts per-row AGO
+     telemetry buffers (`ago_telemetry_buf_`, `ago_contrib_step_buf_`, `ago_abs_grad_step_buf_`) in
+     the same pass, preserving surviving UIDs, parameters, and Adam moments bit-for-bit.
+   - Advances `map_generation` by 1 if `compacted_prior_rows > 0`; subsequent C7b, permission, or
+     commit calls on compacted UIDs return `VKSPLAT_SESSION_BAD_STATE`.
+
+Built library: `vksplat/build/phase35-commit-opacity/libvksplat_native_session.so.1`,
+SHA-256 `d86e942dcd4dbe9b3e69baf03cd1232cd3cdbb50ba02359783e8913df7071b8a`.
+Verified on Radeon 8060S: `16/16` CTest + live-GPU `test_native_mixed_lifecycle`
+(`PASS ABI 1.1 commit_opacity + compact_faded_priors (live 127 -> 124)`).

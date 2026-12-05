@@ -244,8 +244,9 @@ public:
     void applyMeasuredAdc(VulkanGSPipelineBuffers& buffers, int32_t measured_group,
                           const std::vector<uint32_t>& keep, const std::vector<uint32_t>& split,
                           const std::vector<AdcScaleEdit>& scale_edits);
-    void applyPriorOpacityEdits(VulkanGSPipelineBuffers& buffers,
+    bool applyPriorOpacityEdits(VulkanGSPipelineBuffers& buffers,
                                 const std::vector<PriorOpacityEdit>& edits);
+    std::vector<float> readLiveOpacities(VulkanGSPipelineBuffers& buffers);
     void compactFadedPriors(VulkanGSPipelineBuffers& buffers, const std::vector<uint32_t>& keep);
     void executeMCMCStrategyPass(
         const TrainerConfig &config,
