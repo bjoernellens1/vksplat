@@ -108,4 +108,7 @@ preserves all ABI 1.0 and 1.1 symbols unchanged and adds `vksplat_session_set_co
 - `checkedMixedActiveRows` authorizes `PG_PARAM_ALL` strictly for UIDs explicitly registered via ABI 1.2 while keeping
   all other verified priors appearance-only (`<= 0x38`) and all unverified priors strictly locked (`mask == 0`).
 - Built library: `vksplat/build/phase35-i1b-geo-refine/libvksplat_native_session.so.1`,
-  SHA-256 `5f6af1475e999ac7761143741aba626b96d102c5b3a1b643a17e375028a5b689`.
+  SHA-256 `d9b65603ab2f17cb0b78d73109ca1b291df3d73dcc79d7f8f18b7a890d3f0f26`
+  (includes `0x37` opacity-free mask restriction, `zeroPriorGeoMoments`, anchor capture +
+  `vksplat_session_sync_and_clamp_refined_priors_v1`, verified on Radeon 8060S: `16/16` CTest +
+  `PASS ABI 1.2 I1b refine_mask=0x33 + sync_and_clamp + erase_on_compact`).

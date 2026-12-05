@@ -241,11 +241,28 @@ public:
         uint32_t row;
         float opacity;
     };
+    struct PriorGeoMomentZero {
+        uint32_t row;
+        uint32_t mask; /* bits: PG_PARAM_POS (1), PG_PARAM_SCALE (2), PG_PARAM_ROT (4) */
+    };
+    struct PriorPoseClampEdit {
+        uint32_t row;
+        bool clamp_pos;
+        bool clamp_scale;
+        float xyz[3];
+        float scale[3];
+    };
     void applyMeasuredAdc(VulkanGSPipelineBuffers& buffers, int32_t measured_group,
                           const std::vector<uint32_t>& keep, const std::vector<uint32_t>& split,
                           const std::vector<AdcScaleEdit>& scale_edits);
     bool applyPriorOpacityEdits(VulkanGSPipelineBuffers& buffers,
                                 const std::vector<PriorOpacityEdit>& edits);
+    void zeroPriorGeoMoments(VulkanGSPipelineBuffers& buffers,
+                             const std::vector<PriorGeoMomentZero>& edits);
+    void readLivePoses(VulkanGSPipelineBuffers& buffers, std::vector<float>& xyz_out,
+                       std::vector<float>& scales_opacs_out, std::vector<float>& rotations_out);
+    void applyPriorPoseClamps(VulkanGSPipelineBuffers& buffers,
+                              const std::vector<PriorPoseClampEdit>& edits);
     std::vector<float> readLiveOpacities(VulkanGSPipelineBuffers& buffers);
     void compactFadedPriors(VulkanGSPipelineBuffers& buffers, const std::vector<uint32_t>& keep);
     void executeMCMCStrategyPass(

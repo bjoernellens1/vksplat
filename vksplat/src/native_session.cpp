@@ -175,9 +175,14 @@ struct VkSplatSession {
     uint32_t mode1_freeze_flags = 0;
     struct SpeculativeRange { uint64_t first_uid, last_uid; };
     std::vector<SpeculativeRange> speculative_groups;
+    struct GeoRefinedAnchor {
+        float xyz[3];
+        float scales[3];
+    };
     std::vector<uint64_t> suppressed_speculative_uids;
     std::vector<uint64_t> compacted_prior_uids;
     std::vector<uint64_t> geo_refined_prior_uids;
+    std::unordered_map<uint64_t, GeoRefinedAnchor> geo_refined_anchors;
 #ifdef VKSPLAT_C7B_TRANSPORT_FIXTURE
     enum class C7bFixtureState { Unbound, Authorized, Consumed };
     C7bFixtureState c7b_fixture_state = C7bFixtureState::Unbound;
@@ -1360,10 +1365,13 @@ uint32_t checkedMixedActiveRows(const VkSplatSession& session) {
             if (group_index >= session.speculative_groups.size())
                 return 0;
             const auto& owned = session.speculative_groups[group_index];
+            constexpr uint32_t kRefinePriorMaskMax = TrainerConfig::PG_PARAM_POS |
+                TrainerConfig::PG_PARAM_SCALE | TrainerConfig::PG_PARAM_ROT |
+                TrainerConfig::PG_PARAM_SH_DC | TrainerConfig::PG_PARAM_SH_REST;
             const uint32_t allowed_mask =
                 (state == 3u && std::binary_search(session.geo_refined_prior_uids.begin(),
                                                    session.geo_refined_prior_uids.end(), uids[row]))
-                    ? TrainerConfig::PG_PARAM_ALL
+                    ? kRefinePriorMaskMax
                     : appearance;
             if (uids[row] < owned.first_uid || uids[row] > owned.last_uid ||
                 (state == 3u ? !mask || (mask & ~allowed_mask) : (state != UINT32_MAX && state != 0u) || mask))
@@ -2978,6 +2986,8 @@ VkSplatSessionStatus vksplat_session_compact_faded_priors_v1(
                                                          newly_compacted.end(), uid);
                            }),
             session->geo_refined_prior_uids.end());
+        for (uint64_t uid : newly_compacted)
+            session->geo_refined_anchors.erase(uid);
 
         const auto& after = PerfTimer::work_counters;
         if (trainer.get_map_generation() != expected_generation || map.num_splats != expected_live ||
@@ -3034,8 +3044,13 @@ VkSplatSessionStatus vksplat_session_set_committed_prior_refine_mask_v1(
 
     constexpr uint32_t kBaseStateMask = 0xFFFFu;
     constexpr uint32_t kFrozenInvisibleMask = 0x00040000u;
+    // Restrict refine mask to 0x37 (NO opacity bit 0x08 so committed opacity cannot drift past C7b ceiling).
+    constexpr uint32_t kRefinePriorMaskMax = TrainerConfig::PG_PARAM_POS |
+        TrainerConfig::PG_PARAM_SCALE | TrainerConfig::PG_PARAM_ROT |
+        TrainerConfig::PG_PARAM_SH_DC | TrainerConfig::PG_PARAM_SH_REST;
     struct Entry {
         uint64_t uid;
+        size_t row_idx;
         int32_t group;
         uint32_t state;
         uint32_t mask;
@@ -3045,7 +3060,7 @@ VkSplatSessionStatus vksplat_session_set_committed_prior_refine_mask_v1(
     for (uint64_t i = 0; i < input->row_count; ++i) {
         const auto& row = input->rows[i];
         if (!row.uid || row.expected_group < kFirstSpeculativeGroup ||
-            !row.new_mask || (row.new_mask & ~TrainerConfig::PG_PARAM_ALL) != 0u)
+            !row.new_mask || (row.new_mask & ~kRefinePriorMaskMax) != 0u)
             return VKSPLAT_SESSION_INVALID_ARGUMENT;
         VkSplatC7bTargetV1 target{};
         target.expected_generation = input->expected_generation;
@@ -3067,7 +3082,7 @@ VkSplatSessionStatus vksplat_session_set_committed_prior_refine_mask_v1(
         if (raw_state == kLegacySplatState || base_state != kMetricVerifiedSplatState ||
             (raw_state & kFrozenInvisibleMask) != 0u)
             return VKSPLAT_SESSION_BAD_STATE;
-        entries.push_back({row.uid, row.expected_group, raw_state, row.new_mask});
+        entries.push_back({row.uid, idx, row.expected_group, raw_state, row.new_mask});
     }
     std::sort(entries.begin(), entries.end(),
               [](const Entry& a, const Entry& b) { return a.uid < b.uid; });
@@ -3078,13 +3093,17 @@ VkSplatSessionStatus vksplat_session_set_committed_prior_refine_mask_v1(
 
     std::vector<uint64_t> uid_vec;
     std::vector<uint32_t> state_vec, mask_vec;
+    std::vector<VulkanGSTrainer::PriorGeoMomentZero> moment_zeros;
     uid_vec.reserve(entries.size());
     state_vec.reserve(entries.size());
     mask_vec.reserve(entries.size());
+    moment_zeros.reserve(entries.size());
     for (const auto& e : entries) {
         uid_vec.push_back(e.uid);
         state_vec.push_back(e.state);
         mask_vec.push_back(e.mask);
+        if (e.mask & (TrainerConfig::PG_PARAM_POS | TrainerConfig::PG_PARAM_SCALE | TrainerConfig::PG_PARAM_ROT))
+            moment_zeros.push_back({static_cast<uint32_t>(e.row_idx), e.mask});
     }
 
     try {
@@ -3096,11 +3115,23 @@ VkSplatSessionStatus vksplat_session_set_committed_prior_refine_mask_v1(
         const auto expected_after = input->expected_generation + 1;
         beginSpeculativeWork(*session);
         VulkanGSPipeline::SubmissionProbe submissions(trainer, true);
+        // Capture trust-region anchors for any UID not yet anchored (one batched download).
+        bool need_anchors = false;
+        for (const auto& e : entries) {
+            if (session->geo_refined_anchors.find(e.uid) == session->geo_refined_anchors.end()) {
+                need_anchors = true;
+                break;
+            }
+        }
+        std::vector<float> anchor_xyz, anchor_so, anchor_rot;
+        if (need_anchors)
+            trainer.readLivePoses(map, anchor_xyz, anchor_so, anchor_rot);
         if (trainer.set_splat_states_and_param_masks_by_uid(
                 map, uid_vec.data(), state_vec.data(), mask_vec.data(),
                 uid_vec.size(), input->expected_generation) != uid_vec.size() ||
             trainer.get_map_generation() != expected_after)
             return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
+        trainer.zeroPriorGeoMoments(map, moment_zeros);
         const auto committed = trainer.read_checked_geometry_permissions(
             map, uid_vec.data(), uid_vec.size());
         if (committed.size() != entries.size())
@@ -3119,6 +3150,16 @@ VkSplatSessionStatus vksplat_session_set_committed_prior_refine_mask_v1(
             after.backward_dispatches != before.backward_dispatches)
             return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
 
+        if (need_anchors) {
+            for (const auto& e : entries) {
+                if (session->geo_refined_anchors.find(e.uid) == session->geo_refined_anchors.end()) {
+                    VkSplatSession::GeoRefinedAnchor a{};
+                    std::memcpy(a.xyz, &anchor_xyz[e.row_idx * 3], 3 * sizeof(float));
+                    std::memcpy(a.scales, &anchor_so[e.row_idx * 4], 3 * sizeof(float));
+                    session->geo_refined_anchors.emplace(e.uid, a);
+                }
+            }
+        }
         session->geo_refined_prior_uids.insert(
             session->geo_refined_prior_uids.end(), uid_vec.begin(), uid_vec.end());
         std::sort(session->geo_refined_prior_uids.begin(), session->geo_refined_prior_uids.end());
@@ -3129,6 +3170,140 @@ VkSplatSessionStatus vksplat_session_set_committed_prior_refine_mask_v1(
         finishSpeculativeWork(*session);
         *out = {input->expected_generation, expected_after, input->expected_optimizer_step,
                 static_cast<uint64_t>(entries.size()), submissions.count};
+        return VKSPLAT_SESSION_OK;
+    } catch (const std::bad_alloc&) {
+        return checkedFailure(*session, true, VKSPLAT_SESSION_OUT_OF_MEMORY);
+    } catch (...) {
+        return checkedFailure(*session, true, VKSPLAT_SESSION_INTERNAL_ERROR);
+    }
+}
+
+static_assert(sizeof(VkSplatPriorPoseSyncRowV1) == 56);
+static_assert(sizeof(VkSplatPriorPoseSyncBatchV1) == 40);
+static_assert(sizeof(VkSplatPriorPoseSyncReceiptV1) == 40);
+
+VkSplatSessionStatus vksplat_session_sync_and_clamp_refined_priors_v1(
+    VkSplatSession *session, VkSplatPriorPoseSyncBatchV1 *input,
+    VkSplatPriorPoseSyncReceiptV1 *out
+) {
+    if (!session || !aligned(input) || !aligned(out) ||
+        !distinctSpans(std::array{spanOf(input, sizeof(*input)), spanOf(out, sizeof(*out))}) ||
+        !input->expected_generation || !std::isfinite(input->max_drift_normalized) ||
+        !std::isfinite(input->max_scale_ratio) || input->row_count > kMaxMeasuredAppendRows)
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    if (input->row_count > 0) {
+        if (!aligned(input->rows))
+            return VKSPLAT_SESSION_INVALID_ARGUMENT;
+        const size_t rows_bytes = static_cast<size_t>(input->row_count) * sizeof(VkSplatPriorPoseSyncRowV1);
+        if (!distinctSpans(std::array{spanOf(input, sizeof(*input)), spanOf(out, sizeof(*out)),
+                                      spanOf(input->rows, rows_bytes)}))
+            return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    }
+    const auto status = speculativeBoundary(*session, input->expected_generation, input->expected_optimizer_step);
+    if (status != VKSPLAT_SESSION_OK)
+        return status;
+    if (input->row_count == 0) {
+        *out = {input->expected_generation, input->expected_optimizer_step, 0, 0, 0};
+        return VKSPLAT_SESSION_OK;
+    }
+
+    auto& trainer = session->training.trainer;
+    auto& map = session->training.buffers;
+    const auto live = map.num_splats;
+    const auto& uids = trainer.get_splat_uids();
+    if (!live || uids.size() != live)
+        return VKSPLAT_SESSION_BAD_STATE;
+
+    std::vector<size_t> row_indices;
+    row_indices.reserve(static_cast<size_t>(input->row_count));
+    for (uint64_t i = 0; i < input->row_count; ++i) {
+        const uint64_t uid = input->rows[i].uid;
+        if (!uid || !std::binary_search(session->geo_refined_prior_uids.begin(),
+                                        session->geo_refined_prior_uids.end(), uid))
+            return VKSPLAT_SESSION_BAD_STATE;
+        const auto it = std::lower_bound(uids.begin(), uids.end(), uid);
+        if (it == uids.end() || *it != uid)
+            return VKSPLAT_SESSION_BAD_STATE;
+        row_indices.push_back(static_cast<size_t>(it - uids.begin()));
+    }
+
+    try {
+        const auto before = PerfTimer::work_counters;
+        beginSpeculativeWork(*session);
+        VulkanGSPipeline::SubmissionProbe submissions(trainer, true);
+        std::vector<float> xyz, scales_opacs, rotations;
+        trainer.readLivePoses(map, xyz, scales_opacs, rotations);
+
+        std::vector<VulkanGSTrainer::PriorPoseClampEdit> clamp_edits;
+        uint64_t clamped_count = 0;
+        const bool do_pos_clamp = input->max_drift_normalized > 0.0f;
+        const bool do_scale_clamp = input->max_scale_ratio > 1.0f;
+
+        for (uint64_t i = 0; i < input->row_count; ++i) {
+            const size_t r = row_indices[i];
+            auto& out_row = input->rows[i];
+            float p[3] = {xyz[3 * r], xyz[3 * r + 1], xyz[3 * r + 2]};
+            float s[3] = {scales_opacs[4 * r], scales_opacs[4 * r + 1], scales_opacs[4 * r + 2]};
+            uint32_t cflags = 0;
+            const auto ait = session->geo_refined_anchors.find(out_row.uid);
+            if (ait != session->geo_refined_anchors.end()) {
+                const auto& anchor = ait->second;
+                if (do_pos_clamp) {
+                    const float dx = p[0] - anchor.xyz[0];
+                    const float dy = p[1] - anchor.xyz[1];
+                    const float dz = p[2] - anchor.xyz[2];
+                    const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    if (dist > input->max_drift_normalized && dist > 1e-9f) {
+                        const float k = input->max_drift_normalized / dist;
+                        p[0] = anchor.xyz[0] + dx * k;
+                        p[1] = anchor.xyz[1] + dy * k;
+                        p[2] = anchor.xyz[2] + dz * k;
+                        cflags |= 1u;
+                    }
+                }
+                if (do_scale_clamp) {
+                    const float inv_r = 1.0f / input->max_scale_ratio;
+                    for (int c = 0; c < 3; ++c) {
+                        const float lo = anchor.scales[c] * inv_r;
+                        const float hi = anchor.scales[c] * input->max_scale_ratio;
+                        if (s[c] < lo) {
+                            s[c] = lo;
+                            cflags |= 2u;
+                        } else if (s[c] > hi) {
+                            s[c] = hi;
+                            cflags |= 2u;
+                        }
+                    }
+                }
+            }
+            if (cflags != 0u) {
+                ++clamped_count;
+                VulkanGSTrainer::PriorPoseClampEdit ce{};
+                ce.row = static_cast<uint32_t>(r);
+                ce.clamp_pos = (cflags & 1u) != 0u;
+                ce.clamp_scale = (cflags & 2u) != 0u;
+                std::memcpy(ce.xyz, p, sizeof(p));
+                std::memcpy(ce.scale, s, sizeof(s));
+                clamp_edits.push_back(ce);
+            }
+            std::memcpy(out_row.xyz_normalized, p, sizeof(p));
+            std::memcpy(out_row.scales_normalized, s, sizeof(s));
+            std::memcpy(out_row.rotations_wxyz, &rotations[4 * r], 4 * sizeof(float));
+            out_row.clamped_flags = cflags;
+            out_row.reserved = 0;
+        }
+        if (!clamp_edits.empty())
+            trainer.applyPriorPoseClamps(map, clamp_edits);
+
+        const auto& after = PerfTimer::work_counters;
+        if (trainer.get_map_generation() != input->expected_generation ||
+            session->optimizer.committed_step != input->expected_optimizer_step ||
+            after.forward_passes != before.forward_passes ||
+            after.backward_dispatches != before.backward_dispatches)
+            return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
+        finishSpeculativeWork(*session);
+        *out = {input->expected_generation, input->expected_optimizer_step,
+                input->row_count, clamped_count, submissions.count};
         return VKSPLAT_SESSION_OK;
     } catch (const std::bad_alloc&) {
         return checkedFailure(*session, true, VKSPLAT_SESSION_OUT_OF_MEMORY);

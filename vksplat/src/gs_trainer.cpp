@@ -3452,6 +3452,141 @@ std::vector<float> VulkanGSTrainer::readLiveOpacities(VulkanGSPipelineBuffers& b
     return opacities;
 }
 
+void VulkanGSTrainer::zeroPriorGeoMoments(
+    VulkanGSPipelineBuffers& buffers, const std::vector<PriorGeoMomentZero>& edits
+) {
+    if (edits.empty())
+        return;
+    if (append_pending)
+        waitAppendFence(true);
+
+    std::vector<VkBufferCopy> xyz_copies, scale_copies, rot_copies;
+    xyz_copies.reserve(edits.size());
+    scale_copies.reserve(2 * edits.size());
+    rot_copies.reserve(edits.size());
+    for (const auto& edit : edits) {
+        const size_t row = static_cast<size_t>(edit.row);
+        if (edit.mask & TrainerConfig::PG_PARAM_POS)
+            xyz_copies.push_back({0, row * 6 * sizeof(float), 6 * sizeof(float)});
+        if (edit.mask & TrainerConfig::PG_PARAM_SCALE) {
+            // Zero scale m[0..2] and v[4..6] while leaving opacity moments [3, 7] untouched.
+            scale_copies.push_back({0, (row * 8 + 0) * sizeof(float), 3 * sizeof(float)});
+            scale_copies.push_back({0, (row * 8 + 4) * sizeof(float), 3 * sizeof(float)});
+        }
+        if (edit.mask & TrainerConfig::PG_PARAM_ROT)
+            rot_copies.push_back({0, row * 8 * sizeof(float), 8 * sizeof(float)});
+    }
+    if (xyz_copies.empty() && scale_copies.empty() && rot_copies.empty())
+        return;
+
+    const float zeros[8]{0, 0, 0, 0, 0, 0, 0, 0};
+    auto transfer = begin_shadow_transfer();
+    const auto staging = transfer->upload_staging(zeros, sizeof(zeros));
+    const auto command = transfer->command_buffer();
+    const auto barrier = [&](VkPipelineStageFlags source, VkAccessFlags writes,
+                             VkPipelineStageFlags target, VkAccessFlags access) {
+        VkMemoryBarrier memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, writes, access};
+        vkCmdPipelineBarrier(command, source, target, 0, 1, &memory, 0, nullptr, 0, nullptr);
+    };
+    constexpr auto stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    constexpr auto writes = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    constexpr auto access = writes | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+    barrier(stages, access, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    if (!xyz_copies.empty())
+        vkCmdCopyBuffer(command, staging, buffers.g_xyz_ws.deviceBuffer.buffer,
+                        static_cast<uint32_t>(xyz_copies.size()), xyz_copies.data());
+    if (!scale_copies.empty())
+        vkCmdCopyBuffer(command, staging, buffers.g_scales_opacs.deviceBuffer.buffer,
+                        static_cast<uint32_t>(scale_copies.size()), scale_copies.data());
+    if (!rot_copies.empty())
+        vkCmdCopyBuffer(command, staging, buffers.g_rotations.deviceBuffer.buffer,
+                        static_cast<uint32_t>(rot_copies.size()), rot_copies.data());
+    barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, stages, access);
+    if (transfer->submit_and_wait() != VK_SUCCESS)
+        throw std::runtime_error("Batched prior geo moment zeroing did not settle");
+}
+
+void VulkanGSTrainer::readLivePoses(
+    VulkanGSPipelineBuffers& buffers, std::vector<float>& xyz_out,
+    std::vector<float>& scales_opacs_out, std::vector<float>& rotations_out
+) {
+    if (append_pending)
+        waitAppendFence(true);
+    const size_t live = buffers.num_splats;
+    xyz_out.assign(3 * live, 0.0f);
+    scales_opacs_out.assign(4 * live, 0.0f);
+    rotations_out.assign(4 * live, 0.0f);
+    if (live == 0)
+        return;
+    downloadDeviceSlice(buffers.xyz_ws.deviceBuffer, 0, xyz_out.data(),
+                        xyz_out.size() * sizeof(float),
+                        DeviceReadbackSource::TransferAndComputeWrite);
+    downloadDeviceSlice(buffers.scales_opacs.deviceBuffer, 0, scales_opacs_out.data(),
+                        scales_opacs_out.size() * sizeof(float),
+                        DeviceReadbackSource::TransferAndComputeWrite);
+    downloadDeviceSlice(buffers.rotations.deviceBuffer, 0, rotations_out.data(),
+                        rotations_out.size() * sizeof(float),
+                        DeviceReadbackSource::TransferAndComputeWrite);
+}
+
+void VulkanGSTrainer::applyPriorPoseClamps(
+    VulkanGSPipelineBuffers& buffers, const std::vector<PriorPoseClampEdit>& edits
+) {
+    if (edits.empty())
+        return;
+    if (append_pending)
+        waitAppendFence(true);
+
+    std::vector<float> values(6, 0.0f); // Leading 6 zeros for Adam moment resets
+    std::vector<VkBufferCopy> xyz_copies, g_xyz_copies, scale_copies, g_scale_copies;
+    for (const auto& edit : edits) {
+        const size_t row = static_cast<size_t>(edit.row);
+        if (edit.clamp_pos) {
+            const size_t off = values.size() * sizeof(float);
+            values.insert(values.end(), edit.xyz, edit.xyz + 3);
+            xyz_copies.push_back({off, row * 3 * sizeof(float), 3 * sizeof(float)});
+            g_xyz_copies.push_back({0, row * 6 * sizeof(float), 6 * sizeof(float)});
+        }
+        if (edit.clamp_scale) {
+            const size_t off = values.size() * sizeof(float);
+            values.insert(values.end(), edit.scale, edit.scale + 3);
+            scale_copies.push_back({off, row * 4 * sizeof(float), 3 * sizeof(float)});
+            g_scale_copies.push_back({0, (row * 8 + 0) * sizeof(float), 3 * sizeof(float)});
+            g_scale_copies.push_back({0, (row * 8 + 4) * sizeof(float), 3 * sizeof(float)});
+        }
+    }
+    if (xyz_copies.empty() && scale_copies.empty())
+        return;
+
+    auto transfer = begin_shadow_transfer();
+    const auto staging = transfer->upload_staging(values.data(), values.size() * sizeof(float));
+    const auto command = transfer->command_buffer();
+    const auto barrier = [&](VkPipelineStageFlags source, VkAccessFlags writes,
+                             VkPipelineStageFlags target, VkAccessFlags access) {
+        VkMemoryBarrier memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, writes, access};
+        vkCmdPipelineBarrier(command, source, target, 0, 1, &memory, 0, nullptr, 0, nullptr);
+    };
+    constexpr auto stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    constexpr auto writes = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    constexpr auto access = writes | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+    barrier(stages, access, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    if (!xyz_copies.empty()) {
+        vkCmdCopyBuffer(command, staging, buffers.xyz_ws.deviceBuffer.buffer,
+                        static_cast<uint32_t>(xyz_copies.size()), xyz_copies.data());
+        vkCmdCopyBuffer(command, staging, buffers.g_xyz_ws.deviceBuffer.buffer,
+                        static_cast<uint32_t>(g_xyz_copies.size()), g_xyz_copies.data());
+    }
+    if (!scale_copies.empty()) {
+        vkCmdCopyBuffer(command, staging, buffers.scales_opacs.deviceBuffer.buffer,
+                        static_cast<uint32_t>(scale_copies.size()), scale_copies.data());
+        vkCmdCopyBuffer(command, staging, buffers.g_scales_opacs.deviceBuffer.buffer,
+                        static_cast<uint32_t>(g_scale_copies.size()), g_scale_copies.data());
+    }
+    barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, stages, access);
+    if (transfer->submit_and_wait() != VK_SUCCESS)
+        throw std::runtime_error("Batched prior pose clamp did not settle");
+}
+
 void VulkanGSTrainer::compactFadedPriors(
     VulkanGSPipelineBuffers& buffers, const std::vector<uint32_t>& keep
 ) {

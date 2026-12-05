@@ -241,6 +241,9 @@ int main(void) {
     _Static_assert(sizeof(VkSplatRefinePriorMaskRowV1) == 16, "Unexpected refine prior mask row layout");
     _Static_assert(sizeof(VkSplatRefinePriorMaskBatchV1) == 32, "Unexpected refine prior mask batch layout");
     _Static_assert(sizeof(VkSplatRefinePriorMaskReceiptV1) == 40, "Unexpected refine prior mask receipt layout");
+    _Static_assert(sizeof(VkSplatPriorPoseSyncRowV1) == 56, "Unexpected prior pose sync row layout");
+    _Static_assert(sizeof(VkSplatPriorPoseSyncBatchV1) == 40, "Unexpected prior pose sync batch layout");
+    _Static_assert(sizeof(VkSplatPriorPoseSyncReceiptV1) == 40, "Unexpected prior pose sync receipt layout");
     CHECK(vksplat_session_create(NULL) == VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(vksplat_session_get_map_generation(NULL, &generation) == VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(generation == 99);

@@ -729,7 +729,7 @@ VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_compact_faded_priors_v1
 typedef struct VkSplatRefinePriorMaskRowV1 {
     uint64_t uid;
     int32_t expected_group;
-    uint32_t new_mask; /* Nonzero subset of PG_PARAM_ALL (0x3f), e.g. 0x33 (POS|SCALE|SH) or 0x37 (+ROT). */
+    uint32_t new_mask; /* Nonzero subset of 0x37 (POS|SCALE|ROT|SH_DC|SH_REST; NO opacity bit 0x08). */
 } VkSplatRefinePriorMaskRowV1;
 
 typedef struct VkSplatRefinePriorMaskBatchV1 {
@@ -747,13 +747,49 @@ typedef struct VkSplatRefinePriorMaskReceiptV1 {
     uint64_t queue_submissions;
 } VkSplatRefinePriorMaskReceiptV1;
 
-/* Additive ABI 1.2 (I1b): enables position/scale/rotation refinement on already
+/* Additive ABI 1.2 (I1b): enables position/scale/rotation refinement on active
  * metric-verified (state == 3, non-frozen, non-suppressed) prior UIDs in one
- * batched mask update with post-commit permission readback. Advances
- * map_generation once. Unverified priors remain strictly locked (mask == 0). */
+ * batched mask update with Adam moment zeroing, trust-region anchor capture,
+ * and post-commit permission readback. Opacity bit (0x08) is forbidden so
+ * committed opacity cannot drift past the C7b ceiling. Advances map_generation once. */
 VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_set_committed_prior_refine_mask_v1(
     VkSplatSession *session, const VkSplatRefinePriorMaskBatchV1 *input,
     VkSplatRefinePriorMaskReceiptV1 *out
+);
+
+typedef struct VkSplatPriorPoseSyncRowV1 {
+    uint64_t uid;
+    float xyz_normalized[3];
+    float scales_normalized[3];
+    float rotations_wxyz[4];
+    uint32_t clamped_flags; /* bit 0: pos clamped, bit 1: scale clamped */
+    uint32_t reserved;
+} VkSplatPriorPoseSyncRowV1;
+
+typedef struct VkSplatPriorPoseSyncBatchV1 {
+    uint64_t expected_generation;
+    uint64_t expected_optimizer_step;
+    float max_drift_normalized; /* > 0 clamps ||xyz - anchor|| <= max_drift_normalized */
+    float max_scale_ratio;      /* > 1.0 clamps scale in [anchor/r, anchor*r] */
+    uint64_t row_count;
+    VkSplatPriorPoseSyncRowV1 *rows; /* in: uid; out: live (post-clamp) pose + clamped_flags */
+} VkSplatPriorPoseSyncBatchV1;
+
+typedef struct VkSplatPriorPoseSyncReceiptV1 {
+    uint64_t map_generation;
+    uint64_t optimizer_step;
+    uint64_t synced_count;
+    uint64_t clamped_count;
+    uint64_t queue_submissions;
+} VkSplatPriorPoseSyncReceiptV1;
+
+/* Additive ABI 1.2 (I1b): one batched pose readback + trust-region anchor clamp
+ * for registered geo-refined prior UIDs. Clamps position drift and scale ratio
+ * against each UID's captured anchor, writes back clamped rows in one transfer
+ * (zeroing clamped Adam moments), and returns live poses to keep host caches fresh. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_sync_and_clamp_refined_priors_v1(
+    VkSplatSession *session, VkSplatPriorPoseSyncBatchV1 *input,
+    VkSplatPriorPoseSyncReceiptV1 *out
 );
 
 typedef struct VkSplatMeasuredAdamOutputV1 {
