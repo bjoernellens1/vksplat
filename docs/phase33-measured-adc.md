@@ -96,3 +96,16 @@ Built library: `vksplat/build/phase35-commit-opacity/libvksplat_native_session.s
 SHA-256 `d86e942dcd4dbe9b3e69baf03cd1232cd3cdbb50ba02359783e8913df7071b8a`.
 Verified on Radeon 8060S: `16/16` CTest + live-GPU `test_native_mixed_lifecycle`
 (`PASS ABI 1.1 commit_opacity + compact_faded_priors (live 127 -> 124)`).
+
+## Phase 35 ABI 1.2 (I1b) — Batched Position/Scale Refinement of Committed Priors
+
+Additive ABI 1.2 (`vksplat_session_abi_version() == 1`, `vksplat_session_abi_minor_version() == 2`)
+preserves all ABI 1.0 and 1.1 symbols unchanged and adds `vksplat_session_set_committed_prior_refine_mask_v1`
+(`VkSplatRefinePriorMaskRowV1` 16 B, `VkSplatRefinePriorMaskBatchV1` 32 B, `VkSplatRefinePriorMaskReceiptV1` 40 B):
+- Enables caller-chosen refinement masks (nonzero subset of `PG_PARAM_ALL = 0x3f`, e.g. `0x33 = POS | SCALE | SH_DC | SH_REST`)
+  on already metric-verified (`state == 3`, non-frozen, non-suppressed, non-compacted) prior UIDs in one batched update.
+- Performs one batched `read_checked_geometry_permissions` readback after submission and reports real `SubmissionProbe` count.
+- `checkedMixedActiveRows` authorizes `PG_PARAM_ALL` strictly for UIDs explicitly registered via ABI 1.2 while keeping
+  all other verified priors appearance-only (`<= 0x38`) and all unverified priors strictly locked (`mask == 0`).
+- Built library: `vksplat/build/phase35-i1b-geo-refine/libvksplat_native_session.so.1`,
+  SHA-256 `5f6af1475e999ac7761143741aba626b96d102c5b3a1b643a17e375028a5b689`.

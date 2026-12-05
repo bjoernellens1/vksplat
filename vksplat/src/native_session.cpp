@@ -177,6 +177,7 @@ struct VkSplatSession {
     std::vector<SpeculativeRange> speculative_groups;
     std::vector<uint64_t> suppressed_speculative_uids;
     std::vector<uint64_t> compacted_prior_uids;
+    std::vector<uint64_t> geo_refined_prior_uids;
 #ifdef VKSPLAT_C7B_TRANSPORT_FIXTURE
     enum class C7bFixtureState { Unbound, Authorized, Consumed };
     C7bFixtureState c7b_fixture_state = C7bFixtureState::Unbound;
@@ -196,7 +197,7 @@ uint32_t vksplat_session_abi_version(void) {
 }
 
 uint32_t vksplat_session_abi_minor_version(void) {
-    return 1;
+    return 2;
 }
 
 VkSplatSessionStatus vksplat_session_create(VkSplatSession **out) {
@@ -1359,8 +1360,13 @@ uint32_t checkedMixedActiveRows(const VkSplatSession& session) {
             if (group_index >= session.speculative_groups.size())
                 return 0;
             const auto& owned = session.speculative_groups[group_index];
+            const uint32_t allowed_mask =
+                (state == 3u && std::binary_search(session.geo_refined_prior_uids.begin(),
+                                                   session.geo_refined_prior_uids.end(), uids[row]))
+                    ? TrainerConfig::PG_PARAM_ALL
+                    : appearance;
             if (uids[row] < owned.first_uid || uids[row] > owned.last_uid ||
-                (state == 3u ? !mask || (mask & ~appearance) : (state != UINT32_MAX && state != 0u) || mask))
+                (state == 3u ? !mask || (mask & ~allowed_mask) : (state != UINT32_MAX && state != 0u) || mask))
                 return 0;
         }
         active += mask != 0;
@@ -2964,6 +2970,14 @@ VkSplatSessionStatus vksplat_session_compact_faded_priors_v1(
                                                          newly_compacted.end(), uid);
                            }),
             session->suppressed_speculative_uids.end());
+        session->geo_refined_prior_uids.erase(
+            std::remove_if(session->geo_refined_prior_uids.begin(),
+                           session->geo_refined_prior_uids.end(),
+                           [&](uint64_t uid) {
+                               return std::binary_search(newly_compacted.begin(),
+                                                         newly_compacted.end(), uid);
+                           }),
+            session->geo_refined_prior_uids.end());
 
         const auto& after = PerfTimer::work_counters;
         if (trainer.get_map_generation() != expected_generation || map.num_splats != expected_live ||
@@ -2977,6 +2991,144 @@ VkSplatSessionStatus vksplat_session_compact_faded_priors_v1(
         finishSpeculativeWork(*session);
         *out = {input->expected_generation, expected_generation, live, expected_live,
                 static_cast<uint64_t>(newly_compacted.size())};
+        return VKSPLAT_SESSION_OK;
+    } catch (const std::bad_alloc&) {
+        return checkedFailure(*session, true, VKSPLAT_SESSION_OUT_OF_MEMORY);
+    } catch (...) {
+        return checkedFailure(*session, true, VKSPLAT_SESSION_INTERNAL_ERROR);
+    }
+}
+
+static_assert(sizeof(VkSplatRefinePriorMaskRowV1) == 16);
+static_assert(sizeof(VkSplatRefinePriorMaskBatchV1) == 32);
+static_assert(sizeof(VkSplatRefinePriorMaskReceiptV1) == 40);
+
+VkSplatSessionStatus vksplat_session_set_committed_prior_refine_mask_v1(
+    VkSplatSession *session, const VkSplatRefinePriorMaskBatchV1 *input,
+    VkSplatRefinePriorMaskReceiptV1 *out
+) {
+    if (!session || !aligned(input) || !aligned(out) ||
+        !distinctSpans(std::array{spanOf(input, sizeof(*input)), spanOf(out, sizeof(*out))}) ||
+        !input->expected_generation || !input->row_count || input->row_count > kMaxMeasuredAppendRows ||
+        !aligned(input->rows))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    const size_t rows_bytes = static_cast<size_t>(input->row_count) * sizeof(VkSplatRefinePriorMaskRowV1);
+    if (!distinctSpans(std::array{spanOf(input, sizeof(*input)), spanOf(out, sizeof(*out)),
+                                  spanOf(input->rows, rows_bytes)}))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    const auto status = speculativeBoundary(*session, input->expected_generation, input->expected_optimizer_step);
+    if (status != VKSPLAT_SESSION_OK)
+        return status;
+    if (input->expected_generation == UINT64_MAX)
+        return VKSPLAT_SESSION_CAPACITY_EXCEEDED;
+
+    auto& trainer = session->training.trainer;
+    auto& map = session->training.buffers;
+    const auto live = map.num_splats;
+    const auto& uids = trainer.get_splat_uids();
+    const auto& groups = trainer.get_splat_group_ids();
+    const auto& states = trainer.get_splat_states();
+    if (!live || session->speculative_groups.empty() || uids.size() != live || groups.size() != live ||
+        states.size() > live || trainer.get_per_gaussian_param_mask_count() != live)
+        return VKSPLAT_SESSION_BAD_STATE;
+
+    constexpr uint32_t kBaseStateMask = 0xFFFFu;
+    constexpr uint32_t kFrozenInvisibleMask = 0x00040000u;
+    struct Entry {
+        uint64_t uid;
+        int32_t group;
+        uint32_t state;
+        uint32_t mask;
+    };
+    std::vector<Entry> entries;
+    entries.reserve(static_cast<size_t>(input->row_count));
+    for (uint64_t i = 0; i < input->row_count; ++i) {
+        const auto& row = input->rows[i];
+        if (!row.uid || row.expected_group < kFirstSpeculativeGroup ||
+            !row.new_mask || (row.new_mask & ~TrainerConfig::PG_PARAM_ALL) != 0u)
+            return VKSPLAT_SESSION_INVALID_ARGUMENT;
+        VkSplatC7bTargetV1 target{};
+        target.expected_generation = input->expected_generation;
+        target.expected_optimizer_step = input->expected_optimizer_step;
+        target.uid = row.uid;
+        target.expected_group = row.expected_group;
+        if (!ownsSpeculativeUid(*session, target) ||
+            std::binary_search(session->suppressed_speculative_uids.begin(),
+                               session->suppressed_speculative_uids.end(), row.uid))
+            return VKSPLAT_SESSION_BAD_STATE;
+        const auto it = std::lower_bound(uids.begin(), uids.end(), row.uid);
+        if (it == uids.end() || *it != row.uid)
+            return VKSPLAT_SESSION_BAD_STATE;
+        const size_t idx = static_cast<size_t>(it - uids.begin());
+        if (groups[idx] != row.expected_group)
+            return VKSPLAT_SESSION_BAD_STATE;
+        const uint32_t raw_state = (idx < states.size()) ? states[idx] : kLegacySplatState;
+        const uint32_t base_state = raw_state & kBaseStateMask;
+        if (raw_state == kLegacySplatState || base_state != kMetricVerifiedSplatState ||
+            (raw_state & kFrozenInvisibleMask) != 0u)
+            return VKSPLAT_SESSION_BAD_STATE;
+        entries.push_back({row.uid, row.expected_group, raw_state, row.new_mask});
+    }
+    std::sort(entries.begin(), entries.end(),
+              [](const Entry& a, const Entry& b) { return a.uid < b.uid; });
+    for (size_t i = 1; i < entries.size(); ++i) {
+        if (entries[i].uid == entries[i - 1].uid)
+            return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    }
+
+    std::vector<uint64_t> uid_vec;
+    std::vector<uint32_t> state_vec, mask_vec;
+    uid_vec.reserve(entries.size());
+    state_vec.reserve(entries.size());
+    mask_vec.reserve(entries.size());
+    for (const auto& e : entries) {
+        uid_vec.push_back(e.uid);
+        state_vec.push_back(e.state);
+        mask_vec.push_back(e.mask);
+    }
+
+    try {
+        session->geo_refined_prior_uids.reserve(
+            session->geo_refined_prior_uids.size() + uid_vec.size());
+        const auto next_uid = trainer.get_next_splat_uid();
+        const auto slots = trainer.num_train();
+        const auto before = PerfTimer::work_counters;
+        const auto expected_after = input->expected_generation + 1;
+        beginSpeculativeWork(*session);
+        VulkanGSPipeline::SubmissionProbe submissions(trainer, true);
+        if (trainer.set_splat_states_and_param_masks_by_uid(
+                map, uid_vec.data(), state_vec.data(), mask_vec.data(),
+                uid_vec.size(), input->expected_generation) != uid_vec.size() ||
+            trainer.get_map_generation() != expected_after)
+            return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
+        const auto committed = trainer.read_checked_geometry_permissions(
+            map, uid_vec.data(), uid_vec.size());
+        if (committed.size() != entries.size())
+            return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (committed[i].group_id != entries[i].group ||
+                committed[i].splat_state != entries[i].state ||
+                committed[i].param_mask != entries[i].mask)
+                return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
+        }
+        const auto& after = PerfTimer::work_counters;
+        if (submissions.count < 2 || trainer.get_next_splat_uid() != next_uid ||
+            map.num_splats != live || trainer.num_train() != slots ||
+            session->optimizer.committed_step != input->expected_optimizer_step ||
+            after.forward_passes != before.forward_passes ||
+            after.backward_dispatches != before.backward_dispatches)
+            return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
+
+        session->geo_refined_prior_uids.insert(
+            session->geo_refined_prior_uids.end(), uid_vec.begin(), uid_vec.end());
+        std::sort(session->geo_refined_prior_uids.begin(), session->geo_refined_prior_uids.end());
+        session->geo_refined_prior_uids.erase(
+            std::unique(session->geo_refined_prior_uids.begin(), session->geo_refined_prior_uids.end()),
+            session->geo_refined_prior_uids.end());
+
+        finishSpeculativeWork(*session);
+        *out = {input->expected_generation, expected_after, input->expected_optimizer_step,
+                static_cast<uint64_t>(entries.size()), submissions.count};
         return VKSPLAT_SESSION_OK;
     } catch (const std::bad_alloc&) {
         return checkedFailure(*session, true, VKSPLAT_SESSION_OUT_OF_MEMORY);

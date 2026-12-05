@@ -232,12 +232,15 @@ int main(void) {
     VkSplatSession *second = NULL;
     uint64_t generation = 99;
     CHECK(vksplat_session_abi_version() == 1);
-    CHECK(vksplat_session_abi_minor_version() == 1);
+    CHECK(vksplat_session_abi_minor_version() == 2);
     _Static_assert(sizeof(VkSplatCommitOpacityRowV1) == 16, "Unexpected commit opacity row layout");
     _Static_assert(sizeof(VkSplatCommitOpacityBatchV1) == 32, "Unexpected commit opacity batch layout");
     _Static_assert(sizeof(VkSplatCommitOpacityReceiptV1) == 32, "Unexpected commit opacity receipt layout");
     _Static_assert(sizeof(VkSplatCompactPriorsInputV1) == 16, "Unexpected compact priors input layout");
     _Static_assert(sizeof(VkSplatCompactPriorsReceiptV1) == 40, "Unexpected compact priors receipt layout");
+    _Static_assert(sizeof(VkSplatRefinePriorMaskRowV1) == 16, "Unexpected refine prior mask row layout");
+    _Static_assert(sizeof(VkSplatRefinePriorMaskBatchV1) == 32, "Unexpected refine prior mask batch layout");
+    _Static_assert(sizeof(VkSplatRefinePriorMaskReceiptV1) == 40, "Unexpected refine prior mask receipt layout");
     CHECK(vksplat_session_create(NULL) == VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(vksplat_session_get_map_generation(NULL, &generation) == VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(generation == 99);

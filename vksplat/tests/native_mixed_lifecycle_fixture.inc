@@ -330,8 +330,8 @@ int main(int argc, char** argv) {
     assert(suffix.front() == next_uid + 1);
     optimize(slot_count, false, true);
 
-    // Phase 35 ABI 1.1 behavioural tests: commit_prior_opacity_v1 + compact_faded_priors_v1.
-    assert(vksplat_session_abi_minor_version() == 1);
+    // Phase 35 ABI 1.1 & 1.2 behavioural tests: commit_prior_opacity_v1 + compact_faded_priors_v1 + I1b refine.
+    assert(vksplat_session_abi_minor_version() == 2);
     {
         // Append a fresh 3-prior speculative group: [0]=unverified, [1]=verified, [2]=unverified.
         const Rows abi11_rows(3, seeded.world_to_normalized_row_major, 0.25f, 0.20f);
@@ -488,6 +488,54 @@ int main(int argc, char** argv) {
         require(vksplat_session_compact_faded_priors_v1(handle, &cin2, &cout2), "compact no-op");
         assert(cout2.compacted_prior_rows == 0 && cout2.generation_after == generation);
         std::printf("PASS ABI 1.1 commit_opacity + compact_faded_priors (live %zu -> %zu)\n", n_cur, n_after);
+
+        // Phase 35 ABI 1.2 (I1b) behavioural tests: set_committed_prior_refine_mask_v1.
+        auto run_refine = [&](const std::vector<VkSplatRefinePriorMaskRowV1>& rows,
+                              uint64_t gen_arg, VkSplatRefinePriorMaskReceiptV1& rec) {
+            const VkSplatRefinePriorMaskBatchV1 batch{gen_arg, step, rows.size(), rows.data()};
+            return vksplat_session_set_committed_prior_refine_mask_v1(handle, &batch, &rec);
+        };
+        VkSplatRefinePriorMaskReceiptV1 rrec{};
+        // Refusals: unverified prior, compacted prior, measured UID, mask 0 / out-of-range, duplicate, stale gen.
+        assert(run_refine({{abi11_priors[0], abi11_pub.group_id, 0x33}}, generation, rrec)
+               == VKSPLAT_SESSION_BAD_STATE);
+        assert(run_refine({{predicted[2], published.group_id, 0x33}}, generation, rrec)
+               == VKSPLAT_SESSION_BAD_STATE);
+        assert(run_refine({{residual.front(), 3, 0x33}}, generation, rrec)
+               == VKSPLAT_SESSION_INVALID_ARGUMENT);
+        assert(run_refine({{residual.front(), abi11_pub.group_id, 0x33}}, generation, rrec)
+               == VKSPLAT_SESSION_BAD_STATE);
+        assert(run_refine({{abi11_priors[1], abi11_pub.group_id, 0}}, generation, rrec)
+               == VKSPLAT_SESSION_INVALID_ARGUMENT);
+        assert(run_refine({{abi11_priors[1], abi11_pub.group_id, 0x40}}, generation, rrec)
+               == VKSPLAT_SESSION_INVALID_ARGUMENT);
+        assert(run_refine({{abi11_priors[1], abi11_pub.group_id, 0x33},
+                           {abi11_priors[1], abi11_pub.group_id, 0x33}}, generation, rrec)
+               == VKSPLAT_SESSION_INVALID_ARGUMENT);
+        assert(run_refine({{abi11_priors[1], abi11_pub.group_id, 0x33}}, generation - 1, rrec)
+               == VKSPLAT_SESSION_STALE_GENERATION);
+
+        // Enable POS | SCALE | SH (0x33) on verified+committed abi11_priors[1].
+        require(run_refine({{abi11_priors[1], abi11_pub.group_id, 0x33}}, generation, rrec),
+                "ABI 1.2 refine mask 0x33");
+        assert(rrec.generation_before == generation && rrec.generation_after == ++generation);
+        assert(rrec.applied_count == 1 && rrec.queue_submissions >= 2);
+        const auto rperms = trainer.read_checked_geometry_permissions(map, &abi11_priors[1], 1);
+        assert(rperms.size() == 1 && rperms[0].splat_state == 3 && rperms[0].param_mask == 0x33);
+
+        // Run one mixed optimizer step: unverified abi11_priors[0] must stay bit-exact zero delta,
+        // while geo-refined abi11_priors[1] is accepted by checkedMixedActiveRows and optimizes cleanly.
+        const Adam pre_ref_adam(handle, generation, step);
+        const auto ref_opt = optimize(slot_count, false, true);
+        assert(ref_opt.executed_adam_ops > 0);
+        const Adam post_ref_adam(handle, generation, step);
+        const size_t p0_row = static_cast<size_t>(
+            std::lower_bound(cmp_uids.begin(), cmp_uids.end(), abi11_priors[0]) - cmp_uids.begin());
+        assert(p0_row < n_after && cmp_uids[p0_row] == abi11_priors[0]);
+        check_adam_row(pre_ref_adam, p0_row, post_ref_adam, p0_row);
+        std::printf("PASS ABI 1.2 I1b refine_mask=0x33 (subs=%llu, executed_adam=%llu)\n",
+            static_cast<unsigned long long>(rrec.queue_submissions),
+            static_cast<unsigned long long>(ref_opt.executed_adam_ops));
     }
     std::printf("PASS ADC split=%llu prune=%llu clamp=%llu protected=%llu\n",
         static_cast<unsigned long long>(adc_out.splits_applied),

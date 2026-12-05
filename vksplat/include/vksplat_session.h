@@ -726,6 +726,36 @@ VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_compact_faded_priors_v1
     VkSplatCompactPriorsReceiptV1 *out
 );
 
+typedef struct VkSplatRefinePriorMaskRowV1 {
+    uint64_t uid;
+    int32_t expected_group;
+    uint32_t new_mask; /* Nonzero subset of PG_PARAM_ALL (0x3f), e.g. 0x33 (POS|SCALE|SH) or 0x37 (+ROT). */
+} VkSplatRefinePriorMaskRowV1;
+
+typedef struct VkSplatRefinePriorMaskBatchV1 {
+    uint64_t expected_generation;
+    uint64_t expected_optimizer_step;
+    uint64_t row_count;
+    const VkSplatRefinePriorMaskRowV1 *rows;
+} VkSplatRefinePriorMaskBatchV1;
+
+typedef struct VkSplatRefinePriorMaskReceiptV1 {
+    uint64_t generation_before;
+    uint64_t generation_after;
+    uint64_t optimizer_step;
+    uint64_t applied_count;
+    uint64_t queue_submissions;
+} VkSplatRefinePriorMaskReceiptV1;
+
+/* Additive ABI 1.2 (I1b): enables position/scale/rotation refinement on already
+ * metric-verified (state == 3, non-frozen, non-suppressed) prior UIDs in one
+ * batched mask update with post-commit permission readback. Advances
+ * map_generation once. Unverified priors remain strictly locked (mask == 0). */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_set_committed_prior_refine_mask_v1(
+    VkSplatSession *session, const VkSplatRefinePriorMaskBatchV1 *input,
+    VkSplatRefinePriorMaskReceiptV1 *out
+);
+
 typedef struct VkSplatMeasuredAdamOutputV1 {
     uint64_t splat_count;
     uint64_t sh_values;
