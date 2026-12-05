@@ -38,6 +38,7 @@ enum {
 };
 
 VKSPLAT_SESSION_API uint32_t vksplat_session_abi_version(void);
+VKSPLAT_SESSION_API uint32_t vksplat_session_abi_minor_version(void);
 
 /* Creates the trainer's host state without a device. Each live session has
  * one serialized caller, which must release it exactly once and keep it alive
@@ -672,6 +673,57 @@ typedef struct VkSplatAdcStepReceiptV1 {
  * A settled no-op keeps the generation. Refusals leave the receipt unchanged. */
 VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_adc_step_v1(
     VkSplatSession* session, const VkSplatAdcStepConfigV1* config, VkSplatAdcStepReceiptV1* out
+);
+
+typedef struct VkSplatCommitOpacityRowV1 {
+    uint64_t uid;
+    int32_t expected_group;
+    uint32_t target_opacity_bits;
+} VkSplatCommitOpacityRowV1;
+
+typedef struct VkSplatCommitOpacityBatchV1 {
+    uint64_t expected_generation;
+    uint64_t expected_optimizer_step;
+    uint64_t row_count;
+    const VkSplatCommitOpacityRowV1 *rows;
+} VkSplatCommitOpacityBatchV1;
+
+typedef struct VkSplatCommitOpacityReceiptV1 {
+    uint64_t map_generation;
+    uint64_t optimizer_step;
+    uint64_t applied_count;
+    uint64_t queue_submissions;
+} VkSplatCommitOpacityReceiptV1;
+
+/* Batched verify-then-commit opacity update for active prior UIDs.
+ * Sets each listed prior UID's linear opacity to target_opacity_bits in one GPU
+ * transfer submission (zeroing its opacity Adam moments), bounded strictly below
+ * the C7b decay ceiling (0.0001 < target_opacity <= 0.94). Checks generation,
+ * optimizer step, speculative group ownership, and non-suppression. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_commit_prior_opacity_v1(
+    VkSplatSession *session, const VkSplatCommitOpacityBatchV1 *input,
+    VkSplatCommitOpacityReceiptV1 *out
+);
+
+typedef struct VkSplatCompactPriorsInputV1 {
+    uint64_t expected_generation;
+    uint64_t expected_optimizer_step;
+} VkSplatCompactPriorsInputV1;
+
+typedef struct VkSplatCompactPriorsReceiptV1 {
+    uint64_t generation_before;
+    uint64_t generation_after;
+    uint64_t live_splats_before;
+    uint64_t live_splats_after;
+    uint64_t compacted_prior_rows;
+} VkSplatCompactPriorsReceiptV1;
+
+/* Physically compacts/removes previously suppressed (opacity-0) prior rows from
+ * the live GPU buffers in one batched compaction pass, preserving all surviving
+ * UIDs and advancing map_generation once if at least one row was removed. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_compact_faded_priors_v1(
+    VkSplatSession *session, const VkSplatCompactPriorsInputV1 *input,
+    VkSplatCompactPriorsReceiptV1 *out
 );
 
 typedef struct VkSplatMeasuredAdamOutputV1 {

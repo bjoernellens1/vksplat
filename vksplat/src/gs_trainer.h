@@ -237,9 +237,16 @@ public:
         uint32_t row;
         std::array<float, 3> scales;
     };
+    struct PriorOpacityEdit {
+        uint32_t row;
+        float opacity;
+    };
     void applyMeasuredAdc(VulkanGSPipelineBuffers& buffers, int32_t measured_group,
                           const std::vector<uint32_t>& keep, const std::vector<uint32_t>& split,
                           const std::vector<AdcScaleEdit>& scale_edits);
+    void applyPriorOpacityEdits(VulkanGSPipelineBuffers& buffers,
+                                const std::vector<PriorOpacityEdit>& edits);
+    void compactFadedPriors(VulkanGSPipelineBuffers& buffers, const std::vector<uint32_t>& keep);
     void executeMCMCStrategyPass(
         const TrainerConfig &config,
         VulkanGSPipelineBuffers& buffers,

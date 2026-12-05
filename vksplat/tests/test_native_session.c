@@ -232,6 +232,12 @@ int main(void) {
     VkSplatSession *second = NULL;
     uint64_t generation = 99;
     CHECK(vksplat_session_abi_version() == 1);
+    CHECK(vksplat_session_abi_minor_version() == 1);
+    _Static_assert(sizeof(VkSplatCommitOpacityRowV1) == 16, "Unexpected commit opacity row layout");
+    _Static_assert(sizeof(VkSplatCommitOpacityBatchV1) == 32, "Unexpected commit opacity batch layout");
+    _Static_assert(sizeof(VkSplatCommitOpacityReceiptV1) == 32, "Unexpected commit opacity receipt layout");
+    _Static_assert(sizeof(VkSplatCompactPriorsInputV1) == 16, "Unexpected compact priors input layout");
+    _Static_assert(sizeof(VkSplatCompactPriorsReceiptV1) == 40, "Unexpected compact priors receipt layout");
     CHECK(vksplat_session_create(NULL) == VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(vksplat_session_get_map_generation(NULL, &generation) == VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(generation == 99);
@@ -257,6 +263,21 @@ int main(void) {
     CHECK(vksplat_session_set_mode1_protected_groups_v1(NULL, &roles, &protection) == VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(vksplat_session_set_mode1_protected_groups_v1(first, &roles, NULL) == VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(vksplat_session_set_mode1_protected_groups_v1(first, &roles, &protection) == VKSPLAT_SESSION_BAD_STATE);
+    const VkSplatCommitOpacityRowV1 commit_row = {10, 4, 0x3f666666u}; /* 0.90f */
+    VkSplatCommitOpacityBatchV1 commit_batch = {1, 0, 1, &commit_row};
+    VkSplatCommitOpacityReceiptV1 commit_receipt = {0};
+    CHECK(vksplat_session_commit_prior_opacity_v1(NULL, &commit_batch, &commit_receipt) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_commit_prior_opacity_v1(first, &commit_batch, NULL) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_commit_prior_opacity_v1(first, &commit_batch, &commit_receipt) == VKSPLAT_SESSION_BAD_STATE);
+    commit_batch.expected_generation = 0;
+    CHECK(vksplat_session_commit_prior_opacity_v1(first, &commit_batch, &commit_receipt) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    VkSplatCompactPriorsInputV1 compact_in = {1, 0};
+    VkSplatCompactPriorsReceiptV1 compact_out = {0};
+    CHECK(vksplat_session_compact_faded_priors_v1(NULL, &compact_in, &compact_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_compact_faded_priors_v1(first, &compact_in, NULL) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_compact_faded_priors_v1(first, &compact_in, &compact_out) == VKSPLAT_SESSION_BAD_STATE);
+    compact_in.expected_generation = 0;
+    CHECK(vksplat_session_compact_faded_priors_v1(first, &compact_in, &compact_out) == VKSPLAT_SESSION_INVALID_ARGUMENT);
     roles.rows = NULL;
     CHECK(vksplat_session_set_mode1_protected_groups_v1(first, &roles, &protection) == VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(protection.queue_submissions == 99);

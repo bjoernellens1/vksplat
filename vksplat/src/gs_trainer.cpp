@@ -3364,6 +3364,58 @@ void VulkanGSTrainer::applyAdcScaleEdits(
         throw std::runtime_error("Measured ADC scale edits did not settle");
 }
 
+void VulkanGSTrainer::applyPriorOpacityEdits(
+    VulkanGSPipelineBuffers& buffers, const std::vector<PriorOpacityEdit>& edits
+) {
+    if (edits.empty())
+        return;
+    if (append_pending)
+        waitAppendFence(true);
+
+    std::vector<float> values;
+    std::vector<VkBufferCopy> opacs, moments;
+    values.reserve(edits.size() + 1);
+    opacs.reserve(edits.size());
+    moments.reserve(2 * edits.size());
+    constexpr size_t width = sizeof(float);
+    const auto zero_offset = width * edits.size();
+    for (const auto& edit : edits) {
+        const size_t param_offset = (edit.row * 4 + 3) * sizeof(float);
+        opacs.push_back({width * values.size(), param_offset, width});
+        moments.push_back({zero_offset, (edit.row * 8 + 3) * sizeof(float), width});
+        moments.push_back({zero_offset, (edit.row * 8 + 7) * sizeof(float), width});
+        values.push_back(edit.opacity);
+    }
+    values.push_back(0.0f);
+
+    auto transfer = begin_shadow_transfer();
+    const auto staging = transfer->upload_staging(values.data(), values.size() * width);
+    const auto command = transfer->command_buffer();
+    const auto barrier = [&](VkPipelineStageFlags source, VkAccessFlags writes,
+                             VkPipelineStageFlags target, VkAccessFlags access) {
+        VkMemoryBarrier memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, writes, access};
+        vkCmdPipelineBarrier(command, source, target, 0, 1, &memory, 0, nullptr, 0, nullptr);
+    };
+    constexpr auto stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    constexpr auto writes = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    constexpr auto access = writes | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+    barrier(stages, access, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    vkCmdCopyBuffer(command, staging, buffers.scales_opacs.deviceBuffer.buffer, opacs.size(), opacs.data());
+    vkCmdCopyBuffer(command, staging, buffers.g_scales_opacs.deviceBuffer.buffer, moments.size(), moments.data());
+    barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, stages, access);
+    if (transfer->submit_and_wait() != VK_SUCCESS)
+        throw std::runtime_error("Batched prior opacity edits did not settle");
+}
+
+void VulkanGSTrainer::compactFadedPriors(
+    VulkanGSPipelineBuffers& buffers, const std::vector<uint32_t>& keep
+) {
+    if (append_pending)
+        waitAppendFence(true);
+    if (keep.size() != buffers.num_splats)
+        compact_by_keep_indices(buffers, keep, /*bump_generation=*/true);
+}
+
 void VulkanGSTrainer::applyMeasuredAdc(
     VulkanGSPipelineBuffers& buffers, int32_t measured_group, const std::vector<uint32_t>& keep,
     const std::vector<uint32_t>& split, const std::vector<AdcScaleEdit>& scale_edits
