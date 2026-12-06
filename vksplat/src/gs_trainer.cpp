@@ -3409,28 +3409,46 @@ bool VulkanGSTrainer::applyPriorOpacityEdits(
             throw std::runtime_error("Batched prior opacity edits did not settle");
     }
 
-    // Batched verification readback (2 bulk downloads, zero per-UID syncs).
+    // Sparse batched verification readback (1 ShadowTransfer for edited rows only, zero full-map DMAs).
     const size_t live = buffers.num_splats;
-    std::vector<float> verified_scales(4 * live);
-    std::vector<float> verified_moments(8 * live);
-    downloadDeviceSlice(buffers.scales_opacs.deviceBuffer, 0, verified_scales.data(),
-                        verified_scales.size() * sizeof(float),
-                        DeviceReadbackSource::TransferAndComputeWrite);
-    downloadDeviceSlice(buffers.g_scales_opacs.deviceBuffer, 0, verified_moments.data(),
-                        verified_moments.size() * sizeof(float),
-                        DeviceReadbackSource::TransferAndComputeWrite);
+    for (const auto& edit : edits) {
+        if (static_cast<size_t>(edit.row) >= live)
+            return false;
+    }
+    const size_t k = edits.size();
+    std::vector<VkBufferCopy> opac_copies;
+    std::vector<VkBufferCopy> moment_copies;
+    opac_copies.reserve(k);
+    moment_copies.reserve(2 * k);
+    for (size_t i = 0; i < k; ++i) {
+        const size_t row = static_cast<size_t>(edits[i].row);
+        opac_copies.push_back({(row * 4 + 3) * sizeof(float), (i * 3 + 0) * sizeof(float), sizeof(float)});
+        moment_copies.push_back({(row * 8 + 3) * sizeof(float), (i * 3 + 1) * sizeof(float), sizeof(float)});
+        moment_copies.push_back({(row * 8 + 7) * sizeof(float), (i * 3 + 2) * sizeof(float), sizeof(float)});
+    }
+    std::vector<float> verified(3 * k, 0.0f);
+    {
+        auto transfer = begin_shadow_transfer();
+        const size_t total_bytes = verified.size() * sizeof(float);
+        const auto staging = transfer->allocate_readback(total_bytes);
+        const auto command = transfer->command_buffer();
+        vkCmdCopyBuffer(command, buffers.scales_opacs.deviceBuffer.buffer, staging,
+                        static_cast<uint32_t>(opac_copies.size()), opac_copies.data());
+        vkCmdCopyBuffer(command, buffers.g_scales_opacs.deviceBuffer.buffer, staging,
+                        static_cast<uint32_t>(moment_copies.size()), moment_copies.data());
+        if (transfer->submit_and_wait() != VK_SUCCESS)
+            throw std::runtime_error("Sparse prior opacity verification readback did not settle");
+        transfer->read_staging(verified.data(), total_bytes);
+    }
     const auto fbits = [](float v) {
         uint32_t raw = 0;
         std::memcpy(&raw, &v, sizeof(raw));
         return raw;
     };
-    for (const auto& edit : edits) {
-        const size_t row = static_cast<size_t>(edit.row);
-        if (row >= live)
-            return false;
-        if (fbits(verified_scales[row * 4 + 3]) != fbits(edit.opacity) ||
-            fbits(verified_moments[row * 8 + 3]) != 0u ||
-            fbits(verified_moments[row * 8 + 7]) != 0u)
+    for (size_t i = 0; i < k; ++i) {
+        if (fbits(verified[i * 3 + 0]) != fbits(edits[i].opacity) ||
+            fbits(verified[i * 3 + 1]) != 0u ||
+            fbits(verified[i * 3 + 2]) != 0u)
             return false;
     }
     return true;
@@ -3527,6 +3545,57 @@ void VulkanGSTrainer::readLivePoses(
     downloadDeviceSlice(buffers.rotations.deviceBuffer, 0, rotations_out.data(),
                         rotations_out.size() * sizeof(float),
                         DeviceReadbackSource::TransferAndComputeWrite);
+}
+
+void VulkanGSTrainer::readLivePosesSparse(
+    VulkanGSPipelineBuffers& buffers, const std::vector<size_t>& row_indices,
+    std::vector<float>& xyz_out, std::vector<float>& scales_opacs_out,
+    std::vector<float>& rotations_out
+) {
+    if (append_pending)
+        waitAppendFence(true);
+    const size_t k = row_indices.size();
+    const size_t live = buffers.num_splats;
+    xyz_out.assign(3 * k, 0.0f);
+    scales_opacs_out.assign(4 * k, 0.0f);
+    rotations_out.assign(4 * k, 0.0f);
+    if (k == 0 || live == 0)
+        return;
+
+    std::vector<VkBufferCopy> xyz_copies, so_copies, rot_copies;
+    xyz_copies.reserve(k);
+    so_copies.reserve(k);
+    rot_copies.reserve(k);
+    const size_t so_base_floats = 3 * k;
+    const size_t rot_base_floats = 7 * k;
+    for (size_t i = 0; i < k; ++i) {
+        const size_t row = row_indices[i];
+        if (row >= live)
+            throw std::out_of_range("readLivePosesSparse row index out of range");
+        xyz_copies.push_back({row * 3 * sizeof(float), i * 3 * sizeof(float), 3 * sizeof(float)});
+        so_copies.push_back({row * 4 * sizeof(float), (so_base_floats + i * 4) * sizeof(float), 4 * sizeof(float)});
+        rot_copies.push_back({row * 4 * sizeof(float), (rot_base_floats + i * 4) * sizeof(float), 4 * sizeof(float)});
+    }
+
+    const size_t total_floats = 11 * k;
+    const size_t total_bytes = total_floats * sizeof(float);
+    std::vector<float> packed(total_floats, 0.0f);
+    auto transfer = begin_shadow_transfer();
+    const auto staging = transfer->allocate_readback(total_bytes);
+    const auto command = transfer->command_buffer();
+    vkCmdCopyBuffer(command, buffers.xyz_ws.deviceBuffer.buffer, staging,
+                    static_cast<uint32_t>(xyz_copies.size()), xyz_copies.data());
+    vkCmdCopyBuffer(command, buffers.scales_opacs.deviceBuffer.buffer, staging,
+                    static_cast<uint32_t>(so_copies.size()), so_copies.data());
+    vkCmdCopyBuffer(command, buffers.rotations.deviceBuffer.buffer, staging,
+                    static_cast<uint32_t>(rot_copies.size()), rot_copies.data());
+    if (transfer->submit_and_wait() != VK_SUCCESS)
+        throw std::runtime_error("Sparse live pose readback did not settle");
+    transfer->read_staging(packed.data(), total_bytes);
+
+    std::memcpy(xyz_out.data(), packed.data(), 3 * k * sizeof(float));
+    std::memcpy(scales_opacs_out.data(), packed.data() + so_base_floats, 4 * k * sizeof(float));
+    std::memcpy(rotations_out.data(), packed.data() + rot_base_floats, 4 * k * sizeof(float));
 }
 
 void VulkanGSTrainer::applyPriorPoseClamps(
@@ -5820,25 +5889,40 @@ size_t VulkanGSTrainer::set_splat_states_and_param_masks_by_uid(
     if (count == 0 || buffers.num_splats == 0 || uids == nullptr || states == nullptr || param_masks == nullptr)
         return 0u;
     const size_t n_live = std::min(static_cast<size_t>(buffers.num_splats), splat_uids.size());
-    std::unordered_map<uint64_t, uint32_t> uid_to_row;
-    uid_to_row.reserve(n_live);
-    for (size_t r = 0; r < n_live; ++r) {
-        if (splat_uids[r] != 0u)
-            uid_to_row[splat_uids[r]] = static_cast<uint32_t>(r);
-    }
     std::vector<uint32_t> rows;
     std::vector<uint32_t> resolved_states;
     std::vector<uint32_t> resolved_masks;
     rows.reserve(count);
     resolved_states.reserve(count);
     resolved_masks.reserve(count);
-    for (size_t k = 0; k < count; ++k) {
-        auto it = uid_to_row.find(uids[k]);
-        if (it == uid_to_row.end())
-            continue;
-        rows.push_back(it->second);
-        resolved_states.push_back(states[k]);
-        resolved_masks.push_back(param_masks[k]);
+    if (count <= 512 && std::is_sorted(splat_uids.begin(), splat_uids.begin() + n_live)) {
+        const auto begin_it = splat_uids.begin();
+        const auto end_it = splat_uids.begin() + n_live;
+        for (size_t k = 0; k < count; ++k) {
+            if (uids[k] == 0u)
+                continue;
+            const auto it = std::lower_bound(begin_it, end_it, uids[k]);
+            if (it == end_it || *it != uids[k])
+                continue;
+            rows.push_back(static_cast<uint32_t>(it - begin_it));
+            resolved_states.push_back(states[k]);
+            resolved_masks.push_back(param_masks[k]);
+        }
+    } else {
+        std::unordered_map<uint64_t, uint32_t> uid_to_row;
+        uid_to_row.reserve(n_live);
+        for (size_t r = 0; r < n_live; ++r) {
+            if (splat_uids[r] != 0u)
+                uid_to_row[splat_uids[r]] = static_cast<uint32_t>(r);
+        }
+        for (size_t k = 0; k < count; ++k) {
+            auto it = uid_to_row.find(uids[k]);
+            if (it == uid_to_row.end())
+                continue;
+            rows.push_back(it->second);
+            resolved_states.push_back(states[k]);
+            resolved_masks.push_back(param_masks[k]);
+        }
     }
     if (rows.empty())
         return 0u;

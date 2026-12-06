@@ -3115,17 +3115,18 @@ VkSplatSessionStatus vksplat_session_set_committed_prior_refine_mask_v1(
         const auto expected_after = input->expected_generation + 1;
         beginSpeculativeWork(*session);
         VulkanGSPipeline::SubmissionProbe submissions(trainer, true);
-        // Capture trust-region anchors for any UID not yet anchored (one batched download).
-        bool need_anchors = false;
+        // Capture trust-region anchors for any UID not yet anchored (one sparse ShadowTransfer).
+        std::vector<size_t> anchor_rows;
+        std::vector<uint64_t> anchor_uids;
         for (const auto& e : entries) {
             if (session->geo_refined_anchors.find(e.uid) == session->geo_refined_anchors.end()) {
-                need_anchors = true;
-                break;
+                anchor_rows.push_back(e.row_idx);
+                anchor_uids.push_back(e.uid);
             }
         }
         std::vector<float> anchor_xyz, anchor_so, anchor_rot;
-        if (need_anchors)
-            trainer.readLivePoses(map, anchor_xyz, anchor_so, anchor_rot);
+        if (!anchor_rows.empty())
+            trainer.readLivePosesSparse(map, anchor_rows, anchor_xyz, anchor_so, anchor_rot);
         if (trainer.set_splat_states_and_param_masks_by_uid(
                 map, uid_vec.data(), state_vec.data(), mask_vec.data(),
                 uid_vec.size(), input->expected_generation) != uid_vec.size() ||
@@ -3150,15 +3151,11 @@ VkSplatSessionStatus vksplat_session_set_committed_prior_refine_mask_v1(
             after.backward_dispatches != before.backward_dispatches)
             return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
 
-        if (need_anchors) {
-            for (const auto& e : entries) {
-                if (session->geo_refined_anchors.find(e.uid) == session->geo_refined_anchors.end()) {
-                    VkSplatSession::GeoRefinedAnchor a{};
-                    std::memcpy(a.xyz, &anchor_xyz[e.row_idx * 3], 3 * sizeof(float));
-                    std::memcpy(a.scales, &anchor_so[e.row_idx * 4], 3 * sizeof(float));
-                    session->geo_refined_anchors.emplace(e.uid, a);
-                }
-            }
+        for (size_t ai = 0; ai < anchor_uids.size(); ++ai) {
+            VkSplatSession::GeoRefinedAnchor a{};
+            std::memcpy(a.xyz, &anchor_xyz[ai * 3], 3 * sizeof(float));
+            std::memcpy(a.scales, &anchor_so[ai * 4], 3 * sizeof(float));
+            session->geo_refined_anchors.emplace(anchor_uids[ai], a);
         }
         session->geo_refined_prior_uids.insert(
             session->geo_refined_prior_uids.end(), uid_vec.begin(), uid_vec.end());
@@ -3232,7 +3229,7 @@ VkSplatSessionStatus vksplat_session_sync_and_clamp_refined_priors_v1(
         beginSpeculativeWork(*session);
         VulkanGSPipeline::SubmissionProbe submissions(trainer, true);
         std::vector<float> xyz, scales_opacs, rotations;
-        trainer.readLivePoses(map, xyz, scales_opacs, rotations);
+        trainer.readLivePosesSparse(map, row_indices, xyz, scales_opacs, rotations);
 
         std::vector<VulkanGSTrainer::PriorPoseClampEdit> clamp_edits;
         uint64_t clamped_count = 0;
@@ -3242,8 +3239,8 @@ VkSplatSessionStatus vksplat_session_sync_and_clamp_refined_priors_v1(
         for (uint64_t i = 0; i < input->row_count; ++i) {
             const size_t r = row_indices[i];
             auto& out_row = input->rows[i];
-            float p[3] = {xyz[3 * r], xyz[3 * r + 1], xyz[3 * r + 2]};
-            float s[3] = {scales_opacs[4 * r], scales_opacs[4 * r + 1], scales_opacs[4 * r + 2]};
+            float p[3] = {xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]};
+            float s[3] = {scales_opacs[4 * i], scales_opacs[4 * i + 1], scales_opacs[4 * i + 2]};
             uint32_t cflags = 0;
             const auto ait = session->geo_refined_anchors.find(out_row.uid);
             if (ait != session->geo_refined_anchors.end()) {
@@ -3288,7 +3285,7 @@ VkSplatSessionStatus vksplat_session_sync_and_clamp_refined_priors_v1(
             }
             std::memcpy(out_row.xyz_normalized, p, sizeof(p));
             std::memcpy(out_row.scales_normalized, s, sizeof(s));
-            std::memcpy(out_row.rotations_wxyz, &rotations[4 * r], 4 * sizeof(float));
+            std::memcpy(out_row.rotations_wxyz, &rotations[4 * i], 4 * sizeof(float));
             out_row.clamped_flags = cflags;
             out_row.reserved = 0;
         }

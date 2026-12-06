@@ -261,6 +261,9 @@ public:
                              const std::vector<PriorGeoMomentZero>& edits);
     void readLivePoses(VulkanGSPipelineBuffers& buffers, std::vector<float>& xyz_out,
                        std::vector<float>& scales_opacs_out, std::vector<float>& rotations_out);
+    void readLivePosesSparse(VulkanGSPipelineBuffers& buffers, const std::vector<size_t>& row_indices,
+                             std::vector<float>& xyz_out, std::vector<float>& scales_opacs_out,
+                             std::vector<float>& rotations_out);
     void applyPriorPoseClamps(VulkanGSPipelineBuffers& buffers,
                               const std::vector<PriorPoseClampEdit>& edits);
     std::vector<float> readLiveOpacities(VulkanGSPipelineBuffers& buffers);

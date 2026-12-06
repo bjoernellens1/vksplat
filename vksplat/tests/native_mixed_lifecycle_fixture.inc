@@ -587,12 +587,23 @@ int main(int argc, char** argv) {
         assert(vksplat_session_sync_and_clamp_refined_priors_v1(handle, &bad_sync_batch, &sync_rec)
                == VKSPLAT_SESSION_BAD_STATE);
 
+        // Bit-exact dense-vs-sparse ShadowTransfer verification (unclamped readback vs post_ref_map).
+        VkSplatPriorPoseSyncRowV1 sparse_check_row{};
+        sparse_check_row.uid = abi11_priors[1];
+        VkSplatPriorPoseSyncBatchV1 sparse_check_batch{generation, step, 0.0f, 0.0f, 1, &sparse_check_row};
+        require(vksplat_session_sync_and_clamp_refined_priors_v1(handle, &sparse_check_batch, &sync_rec),
+                "ABI 1.2 sparse readback bit-exact check");
+        assert(sync_rec.synced_count == 1 && sync_rec.clamped_count == 0 && sync_rec.queue_submissions == 1);
+        assert(std::memcmp(sparse_check_row.xyz_normalized, &post_ref_xyz[3 * p1_r], 3 * sizeof(float)) == 0);
+        assert(std::memcmp(sparse_check_row.scales_normalized, &post_ref_so[4 * p1_r], 3 * sizeof(float)) == 0);
+        assert(std::memcmp(sparse_check_row.rotations_wxyz, &post_ref_rot[4 * p1_r], 4 * sizeof(float)) == 0);
+
         VkSplatPriorPoseSyncRowV1 sync_row{};
         sync_row.uid = abi11_priors[1];
         VkSplatPriorPoseSyncBatchV1 sync_batch{generation, step, 0.05f, 1.5f, 1, &sync_row};
         require(vksplat_session_sync_and_clamp_refined_priors_v1(handle, &sync_batch, &sync_rec),
                 "ABI 1.2 sync_and_clamp");
-        assert(sync_rec.synced_count == 1 && sync_rec.queue_submissions >= 3);
+        assert(sync_rec.synced_count == 1 && sync_rec.queue_submissions >= 1);
         const float dx = sync_row.xyz_normalized[0] - pre_ref_xyz[3 * p1_r];
         const float dy = sync_row.xyz_normalized[1] - pre_ref_xyz[3 * p1_r + 1];
         const float dz = sync_row.xyz_normalized[2] - pre_ref_xyz[3 * p1_r + 2];
