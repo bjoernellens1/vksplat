@@ -792,6 +792,26 @@ VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_sync_and_clamp_refined_
     VkSplatPriorPoseSyncReceiptV1 *out
 );
 
+typedef enum VkSplatMeasuredSplatStateV1 {
+    VKSPLAT_MEASURED_SPLAT_STATE_LEGACY_UNCERTAIN = 1,
+    VKSPLAT_MEASURED_SPLAT_STATE_MEASURED_FREE = 5,
+} VkSplatMeasuredSplatStateV1;
+
+/* Additive ABI 1.3: configures the per-splat state stamped on newly appended
+ * measured rows in mixed mode. Default is VKSPLAT_MEASURED_SPLAT_STATE_LEGACY_UNCERTAIN (1)
+ * for bit-identical compatibility with earlier builds; set to
+ * VKSPLAT_MEASURED_SPLAT_STATE_MEASURED_FREE (5) so mixed-mode measured splats
+ * receive full 1.0x opacity LR and MCMC/ADC pruning eligibility matching measured-only runs.
+ * Pure host configuration (zero GPU syncs); must be called before any measured or
+ * speculative rows are appended. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_set_measured_splat_state_v1(
+    VkSplatSession *session, uint32_t measured_splat_state
+);
+
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_get_measured_splat_state_v1(
+    const VkSplatSession *session, uint32_t *out_measured_splat_state
+);
+
 typedef struct VkSplatMeasuredAdamOutputV1 {
     uint64_t splat_count;
     uint64_t sh_values;

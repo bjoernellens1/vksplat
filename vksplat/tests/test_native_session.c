@@ -232,7 +232,7 @@ int main(void) {
     VkSplatSession *second = NULL;
     uint64_t generation = 99;
     CHECK(vksplat_session_abi_version() == 1);
-    CHECK(vksplat_session_abi_minor_version() == 2);
+    CHECK(vksplat_session_abi_minor_version() == 3);
     _Static_assert(sizeof(VkSplatCommitOpacityRowV1) == 16, "Unexpected commit opacity row layout");
     _Static_assert(sizeof(VkSplatCommitOpacityBatchV1) == 32, "Unexpected commit opacity batch layout");
     _Static_assert(sizeof(VkSplatCommitOpacityReceiptV1) == 32, "Unexpected commit opacity receipt layout");
@@ -253,6 +253,26 @@ int main(void) {
     CHECK(vksplat_session_get_map_generation(first, NULL) == VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(vksplat_session_get_map_generation(first, &generation) == VKSPLAT_SESSION_OK);
     CHECK(generation == 1);
+    uint32_t mstate = 99;
+    CHECK(vksplat_session_get_measured_splat_state_v1(NULL, &mstate) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_get_measured_splat_state_v1(first, NULL) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_get_measured_splat_state_v1(first, &mstate) == VKSPLAT_SESSION_OK);
+    CHECK(mstate == VKSPLAT_MEASURED_SPLAT_STATE_LEGACY_UNCERTAIN);
+    CHECK(vksplat_session_set_measured_splat_state_v1(NULL, VKSPLAT_MEASURED_SPLAT_STATE_MEASURED_FREE)
+          == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_set_measured_splat_state_v1(first, 0) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_set_measured_splat_state_v1(first, 2) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_set_measured_splat_state_v1(first, 3) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_set_measured_splat_state_v1(first, 4) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_set_measured_splat_state_v1(first, 6) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_set_measured_splat_state_v1(first, VKSPLAT_MEASURED_SPLAT_STATE_MEASURED_FREE)
+          == VKSPLAT_SESSION_OK);
+    CHECK(vksplat_session_get_measured_splat_state_v1(first, &mstate) == VKSPLAT_SESSION_OK);
+    CHECK(mstate == VKSPLAT_MEASURED_SPLAT_STATE_MEASURED_FREE);
+    CHECK(vksplat_session_set_measured_splat_state_v1(first, VKSPLAT_MEASURED_SPLAT_STATE_LEGACY_UNCERTAIN)
+          == VKSPLAT_SESSION_OK);
+    CHECK(vksplat_session_get_measured_splat_state_v1(first, &mstate) == VKSPLAT_SESSION_OK);
+    CHECK(mstate == VKSPLAT_MEASURED_SPLAT_STATE_LEGACY_UNCERTAIN);
     uint64_t train_slots = 17, validation_slots = 19;
     CHECK(vksplat_session_get_live_slots_v1(NULL, &train_slots, &validation_slots) == VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(vksplat_session_get_live_slots_v1(first, NULL, &validation_slots) == VKSPLAT_SESSION_INVALID_ARGUMENT);

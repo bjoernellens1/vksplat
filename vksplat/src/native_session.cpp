@@ -85,7 +85,8 @@ constexpr uint32_t kImaginedGroupState = 1;
 constexpr float kC7bFloorOpacity = 1e-4f;
 constexpr uint32_t kLegacySplatState = UINT32_MAX;
 constexpr uint32_t kUnverifiedSplatState = 0;
-constexpr uint32_t kMeasuredActiveSplatState = 1;
+constexpr uint32_t kMeasuredLegacyUncertainState = VKSPLAT_MEASURED_SPLAT_STATE_LEGACY_UNCERTAIN;
+constexpr uint32_t kMeasuredFreeSplatState = VKSPLAT_MEASURED_SPLAT_STATE_MEASURED_FREE;
 constexpr uint32_t kMetricVerifiedSplatState = 3;
 constexpr uint32_t kVerifiedAppearanceMask = TrainerConfig::PG_PARAM_OPACITY |
     TrainerConfig::PG_PARAM_SH_DC | TrainerConfig::PG_PARAM_SH_REST;
@@ -173,6 +174,7 @@ struct VkSplatSession {
     bool adc_gradients_valid = false;
     bool requires_full_queue_drain = false;
     uint32_t mode1_freeze_flags = 0;
+    uint32_t measured_splat_state = kMeasuredLegacyUncertainState;
     struct SpeculativeRange { uint64_t first_uid, last_uid; };
     std::vector<SpeculativeRange> speculative_groups;
     struct GeoRefinedAnchor {
@@ -202,7 +204,32 @@ uint32_t vksplat_session_abi_version(void) {
 }
 
 uint32_t vksplat_session_abi_minor_version(void) {
-    return 2;
+    return 3;
+}
+
+VkSplatSessionStatus vksplat_session_set_measured_splat_state_v1(
+    VkSplatSession *session, uint32_t measured_splat_state
+) {
+    if (!session || (measured_splat_state != kMeasuredLegacyUncertainState &&
+                     measured_splat_state != kMeasuredFreeSplatState))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    if (session->map_state == VkSplatSession::MapState::Failed ||
+        !session->speculative_groups.empty() ||
+        session->last_measured_append_slot != UINT64_MAX)
+        return VKSPLAT_SESSION_BAD_STATE;
+    session->measured_splat_state = measured_splat_state;
+    return VKSPLAT_SESSION_OK;
+}
+
+VkSplatSessionStatus vksplat_session_get_measured_splat_state_v1(
+    const VkSplatSession *session, uint32_t *out_measured_splat_state
+) {
+    if (!session || !out_measured_splat_state)
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    if (session->map_state == VkSplatSession::MapState::Failed)
+        return VKSPLAT_SESSION_BAD_STATE;
+    *out_measured_splat_state = session->measured_splat_state;
+    return VKSPLAT_SESSION_OK;
 }
 
 VkSplatSessionStatus vksplat_session_create(VkSplatSession **out) {
@@ -758,7 +785,8 @@ VkSplatSessionStatus vksplat_session_append_measured_v1(
         const auto cursor = session->optimizer.committed_step;
         const auto slots = trainer.num_train();
         const std::vector<int32_t> group_ids(rows, kMeasuredResidualGroup);
-        const std::vector<uint32_t> states(mixed ? rows : 0, kMeasuredActiveSplatState);
+        const uint32_t measured_state = session->measured_splat_state;
+        const std::vector<uint32_t> states(mixed ? rows : 0, measured_state);
         session->map_state = VkSplatSession::MapState::Failed;
         session->requires_full_queue_drain = mixed;
         VulkanGSPipeline::SubmissionProbe submissions(trainer, true);
@@ -790,9 +818,9 @@ VkSplatSessionStatus vksplat_session_append_measured_v1(
                 return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
             const auto tail = trainer.read_checked_geometry_permissions(
                 map, resident_uids.data() + old_count, rows, masks_before.empty());
-            if (!std::all_of(tail.begin(), tail.end(), [](const auto& permission) {
+            if (!std::all_of(tail.begin(), tail.end(), [measured_state](const auto& permission) {
                     return permission.group_id == kMeasuredResidualGroup && permission.group_state == 0 &&
-                        permission.splat_state == kMeasuredActiveSplatState &&
+                        permission.splat_state == measured_state &&
                         permission.param_mask == TrainerConfig::PG_PARAM_ALL;
                 }) || before.forward_passes != PerfTimer::work_counters.forward_passes ||
                 before.backward_dispatches != PerfTimer::work_counters.backward_dispatches)
@@ -1354,7 +1382,7 @@ uint32_t checkedMixedActiveRows(const VkSplatSession& session) {
             if (group != -1 || state != UINT32_MAX || mask)
                 return 0;
         } else if (group == kMeasuredResidualGroup) {
-            if ((state != kLegacySplatState && state != kMeasuredActiveSplatState) ||
+            if ((state != kLegacySplatState && state != session.measured_splat_state) ||
                 mask != TrainerConfig::PG_PARAM_ALL)
                 return 0;
         } else {
@@ -2743,7 +2771,7 @@ VkSplatSessionStatus vksplat_session_adc_step_v1(
     for (size_t row = session->muted_seed_splats; row < live; ++row) {
         if (groups[row] == kMeasuredResidualGroup &&
             ((!masks.empty() && masks[row] != TrainerConfig::PG_PARAM_ALL) ||
-             (!states.empty() && states[row] != kLegacySplatState && states[row] != kMeasuredActiveSplatState)))
+             (!states.empty() && states[row] != kLegacySplatState && states[row] != session->measured_splat_state)))
             return VKSPLAT_SESSION_BAD_STATE;
     }
 

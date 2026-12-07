@@ -331,7 +331,9 @@ int main(int argc, char** argv) {
     optimize(slot_count, false, true);
 
     // Phase 35 ABI 1.1 & 1.2 behavioural tests: commit_prior_opacity_v1 + compact_faded_priors_v1 + I1b refine.
-    assert(vksplat_session_abi_minor_version() == 2);
+    assert(vksplat_session_abi_minor_version() == 3);
+    assert(vksplat_session_set_measured_splat_state_v1(handle, VKSPLAT_MEASURED_SPLAT_STATE_MEASURED_FREE)
+           == VKSPLAT_SESSION_BAD_STATE);
     {
         // Append a fresh 3-prior speculative group: [0]=unverified, [1]=verified, [2]=unverified.
         const Rows abi11_rows(3, seeded.world_to_normalized_row_major, 0.25f, 0.20f);
@@ -639,4 +641,116 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(zero_verified.dispatched_rows),
         static_cast<unsigned long long>(zero_verified.dense_rows),
         static_cast<unsigned long long>(partial_mask.skipped_adam_ops));
+    // Release the primary session lease before opening isolated ABI 1.3 probe sessions.
+    session.reset();
+
+    // Phase 35 ABI 1.3 regression: measured_splat_state = legacy_uncertain(1) vs measured_free(5).
+    // Verifies: (1) state 5 stamps splat_state==5 and gives full 1.0x opacity LR (~4x faster |dOpacity|
+    // than state 1's 0.25x cautious LR) + ADC pruning eligibility; (2) default state 1 is deterministic
+    // and bit-identical across runs.
+    {
+        auto run_state_probe = [&](uint32_t configured_state, bool call_setter) {
+            auto s = open(argv[1]);
+            VkSplatSession* h = s.get();
+            uint32_t cur_state = 0;
+            require(vksplat_session_get_measured_splat_state_v1(h, &cur_state), "get default measured state");
+            assert(cur_state == VKSPLAT_MEASURED_SPLAT_STATE_LEGACY_UNCERTAIN);
+            if (call_setter) {
+                require(vksplat_session_set_measured_splat_state_v1(h, configured_state), "set measured state");
+                require(vksplat_session_get_measured_splat_state_v1(h, &cur_state), "get updated measured state");
+                assert(cur_state == configured_state);
+            }
+            const VkSplatColmapBootstrapV1 bcfg{argv[2], static_cast<uint32_t>(std::strlen(argv[2])), 1, 16, 1, .05f, .5f};
+            VkSplatColmapBootstrapReceiptV1 sd{};
+            require(vksplat_session_bootstrap_colmap_v1(h, &bcfg, &sd), "bootstrap probe");
+            VkSplatStreamingBootstrapReceiptV1 mt{};
+            require(vksplat_session_mute_bootstrap_v1(h, sd.map_generation, sd.seed_splats, &mt), "mute probe");
+            uint64_t g = mt.map_generation_after;
+            uint32_t st = 0;
+            constexpr uint32_t w = 64;
+            const std::vector<uint8_t> rgba(4 * w * w, 230);
+            const std::vector<uint16_t> depth(w * w, 2000);
+            auto admit_slot = [&](uint64_t sl) {
+                const auto id = "state-probe-" + std::to_string(sl);
+                const VkSplatRgbdFrameV1 fr{id.c_str(), static_cast<uint32_t>(id.size()), 1.0 + sl,
+                    g, sl, w, w, 45, 45, 32, 32,
+                    {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1},
+                    rgba.data(), rgba.size(), nullptr, 0};
+                const VkSplatRgbdU16FrameV1 pk{fr, w, w, depth.data(), depth.size()};
+                VkSplatRgbdU16ReceiptV1 ar{};
+                require(vksplat_session_admit_rgbd_u16_v1(h, &pk, &ar), "admit probe");
+                assert(ar.frame.train_slot == sl);
+            };
+            admit_slot(0);
+            const Rows init_r(16, sd.world_to_normalized_row_major, 0.0f, 0.65f);
+            std::vector<uint64_t> init_u(16);
+            VkSplatMeasuredAppendReceiptV1 mrec{};
+            const auto min0 = init_r.measured(g, 0);
+            require(vksplat_session_append_measured_v1(h, &min0, init_u.data(), init_u.size(), &mrec), "append init probe");
+            g = mrec.map_generation_after;
+            const VkSplatTrainSlotDepthOptimizeV1 o0{{g, 0, st, 0}, 0.5f, 0.1f};
+            VkSplatTrainSlotDepthOptimizeReceiptV1 o0r{};
+            require(vksplat_session_optimize_train_slot_depth_v1(h, &o0, &o0r), "opt0 probe");
+            st = o0r.step.optimizer_step;
+
+            const Rows pr(2, sd.world_to_normalized_row_major, 0.15f, 0.35f);
+            const VkSplatSpeculativeAppendV1 sp{g, 2, st, 0,
+                pr.xyz.data(), pr.xyz.size(), pr.sh.data(), pr.sh.size(),
+                pr.rotations.data(), pr.rotations.size(), pr.scales.data(), pr.scales.size(),
+                pr.opacity.data(), pr.opacity.size()};
+            uint64_t pu[2]{};
+            VkSplatSpeculativeAppendReceiptV1 sp_rec{};
+            require(vksplat_session_append_speculative_zero_step_v1(h, &sp, pu, 2, &sp_rec), "append spec probe");
+            g = sp_rec.generation_after;
+            const VkSplatUidPermissionBatchV1 act{g, nullptr, 0, st};
+            VkSplatUidPermissionReceiptV1 prec{};
+            require(vksplat_session_set_uid_permissions_v1(h, &act, &prec), "activate probe");
+            g = prec.generation_after;
+
+            // Append mixed-mode measured rows: 15 normal (0.50) + 1 low-opacity (0.004) for ADC prune check.
+            admit_slot(1);
+            Rows mix_r(16, sd.world_to_normalized_row_major, -0.05f, 0.50f);
+            mix_r.opacity[15] = 0.004f;
+            std::vector<uint64_t> mix_u(16);
+            const auto min1 = mix_r.measured(g, 1);
+            require(vksplat_session_append_measured_v1(h, &min1, mix_u.data(), mix_u.size(), &mrec), "append mixed probe");
+            g = mrec.map_generation_after;
+            const auto& st_vec = h->training.trainer.get_splat_states();
+            const size_t base_row = h->training.buffers.num_splats - 16;
+            for (size_t i = 0; i < 16; ++i)
+                assert(st_vec[base_row + i] == configured_state);
+
+            for (int k = 0; k < 3; ++k) {
+                const VkSplatTrainSlotDepthOptimizeV1 oin{{g, 1, st, 0}, 0.5f, 0.1f};
+                VkSplatMixedOptimizeReceiptV1 oout{};
+                require(vksplat_session_optimize_mixed_train_slot_v1(h, &oin, &oout), "optimize probe");
+                st = oout.depth.step.optimizer_step;
+            }
+            std::vector<std::array<float, 4>> so(h->training.buffers.num_splats);
+            h->training.trainer.downloadDeviceSlice(
+                h->training.buffers.scales_opacs.deviceBuffer, 0, so.data(),
+                so.size() * sizeof(so[0]), VulkanGSPipeline::DeviceReadbackSource::TransferAndComputeWrite);
+            double mean_abs_dop = 0.0;
+            std::vector<uint32_t> op_bits(15);
+            for (size_t i = 0; i < 15; ++i) {
+                mean_abs_dop += std::abs(static_cast<double>(so[base_row + i][3]) - 0.50);
+                op_bits[i] = float_bits(so[base_row + i][3]);
+            }
+            mean_abs_dop /= 15.0;
+
+            const VkSplatAdcStepConfigV1 acfg{g, 1.0f, 1.0f, 0.008f, 0.16f, 3.0f, 0, VKSPLAT_ADC_ENABLE_PRUNE};
+            VkSplatAdcStepReceiptV1 aout{};
+            require(vksplat_session_adc_step_v1(h, &acfg, &aout), "adc prune probe");
+            assert(aout.pruned_measured >= 1);
+            return std::make_pair(mean_abs_dop, op_bits);
+        };
+        const auto [dop_legacy_a, bits_legacy_a] = run_state_probe(VKSPLAT_MEASURED_SPLAT_STATE_LEGACY_UNCERTAIN, false);
+        const auto [dop_legacy_b, bits_legacy_b] = run_state_probe(VKSPLAT_MEASURED_SPLAT_STATE_LEGACY_UNCERTAIN, true);
+        const auto [dop_free, bits_free] = run_state_probe(VKSPLAT_MEASURED_SPLAT_STATE_MEASURED_FREE, true);
+        assert(bits_legacy_a == bits_legacy_b);
+        assert(dop_free > 2.0 * dop_legacy_a);
+        (void)bits_free;
+        std::printf("PASS ABI 1.3 measured_splat_state: default(1) bit-exact, state(5) |dOp|=%.5f > 2x state(1) |dOp|=%.5f\n",
+            dop_free, dop_legacy_a);
+    }
 }
