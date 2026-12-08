@@ -252,11 +252,33 @@ public:
         float xyz[3];
         float scale[3];
     };
+    struct VeraBatchPlan {
+        std::vector<uint32_t> suppress_rows;
+        std::vector<std::pair<uint32_t, uint32_t>> state_edits;       // (row, new_state)
+        std::vector<std::pair<uint32_t, uint32_t>> mask_edits;        // (row, new_mask)
+        std::vector<uint32_t> initial_param_masks;                    // non-empty on first mixed activation
+        std::vector<PriorOpacityEdit> opacity_edits;                  // (row, target_opacity)
+        std::vector<PriorGeoMomentZero> geo_moment_zeros;             // (row, refine_mask)
+        std::vector<uint32_t> anchor_rows;                            // rows needing (xyz, scales) anchor readback
+        bool record_gpu_timestamps = false;
+    };
+    struct VeraBatchResult {
+        uint64_t queue_submissions = 0u;
+        uint64_t fence_waits = 0u;
+        uint64_t scatter_dispatches = 0u;
+        uint64_t host_upload_bytes = 0u;
+        double gpu_time_ms = 0.0;
+        std::vector<float> anchor_xyz;     // 3 * anchor_rows.size()
+        std::vector<float> anchor_scales;  // 3 * anchor_rows.size()
+    };
     void applyMeasuredAdc(VulkanGSPipelineBuffers& buffers, int32_t measured_group,
                           const std::vector<uint32_t>& keep, const std::vector<uint32_t>& split,
                           const std::vector<AdcScaleEdit>& scale_edits);
     bool applyPriorOpacityEdits(VulkanGSPipelineBuffers& buffers,
                                 const std::vector<PriorOpacityEdit>& edits);
+    VeraBatchResult applyVeraBatch(VulkanGSPipelineBuffers& buffers, const VeraBatchPlan& plan);
+    std::vector<uint32_t> readLiveOpacityBitsSparse(VulkanGSPipelineBuffers& buffers,
+                                                    const std::vector<size_t>& row_indices);
     void zeroPriorGeoMoments(VulkanGSPipelineBuffers& buffers,
                              const std::vector<PriorGeoMomentZero>& edits);
     void readLivePoses(VulkanGSPipelineBuffers& buffers, std::vector<float>& xyz_out,
@@ -360,6 +382,7 @@ public:
     bool has_per_gaussian_param_masks() const { return per_gaussian_param_mask_count_ > 0u; }
     size_t get_per_gaussian_param_mask_count() const { return per_gaussian_param_mask_count_; }
     const std::vector<uint32_t>& get_per_gaussian_param_masks_host() const { return per_gaussian_param_masks_host_; }
+    const DeviceBuffer& get_per_gaussian_param_masks_buffer() const { return per_gaussian_param_masks_buf_.deviceBuffer; }
     WorkEliminationReceipt get_work_elimination_receipt(bool after_transfer_write = false,
                                                        bool charge_readback = false);
     WorkEliminationReceipt get_work_elimination_host_state() const;

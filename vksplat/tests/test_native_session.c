@@ -232,7 +232,17 @@ int main(void) {
     VkSplatSession *second = NULL;
     uint64_t generation = 99;
     CHECK(vksplat_session_abi_version() == 1);
-    CHECK(vksplat_session_abi_minor_version() == 3);
+    CHECK(vksplat_session_abi_minor_version() == 4);
+    _Static_assert(sizeof(VkSplatVeraSuppressRowV1) == 16, "Unexpected VERA suppress row layout");
+    _Static_assert(sizeof(VkSplatVeraPromoteRowV1) == 32, "Unexpected VERA promote row layout");
+    _Static_assert(sizeof(VkSplatVeraCommitOpacityRowV1) == 16, "Unexpected VERA commit opacity row layout");
+    _Static_assert(sizeof(VkSplatVeraRefineMaskRowV1) == 16, "Unexpected VERA refine mask row layout");
+    _Static_assert(sizeof(VkSplatVeraBatchInputV1) == 88, "Unexpected VERA batch input layout");
+    _Static_assert(sizeof(VkSplatVeraBatchReceiptV1) == 96, "Unexpected VERA batch receipt layout");
+    _Static_assert(sizeof(VkSplatPriorOpacityReadRowV1) == 16, "Unexpected prior opacity read row layout");
+    _Static_assert(sizeof(VkSplatPriorOpacityReadBatchV1) == 32, "Unexpected prior opacity read batch layout");
+    CHECK(vksplat_session_apply_vera_batch_v1(NULL, NULL, NULL) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_read_prior_opacities_v1(NULL, NULL, NULL) == VKSPLAT_SESSION_INVALID_ARGUMENT);
     _Static_assert(sizeof(VkSplatCommitOpacityRowV1) == 16, "Unexpected commit opacity row layout");
     _Static_assert(sizeof(VkSplatCommitOpacityBatchV1) == 32, "Unexpected commit opacity batch layout");
     _Static_assert(sizeof(VkSplatCommitOpacityReceiptV1) == 32, "Unexpected commit opacity receipt layout");

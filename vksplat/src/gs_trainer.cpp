@@ -3558,6 +3558,481 @@ bool VulkanGSTrainer::applyPriorOpacityEdits(
     return true;
 }
 
+namespace {
+struct CoalescedRowSpan {
+    size_t start = 0;
+    size_t len = 0;
+    size_t packed_off = 0;
+};
+
+// Merge sorted row indices with gap <= max_gap into contiguous spans for bulk vkCmdCopyBuffer.
+std::vector<CoalescedRowSpan> buildCoalescedRowSpans(
+    const std::vector<size_t>& sorted_rows, size_t max_gap, size_t& out_total_rows
+) {
+    std::vector<CoalescedRowSpan> spans;
+    out_total_rows = 0u;
+    if (sorted_rows.empty())
+        return spans;
+    size_t cur_start = sorted_rows[0];
+    size_t cur_end = sorted_rows[0] + 1u;
+    for (size_t i = 1; i < sorted_rows.size(); ++i) {
+        const size_t r = sorted_rows[i];
+        if (r < cur_end)
+            continue;
+        if (r <= cur_end + max_gap) {
+            cur_end = r + 1u;
+        } else {
+            spans.push_back({cur_start, cur_end - cur_start, out_total_rows});
+            out_total_rows += (cur_end - cur_start);
+            cur_start = r;
+            cur_end = r + 1u;
+        }
+    }
+    spans.push_back({cur_start, cur_end - cur_start, out_total_rows});
+    out_total_rows += (cur_end - cur_start);
+    return spans;
+}
+
+size_t lookupSpanPackedRow(const std::vector<CoalescedRowSpan>& spans, size_t row) {
+    auto it = std::upper_bound(
+        spans.begin(), spans.end(), row,
+        [](size_t val, const CoalescedRowSpan& s) { return val < s.start; });
+    --it;
+    return it->packed_off + (row - it->start);
+}
+} // namespace
+
+VulkanGSTrainer::VeraBatchResult VulkanGSTrainer::applyVeraBatch(
+    VulkanGSPipelineBuffers& buffers, const VeraBatchPlan& plan
+) {
+    VeraBatchResult result{};
+    const size_t n_total = static_cast<size_t>(buffers.num_splats);
+    if (n_total == 0u)
+        return result;
+    if (append_pending)
+        waitAppendFence(true);
+
+    const bool has_perm_edits = !plan.state_edits.empty() || !plan.mask_edits.empty() ||
+        !plan.initial_param_masks.empty();
+    const bool has_suppress = !plan.suppress_rows.empty();
+    const bool has_opacity = !plan.opacity_edits.empty();
+    const bool has_geo_zeros = !plan.geo_moment_zeros.empty();
+    const bool has_anchors = !plan.anchor_rows.empty();
+    if (!has_perm_edits && !has_suppress && !has_opacity && !has_geo_zeros && !has_anchors)
+        return result;
+
+    // Ensure group/state and Adam moment buffers exist BEFORE opening our single DEVICE_GUARD submission.
+    ensureGroupBuffersOnDevice(buffers, n_total);
+    if ((has_suppress || has_opacity || has_geo_zeros) &&
+        buffers.g_scales_opacs.deviceSize() < 8u * n_total) {
+        resizeAndCopyDeviceBuffer(buffers.g_scales_opacs, 8u * n_total, true);
+    }
+    if (has_geo_zeros) {
+        if (buffers.g_xyz_ws.deviceSize() < 6u * n_total)
+            resizeAndCopyDeviceBuffer(buffers.g_xyz_ws, 6u * n_total, true);
+        if (buffers.g_rotations.deviceSize() < 8u * n_total)
+            resizeAndCopyDeviceBuffer(buffers.g_rotations, 8u * n_total, true);
+    }
+
+    bool full_mask_upload = false;
+    if (has_perm_edits) {
+        requireAlignedParamMasks(n_total);
+        full_mask_upload = !plan.initial_param_masks.empty() ||
+            !has_per_gaussian_param_masks() ||
+            per_gaussian_param_masks_buf_.deviceSize() < n_total;
+        require_live_device();
+        HOST_GUARD;
+        bumpMapGeneration();
+        invalidateParamMaskAlignment();
+        if (splat_states.size() < n_total)
+            splat_states.resize(n_total, 0xFFFFFFFFu);
+        for (const auto& [row, st] : plan.state_edits) {
+            if (row < n_total)
+                splat_states[row] = st;
+        }
+        if (!plan.initial_param_masks.empty()) {
+            per_gaussian_param_masks_host_ = plan.initial_param_masks;
+        } else if (per_gaussian_param_masks_host_.size() != n_total) {
+            per_gaussian_param_masks_host_.resize(n_total, TrainerConfig::PG_PARAM_ALL);
+        }
+        for (const auto& [row, mask] : plan.mask_edits) {
+            if (row < n_total)
+                per_gaussian_param_masks_host_[row] = mask;
+        }
+        if (full_mask_upload) {
+            resizeDeviceBuffer(per_gaussian_param_masks_buf_, n_total);
+        }
+    }
+
+    std::vector<_VulkanBuffer> decay_buffers;
+    if (has_suppress) {
+        resizeDeviceBuffer(group_op_rows, plan.suppress_rows.size());
+        decay_buffers = {
+            group_op_rows.deviceBuffer,
+            buffers.scales_opacs.deviceBuffer,
+            buffers.g_scales_opacs.deviceBuffer,
+            buffers.group_ids.deviceBuffer,
+            buffers.group_state.deviceBuffer,
+            buffers.splat_state.deviceBuffer,
+        };
+        if (pipeline_mcmc.decay_opacity_rows.buffers != decay_buffers) {
+            HOST_GUARD;
+            updateComputeDescriptorSet(pipeline_mcmc.decay_opacity_rows, decay_buffers);
+            pipeline_mcmc.decay_opacity_rows.buffers = decay_buffers;
+        }
+    }
+
+    // Pack ONE contiguous host upload buffer (all 4-byte words):
+    // [0..kZeroWords): 256*8 zero words for coalesced Adam moment resets
+    // [suppress_off..): suppress_rows (uint32_t[])
+    // [state_off..): state_edits values (uint32_t[], contiguous runs coalesced)
+    // [mask_off..): full masks or sparse mask_edits values (uint32_t[], contiguous runs coalesced)
+    // [opac_off..): opacity_edits float values (as uint32_t[])
+    constexpr size_t kZeroBlockRows = 256u;
+    constexpr size_t kZeroWords = kZeroBlockRows * 8u;
+    const size_t mask_word_count = full_mask_upload ? n_total : plan.mask_edits.size();
+    std::vector<uint32_t> upload_words;
+    upload_words.reserve(kZeroWords + plan.suppress_rows.size() + plan.state_edits.size() +
+                         mask_word_count + plan.opacity_edits.size());
+    upload_words.resize(kZeroWords, 0u);
+
+    const size_t suppress_byte_off = upload_words.size() * sizeof(uint32_t);
+    if (has_suppress)
+        upload_words.insert(upload_words.end(), plan.suppress_rows.begin(), plan.suppress_rows.end());
+
+    std::vector<VkBufferCopy> state_copies;
+    state_copies.reserve(plan.state_edits.size());
+    for (const auto& [row, st] : plan.state_edits) {
+        const size_t src_off = upload_words.size() * sizeof(uint32_t);
+        const size_t dst_off = static_cast<size_t>(row) * sizeof(uint32_t);
+        upload_words.push_back(st);
+        if (!state_copies.empty() &&
+            state_copies.back().srcOffset + state_copies.back().size == src_off &&
+            state_copies.back().dstOffset + state_copies.back().size == dst_off) {
+            state_copies.back().size += sizeof(uint32_t);
+        } else {
+            state_copies.push_back({src_off, dst_off, sizeof(uint32_t)});
+        }
+    }
+
+    std::vector<VkBufferCopy> mask_copies;
+    if (full_mask_upload) {
+        const size_t src_off = upload_words.size() * sizeof(uint32_t);
+        upload_words.insert(upload_words.end(), per_gaussian_param_masks_host_.begin(),
+                            per_gaussian_param_masks_host_.end());
+        mask_copies.push_back({src_off, 0u, n_total * sizeof(uint32_t)});
+    } else if (!plan.mask_edits.empty()) {
+        mask_copies.reserve(plan.mask_edits.size());
+        for (const auto& [row, mask] : plan.mask_edits) {
+            const size_t src_off = upload_words.size() * sizeof(uint32_t);
+            const size_t dst_off = static_cast<size_t>(row) * sizeof(uint32_t);
+            upload_words.push_back(mask);
+            if (!mask_copies.empty() &&
+                mask_copies.back().srcOffset + mask_copies.back().size == src_off &&
+                mask_copies.back().dstOffset + mask_copies.back().size == dst_off) {
+                mask_copies.back().size += sizeof(uint32_t);
+            } else {
+                mask_copies.push_back({src_off, dst_off, sizeof(uint32_t)});
+            }
+        }
+    }
+
+    std::vector<VkBufferCopy> opac_copies, g_so_copies, g_xyz_copies, g_rot_copies;
+    opac_copies.reserve(plan.opacity_edits.size());
+    g_so_copies.reserve(2u * plan.opacity_edits.size() + 2u * plan.geo_moment_zeros.size());
+    g_xyz_copies.reserve(plan.geo_moment_zeros.size());
+    g_rot_copies.reserve(plan.geo_moment_zeros.size());
+    for (const auto& edit : plan.opacity_edits) {
+        const size_t row = static_cast<size_t>(edit.row);
+        const size_t src_off = upload_words.size() * sizeof(uint32_t);
+        uint32_t bits = 0u;
+        std::memcpy(&bits, &edit.opacity, sizeof(bits));
+        upload_words.push_back(bits);
+        opac_copies.push_back({src_off, (row * 4u + 3u) * sizeof(float), sizeof(float)});
+        g_so_copies.push_back({0u, (row * 8u + 3u) * sizeof(float), sizeof(float)});
+        g_so_copies.push_back({0u, (row * 8u + 7u) * sizeof(float), sizeof(float)});
+    }
+    auto geo_sorted = plan.geo_moment_zeros;
+    std::sort(geo_sorted.begin(), geo_sorted.end(),
+              [](const auto& a, const auto& b) { return a.row < b.row; });
+    for (const auto& edit : geo_sorted) {
+        const size_t row = static_cast<size_t>(edit.row);
+        if (edit.mask & TrainerConfig::PG_PARAM_POS) {
+            const size_t dst = row * 6u * sizeof(float);
+            const size_t sz = 6u * sizeof(float);
+            if (!g_xyz_copies.empty() &&
+                g_xyz_copies.back().dstOffset + g_xyz_copies.back().size == dst &&
+                g_xyz_copies.back().size + sz <= kZeroWords * sizeof(uint32_t)) {
+                g_xyz_copies.back().size += sz;
+            } else {
+                g_xyz_copies.push_back({0u, dst, sz});
+            }
+        }
+        if (edit.mask & TrainerConfig::PG_PARAM_SCALE) {
+            g_so_copies.push_back({0u, (row * 8u + 0u) * sizeof(float), 3u * sizeof(float)});
+            g_so_copies.push_back({0u, (row * 8u + 4u) * sizeof(float), 3u * sizeof(float)});
+        }
+        if (edit.mask & TrainerConfig::PG_PARAM_ROT) {
+            const size_t dst = row * 8u * sizeof(float);
+            const size_t sz = 8u * sizeof(float);
+            if (!g_rot_copies.empty() &&
+                g_rot_copies.back().dstOffset + g_rot_copies.back().size == dst &&
+                g_rot_copies.back().size + sz <= kZeroWords * sizeof(uint32_t)) {
+                g_rot_copies.back().size += sz;
+            } else {
+                g_rot_copies.push_back({0u, dst, sz});
+            }
+        }
+    }
+
+    const size_t upload_bytes = upload_words.size() * sizeof(uint32_t);
+    const size_t readback_off = ((upload_bytes + 15u) / 16u) * 16u;
+    const size_t n_anchors = plan.anchor_rows.size();
+    std::vector<CoalescedRowSpan> anchor_spans;
+    size_t anchor_span_rows = 0u;
+    if (has_anchors) {
+        std::vector<size_t> sorted_ar(n_anchors);
+        for (size_t i = 0; i < n_anchors; ++i)
+            sorted_ar[i] = static_cast<size_t>(plan.anchor_rows[i]);
+        std::sort(sorted_ar.begin(), sorted_ar.end());
+        anchor_spans = buildCoalescedRowSpans(sorted_ar, 256u, anchor_span_rows);
+    }
+    const size_t anchor_so_off = readback_off + anchor_span_rows * 3u * sizeof(float);
+    const size_t readback_bytes = anchor_span_rows * 7u * sizeof(float);
+    const size_t total_stager_bytes = std::max<size_t>(readback_off + readback_bytes, 32u);
+
+    std::vector<VkBufferCopy> anchor_xyz_copies, anchor_so_copies;
+    if (has_anchors) {
+        anchor_xyz_copies.reserve(anchor_spans.size());
+        anchor_so_copies.reserve(anchor_spans.size());
+        for (const auto& sp : anchor_spans) {
+            anchor_xyz_copies.push_back({sp.start * 3u * sizeof(float),
+                                         readback_off + sp.packed_off * 3u * sizeof(float),
+                                         sp.len * 3u * sizeof(float)});
+            anchor_so_copies.push_back({sp.start * 4u * sizeof(float),
+                                        anchor_so_off + sp.packed_off * 4u * sizeof(float),
+                                        sp.len * 4u * sizeof(float)});
+        }
+    }
+
+    allocStagingBuffer(total_stager_bytes);
+    std::lock_guard<std::mutex> lock(stager.mutex);
+    {
+        HOST_GUARD;
+        void* mapped = nullptr;
+        checkInitialization(vkMapMemory(device, stager.memory, 0, upload_bytes, 0, &mapped) == VK_SUCCESS && mapped,
+                            "Failed to map stager for applyVeraBatch upload");
+        std::memcpy(mapped, upload_words.data(), upload_bytes);
+        vkUnmapMemory(device, stager.memory);
+    }
+
+    const bool do_ts = plan.record_gpu_timestamps && timestamp_queries_enabled &&
+        ago_timestamp_query_pool_ != VK_NULL_HANDLE;
+    const uint64_t fences_before = PerfTimer::work_counters.fence_waits_total;
+    SubmissionProbe submissions(*this, true);
+    {
+        DEVICE_GUARD;
+        if (do_ts) {
+            vkCmdResetQueryPool(command_buffer, ago_timestamp_query_pool_, 0u, 2u);
+            vkCmdWriteTimestamp(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ago_timestamp_query_pool_, 0u);
+        }
+
+        // 1. Optional anchor pose capture into readback slice of stager (positions/scales untouched by VERA edits).
+        if (has_anchors) {
+            bufferMemoryBarrier({
+                { buffers.xyz_ws.deviceBuffer, TRANSFER_COMPUTE_SHADER_WRITE },
+                { buffers.scales_opacs.deviceBuffer, TRANSFER_COMPUTE_SHADER_WRITE },
+            }, TRANSFER_READ);
+            vkCmdCopyBuffer(command_buffer, buffers.xyz_ws.deviceBuffer.buffer, stager.buffer,
+                            static_cast<uint32_t>(anchor_xyz_copies.size()), anchor_xyz_copies.data());
+            vkCmdCopyBuffer(command_buffer, buffers.scales_opacs.deviceBuffer.buffer, stager.buffer,
+                            static_cast<uint32_t>(anchor_so_copies.size()), anchor_so_copies.data());
+        }
+
+        // 2. Single transfer barrier before ALL batched writes.
+        memoryBarrier(TRANSFER_COMPUTE_SHADER_READ_WRITE, TRANSFER_WRITE);
+
+        if (has_suppress) {
+            VkBufferCopy sup_copy{suppress_byte_off, 0u, plan.suppress_rows.size() * sizeof(uint32_t)};
+            vkCmdCopyBuffer(command_buffer, stager.buffer, group_op_rows.deviceBuffer.buffer, 1u, &sup_copy);
+        }
+        if (!state_copies.empty()) {
+            vkCmdCopyBuffer(command_buffer, stager.buffer, buffers.splat_state.deviceBuffer.buffer,
+                            static_cast<uint32_t>(state_copies.size()), state_copies.data());
+        }
+        if (!mask_copies.empty()) {
+            vkCmdCopyBuffer(command_buffer, stager.buffer, per_gaussian_param_masks_buf_.deviceBuffer.buffer,
+                            static_cast<uint32_t>(mask_copies.size()), mask_copies.data());
+        }
+        if (!opac_copies.empty()) {
+            vkCmdCopyBuffer(command_buffer, stager.buffer, buffers.scales_opacs.deviceBuffer.buffer,
+                            static_cast<uint32_t>(opac_copies.size()), opac_copies.data());
+        }
+        if (!g_so_copies.empty()) {
+            vkCmdCopyBuffer(command_buffer, stager.buffer, buffers.g_scales_opacs.deviceBuffer.buffer,
+                            static_cast<uint32_t>(g_so_copies.size()), g_so_copies.data());
+        }
+        if (!g_xyz_copies.empty()) {
+            vkCmdCopyBuffer(command_buffer, stager.buffer, buffers.g_xyz_ws.deviceBuffer.buffer,
+                            static_cast<uint32_t>(g_xyz_copies.size()), g_xyz_copies.data());
+        }
+        if (!g_rot_copies.empty()) {
+            vkCmdCopyBuffer(command_buffer, stager.buffer, buffers.g_rotations.deviceBuffer.buffer,
+                            static_cast<uint32_t>(g_rot_copies.size()), g_rot_copies.data());
+        }
+
+        // 3. ONE scatter dispatch for all suppressed rows (exact mcmc_decay_opacity_rows shader).
+        if (has_suppress) {
+            constexpr float kDeltaLogit = 12.0f;
+            constexpr float kFloor = 1e-4f;
+            Uniform32_t uniforms[6];
+            uniforms[0].u = static_cast<uint32_t>(plan.suppress_rows.size());
+            uniforms[1].f = kDeltaLogit;
+            uniforms[2].f = kFloor;
+            uniforms[3].u = 1u;  // reset_moments = true
+            uniforms[4].u = 0u;  // respect_protected_states = false (host verified eligibility)
+            uniforms[5].u = static_cast<uint32_t>(buffers.group_state.deviceSize());
+            bufferMemoryBarrier({
+                { group_op_rows.deviceBuffer, TRANSFER_WRITE },
+                { buffers.scales_opacs.deviceBuffer, TRANSFER_COMPUTE_SHADER_READ_WRITE },
+                { buffers.g_scales_opacs.deviceBuffer, TRANSFER_COMPUTE_SHADER_READ_WRITE },
+                { buffers.group_ids.deviceBuffer, TRANSFER_COMPUTE_SHADER_READ_WRITE },
+                { buffers.group_state.deviceBuffer, TRANSFER_COMPUTE_SHADER_READ_WRITE },
+                { buffers.splat_state.deviceBuffer, TRANSFER_COMPUTE_SHADER_READ_WRITE },
+            }, COMPUTE_SHADER_READ_WRITE);
+            executeCompute(
+                {{plan.suppress_rows.size(), 64}},
+                &uniforms, sizeof(uniforms),
+                pipeline_mcmc.decay_opacity_rows,
+                decay_buffers
+            );
+            result.scatter_dispatches = 1u;
+        }
+
+        // 4. Final visibility barrier (and host-read barrier if reading back anchors).
+        memoryBarrier(TRANSFER_COMPUTE_SHADER_WRITE, TRANSFER_COMPUTE_SHADER_READ_WRITE);
+        if (has_anchors) {
+            VkBufferMemoryBarrier to_host{};
+            to_host.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+            to_host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            to_host.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_host.buffer = stager.buffer;
+            to_host.offset = readback_off;
+            to_host.size = readback_bytes;
+            vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                                 0, 0, nullptr, 1, &to_host, 0, nullptr);
+        }
+        if (do_ts) {
+            vkCmdWriteTimestamp(command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ago_timestamp_query_pool_, 1u);
+        }
+    }
+    // Single synchronous submit + wait via HOST_GUARD.
+    HOST_GUARD;
+
+    if (has_perm_edits) {
+        per_gaussian_param_mask_count_ = n_total;
+        group_buffers_synced_gen_ = map_generation_;
+        group_buffers_synced_states_ = splat_states.size();
+    }
+
+    result.queue_submissions = submissions.count;
+    result.fence_waits = PerfTimer::work_counters.fence_waits_total - fences_before;
+    result.host_upload_bytes = upload_bytes;
+
+    if (has_anchors) {
+        void* mapped = nullptr;
+        checkInitialization(vkMapMemory(device, stager.memory, 0, total_stager_bytes, 0, &mapped) == VK_SUCCESS && mapped,
+                            "Failed to map stager for applyVeraBatch anchor readback");
+        const auto* base = static_cast<const uint8_t*>(mapped);
+        result.anchor_xyz.resize(3u * n_anchors);
+        result.anchor_scales.resize(3u * n_anchors);
+        const auto* xyz_ptr = reinterpret_cast<const float*>(base + readback_off);
+        const auto* so_ptr = reinterpret_cast<const float*>(base + anchor_so_off);
+        for (size_t i = 0; i < n_anchors; ++i) {
+            const size_t packed = lookupSpanPackedRow(anchor_spans, static_cast<size_t>(plan.anchor_rows[i]));
+            result.anchor_xyz[3u * i + 0u] = xyz_ptr[3u * packed + 0u];
+            result.anchor_xyz[3u * i + 1u] = xyz_ptr[3u * packed + 1u];
+            result.anchor_xyz[3u * i + 2u] = xyz_ptr[3u * packed + 2u];
+            result.anchor_scales[3u * i + 0u] = so_ptr[4u * packed + 0u];
+            result.anchor_scales[3u * i + 1u] = so_ptr[4u * packed + 1u];
+            result.anchor_scales[3u * i + 2u] = so_ptr[4u * packed + 2u];
+        }
+        vkUnmapMemory(device, stager.memory);
+    }
+
+    if (do_ts) {
+        uint64_t ts[2] = {0u, 0u};
+        if (vkGetQueryPoolResults(device, ago_timestamp_query_pool_, 0u, 2u, sizeof(ts), ts, sizeof(uint64_t),
+                                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS &&
+            ts[1] >= ts[0]) {
+            result.gpu_time_ms = static_cast<double>(ts[1] - ts[0]) * timestamp_period_ns_ * 1e-6;
+        }
+    }
+
+    return result;
+}
+
+std::vector<uint32_t> VulkanGSTrainer::readLiveOpacityBitsSparse(
+    VulkanGSPipelineBuffers& buffers, const std::vector<size_t>& row_indices
+) {
+    if (append_pending)
+        waitAppendFence(true);
+    const size_t k = row_indices.size();
+    const size_t live = buffers.num_splats;
+    std::vector<uint32_t> out(k, 0u);
+    if (k == 0u || live == 0u)
+        return out;
+
+    std::vector<size_t> sorted_rows = row_indices;
+    for (size_t row : sorted_rows) {
+        if (row >= live)
+            throw std::out_of_range("readLiveOpacityBitsSparse row index out of range");
+    }
+    std::sort(sorted_rows.begin(), sorted_rows.end());
+    size_t span_rows = 0u;
+    const auto spans = buildCoalescedRowSpans(sorted_rows, 256u, span_rows);
+
+    std::vector<VkBufferCopy> copies;
+    copies.reserve(spans.size());
+    for (const auto& sp : spans) {
+        copies.push_back({sp.start * 4u * sizeof(float), sp.packed_off * 4u * sizeof(float),
+                          sp.len * 4u * sizeof(float)});
+    }
+    const size_t total_bytes = span_rows * 4u * sizeof(float);
+    allocStagingBuffer(total_bytes);
+    std::lock_guard<std::mutex> lock(stager.mutex);
+    {
+        DEVICE_GUARD;
+        bufferMemoryBarrier({{buffers.scales_opacs.deviceBuffer, TRANSFER_COMPUTE_SHADER_WRITE}}, TRANSFER_READ);
+        vkCmdCopyBuffer(command_buffer, buffers.scales_opacs.deviceBuffer.buffer, stager.buffer,
+                        static_cast<uint32_t>(copies.size()), copies.data());
+        VkBufferMemoryBarrier to_host{};
+        to_host.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        to_host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        to_host.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_host.buffer = stager.buffer;
+        to_host.offset = 0u;
+        to_host.size = total_bytes;
+        vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 0, nullptr, 1, &to_host, 0, nullptr);
+    }
+    HOST_GUARD;
+    void* mapped = nullptr;
+    checkInitialization(vkMapMemory(device, stager.memory, 0, total_bytes, 0, &mapped) == VK_SUCCESS && mapped,
+                        "Failed to map stager for readLiveOpacityBitsSparse");
+    const auto* so_words = static_cast<const uint32_t*>(mapped);
+    for (size_t i = 0; i < k; ++i) {
+        const size_t packed = lookupSpanPackedRow(spans, row_indices[i]);
+        out[i] = so_words[packed * 4u + 3u];
+    }
+    vkUnmapMemory(device, stager.memory);
+    return out;
+}
+
 std::vector<float> VulkanGSTrainer::readLiveOpacities(VulkanGSPipelineBuffers& buffers) {
     if (append_pending)
         waitAppendFence(true);
@@ -3666,40 +4141,73 @@ void VulkanGSTrainer::readLivePosesSparse(
     if (k == 0 || live == 0)
         return;
 
-    std::vector<VkBufferCopy> xyz_copies, so_copies, rot_copies;
-    xyz_copies.reserve(k);
-    so_copies.reserve(k);
-    rot_copies.reserve(k);
-    const size_t so_base_floats = 3 * k;
-    const size_t rot_base_floats = 7 * k;
-    for (size_t i = 0; i < k; ++i) {
-        const size_t row = row_indices[i];
+    std::vector<size_t> sorted_rows = row_indices;
+    for (size_t row : sorted_rows) {
         if (row >= live)
             throw std::out_of_range("readLivePosesSparse row index out of range");
-        xyz_copies.push_back({row * 3 * sizeof(float), i * 3 * sizeof(float), 3 * sizeof(float)});
-        so_copies.push_back({row * 4 * sizeof(float), (so_base_floats + i * 4) * sizeof(float), 4 * sizeof(float)});
-        rot_copies.push_back({row * 4 * sizeof(float), (rot_base_floats + i * 4) * sizeof(float), 4 * sizeof(float)});
+    }
+    std::sort(sorted_rows.begin(), sorted_rows.end());
+    size_t span_rows = 0u;
+    const auto spans = buildCoalescedRowSpans(sorted_rows, 256u, span_rows);
+
+    std::vector<VkBufferCopy> xyz_copies, so_copies, rot_copies;
+    xyz_copies.reserve(spans.size());
+    so_copies.reserve(spans.size());
+    rot_copies.reserve(spans.size());
+    const size_t so_base_floats = 3u * span_rows;
+    const size_t rot_base_floats = 7u * span_rows;
+    for (const auto& sp : spans) {
+        xyz_copies.push_back({sp.start * 3u * sizeof(float), sp.packed_off * 3u * sizeof(float),
+                              sp.len * 3u * sizeof(float)});
+        so_copies.push_back({sp.start * 4u * sizeof(float), (so_base_floats + sp.packed_off * 4u) * sizeof(float),
+                             sp.len * 4u * sizeof(float)});
+        rot_copies.push_back({sp.start * 4u * sizeof(float), (rot_base_floats + sp.packed_off * 4u) * sizeof(float),
+                              sp.len * 4u * sizeof(float)});
     }
 
-    const size_t total_floats = 11 * k;
-    const size_t total_bytes = total_floats * sizeof(float);
-    std::vector<float> packed(total_floats, 0.0f);
-    auto transfer = begin_shadow_transfer();
-    const auto staging = transfer->allocate_readback(total_bytes);
-    const auto command = transfer->command_buffer();
-    vkCmdCopyBuffer(command, buffers.xyz_ws.deviceBuffer.buffer, staging,
-                    static_cast<uint32_t>(xyz_copies.size()), xyz_copies.data());
-    vkCmdCopyBuffer(command, buffers.scales_opacs.deviceBuffer.buffer, staging,
-                    static_cast<uint32_t>(so_copies.size()), so_copies.data());
-    vkCmdCopyBuffer(command, buffers.rotations.deviceBuffer.buffer, staging,
-                    static_cast<uint32_t>(rot_copies.size()), rot_copies.data());
-    if (transfer->submit_and_wait() != VK_SUCCESS)
-        throw std::runtime_error("Sparse live pose readback did not settle");
-    transfer->read_staging(packed.data(), total_bytes);
-
-    std::memcpy(xyz_out.data(), packed.data(), 3 * k * sizeof(float));
-    std::memcpy(scales_opacs_out.data(), packed.data() + so_base_floats, 4 * k * sizeof(float));
-    std::memcpy(rotations_out.data(), packed.data() + rot_base_floats, 4 * k * sizeof(float));
+    const size_t total_bytes = 11u * span_rows * sizeof(float);
+    allocStagingBuffer(total_bytes);
+    std::lock_guard<std::mutex> lock(stager.mutex);
+    {
+        DEVICE_GUARD;
+        bufferMemoryBarrier({
+            { buffers.xyz_ws.deviceBuffer, TRANSFER_COMPUTE_SHADER_WRITE },
+            { buffers.scales_opacs.deviceBuffer, TRANSFER_COMPUTE_SHADER_WRITE },
+            { buffers.rotations.deviceBuffer, TRANSFER_COMPUTE_SHADER_WRITE },
+        }, TRANSFER_READ);
+        vkCmdCopyBuffer(command_buffer, buffers.xyz_ws.deviceBuffer.buffer, stager.buffer,
+                        static_cast<uint32_t>(xyz_copies.size()), xyz_copies.data());
+        vkCmdCopyBuffer(command_buffer, buffers.scales_opacs.deviceBuffer.buffer, stager.buffer,
+                        static_cast<uint32_t>(so_copies.size()), so_copies.data());
+        vkCmdCopyBuffer(command_buffer, buffers.rotations.deviceBuffer.buffer, stager.buffer,
+                        static_cast<uint32_t>(rot_copies.size()), rot_copies.data());
+        VkBufferMemoryBarrier to_host{};
+        to_host.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        to_host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        to_host.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_host.buffer = stager.buffer;
+        to_host.offset = 0u;
+        to_host.size = total_bytes;
+        vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 0, nullptr, 1, &to_host, 0, nullptr);
+    }
+    HOST_GUARD;
+    void* mapped = nullptr;
+    checkInitialization(vkMapMemory(device, stager.memory, 0, total_bytes, 0, &mapped) == VK_SUCCESS && mapped,
+                        "Failed to map stager for readLivePosesSparse");
+    const auto* packed = static_cast<const float*>(mapped);
+    const float* xyz_src = packed;
+    const float* so_src = packed + so_base_floats;
+    const float* rot_src = packed + rot_base_floats;
+    for (size_t i = 0; i < k; ++i) {
+        const size_t p = lookupSpanPackedRow(spans, row_indices[i]);
+        std::memcpy(&xyz_out[3u * i], &xyz_src[3u * p], 3u * sizeof(float));
+        std::memcpy(&scales_opacs_out[4u * i], &so_src[4u * p], 4u * sizeof(float));
+        std::memcpy(&rotations_out[4u * i], &rot_src[4u * p], 4u * sizeof(float));
+    }
+    vkUnmapMemory(device, stager.memory);
 }
 
 void VulkanGSTrainer::applyPriorPoseClamps(
@@ -3710,54 +4218,184 @@ void VulkanGSTrainer::applyPriorPoseClamps(
     if (append_pending)
         waitAppendFence(true);
 
-    std::vector<float> values(6, 0.0f); // Leading 6 zeros for Adam moment resets
-    std::vector<VkBufferCopy> xyz_copies, g_xyz_copies, scale_copies, g_scale_copies;
-    for (const auto& edit : edits) {
-        const size_t row = static_cast<size_t>(edit.row);
-        if (edit.clamp_pos) {
-            const size_t off = values.size() * sizeof(float);
-            values.insert(values.end(), edit.xyz, edit.xyz + 3);
-            xyz_copies.push_back({off, row * 3 * sizeof(float), 3 * sizeof(float)});
-            g_xyz_copies.push_back({0, row * 6 * sizeof(float), 6 * sizeof(float)});
+    // Small batches: single direct upload submission without readback.
+    if (edits.size() < 32u) {
+        std::vector<float> values(6, 0.0f);
+        std::vector<VkBufferCopy> xyz_copies, g_xyz_copies, scale_copies, g_scale_copies;
+        for (const auto& edit : edits) {
+            const size_t row = static_cast<size_t>(edit.row);
+            if (edit.clamp_pos) {
+                const size_t off = values.size() * sizeof(float);
+                values.insert(values.end(), edit.xyz, edit.xyz + 3);
+                xyz_copies.push_back({off, row * 3u * sizeof(float), 3u * sizeof(float)});
+                g_xyz_copies.push_back({0u, row * 6u * sizeof(float), 6u * sizeof(float)});
+            }
+            if (edit.clamp_scale) {
+                const size_t off = values.size() * sizeof(float);
+                values.insert(values.end(), edit.scale, edit.scale + 3);
+                scale_copies.push_back({off, row * 4u * sizeof(float), 3u * sizeof(float)});
+                g_scale_copies.push_back({0u, (row * 8u + 0u) * sizeof(float), 3u * sizeof(float)});
+                g_scale_copies.push_back({0u, (row * 8u + 4u) * sizeof(float), 3u * sizeof(float)});
+            }
         }
-        if (edit.clamp_scale) {
-            const size_t off = values.size() * sizeof(float);
-            values.insert(values.end(), edit.scale, edit.scale + 3);
-            scale_copies.push_back({off, row * 4 * sizeof(float), 3 * sizeof(float)});
-            g_scale_copies.push_back({0, (row * 8 + 0) * sizeof(float), 3 * sizeof(float)});
-            g_scale_copies.push_back({0, (row * 8 + 4) * sizeof(float), 3 * sizeof(float)});
+        if (xyz_copies.empty() && scale_copies.empty())
+            return;
+        const size_t upload_bytes = values.size() * sizeof(float);
+        allocStagingBuffer(upload_bytes);
+        std::lock_guard<std::mutex> lock(stager.mutex);
+        {
+            HOST_GUARD;
+            void* mapped = nullptr;
+            checkInitialization(vkMapMemory(device, stager.memory, 0, upload_bytes, 0, &mapped) == VK_SUCCESS && mapped,
+                                "Failed to map stager for applyPriorPoseClamps");
+            std::memcpy(mapped, values.data(), upload_bytes);
+            vkUnmapMemory(device, stager.memory);
         }
-    }
-    if (xyz_copies.empty() && scale_copies.empty())
+        {
+            DEVICE_GUARD;
+            memoryBarrier(TRANSFER_COMPUTE_SHADER_READ_WRITE, TRANSFER_WRITE);
+            if (!xyz_copies.empty()) {
+                vkCmdCopyBuffer(command_buffer, stager.buffer, buffers.xyz_ws.deviceBuffer.buffer,
+                                static_cast<uint32_t>(xyz_copies.size()), xyz_copies.data());
+                vkCmdCopyBuffer(command_buffer, stager.buffer, buffers.g_xyz_ws.deviceBuffer.buffer,
+                                static_cast<uint32_t>(g_xyz_copies.size()), g_xyz_copies.data());
+            }
+            if (!scale_copies.empty()) {
+                vkCmdCopyBuffer(command_buffer, stager.buffer, buffers.scales_opacs.deviceBuffer.buffer,
+                                static_cast<uint32_t>(scale_copies.size()), scale_copies.data());
+                vkCmdCopyBuffer(command_buffer, stager.buffer, buffers.g_scales_opacs.deviceBuffer.buffer,
+                                static_cast<uint32_t>(g_scale_copies.size()), g_scale_copies.data());
+            }
+            memoryBarrier(TRANSFER_WRITE, TRANSFER_COMPUTE_SHADER_READ_WRITE);
+        }
+        HOST_GUARD;
         return;
+    }
 
-    auto transfer = begin_shadow_transfer();
-    const auto staging = transfer->upload_staging(values.data(), values.size() * sizeof(float));
-    const auto command = transfer->command_buffer();
-    const auto barrier = [&](VkPipelineStageFlags source, VkAccessFlags writes,
-                             VkPipelineStageFlags target, VkAccessFlags access) {
-        VkMemoryBarrier memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, writes, access};
-        vkCmdPipelineBarrier(command, source, target, 0, 1, &memory, 0, nullptr, 0, nullptr);
-    };
-    constexpr auto stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-    constexpr auto writes = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    constexpr auto access = writes | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
-    barrier(stages, access, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-    if (!xyz_copies.empty()) {
-        vkCmdCopyBuffer(command, staging, buffers.xyz_ws.deviceBuffer.buffer,
-                        static_cast<uint32_t>(xyz_copies.size()), xyz_copies.data());
-        vkCmdCopyBuffer(command, staging, buffers.g_xyz_ws.deviceBuffer.buffer,
-                        static_cast<uint32_t>(g_xyz_copies.size()), g_xyz_copies.data());
+    // Large batches (>= 32 rows): span-coalesced read-modify-write so AMD RADV executes O(num_spans)
+    // bulk copies instead of O(5 * K) tiny 12-byte VkBufferCopy regions (bit-exact on all untouched fields).
+    std::vector<size_t> pos_rows, scale_rows;
+    pos_rows.reserve(edits.size());
+    scale_rows.reserve(edits.size());
+    for (const auto& e : edits) {
+        if (e.clamp_pos) pos_rows.push_back(static_cast<size_t>(e.row));
+        if (e.clamp_scale) scale_rows.push_back(static_cast<size_t>(e.row));
     }
-    if (!scale_copies.empty()) {
-        vkCmdCopyBuffer(command, staging, buffers.scales_opacs.deviceBuffer.buffer,
-                        static_cast<uint32_t>(scale_copies.size()), scale_copies.data());
-        vkCmdCopyBuffer(command, staging, buffers.g_scales_opacs.deviceBuffer.buffer,
-                        static_cast<uint32_t>(g_scale_copies.size()), g_scale_copies.data());
+    if (pos_rows.empty() && scale_rows.empty())
+        return;
+    std::sort(pos_rows.begin(), pos_rows.end());
+    std::sort(scale_rows.begin(), scale_rows.end());
+    size_t pos_span_rows = 0u, scale_span_rows = 0u;
+    const auto pos_spans = buildCoalescedRowSpans(pos_rows, 256u, pos_span_rows);
+    const auto scale_spans = buildCoalescedRowSpans(scale_rows, 256u, scale_span_rows);
+
+    const size_t xyz_off = 0u;
+    const size_t g_xyz_off = xyz_off + pos_span_rows * 3u * sizeof(float);
+    const size_t so_off = g_xyz_off + pos_span_rows * 6u * sizeof(float);
+    const size_t g_so_off = so_off + scale_span_rows * 4u * sizeof(float);
+    const size_t total_bytes = g_so_off + scale_span_rows * 8u * sizeof(float);
+
+    std::vector<VkBufferCopy> r_xyz, w_xyz, r_gxyz, w_gxyz, r_so, w_so, r_gso, w_gso;
+    for (const auto& sp : pos_spans) {
+        const size_t b_xyz = sp.len * 3u * sizeof(float);
+        const size_t s_xyz = xyz_off + sp.packed_off * 3u * sizeof(float);
+        const size_t d_xyz = sp.start * 3u * sizeof(float);
+        r_xyz.push_back({d_xyz, s_xyz, b_xyz});
+        w_xyz.push_back({s_xyz, d_xyz, b_xyz});
+
+        const size_t b_g = sp.len * 6u * sizeof(float);
+        const size_t s_g = g_xyz_off + sp.packed_off * 6u * sizeof(float);
+        const size_t d_g = sp.start * 6u * sizeof(float);
+        r_gxyz.push_back({d_g, s_g, b_g});
+        w_gxyz.push_back({s_g, d_g, b_g});
     }
-    barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, stages, access);
-    if (transfer->submit_and_wait() != VK_SUCCESS)
-        throw std::runtime_error("Batched prior pose clamp did not settle");
+    for (const auto& sp : scale_spans) {
+        const size_t b_so = sp.len * 4u * sizeof(float);
+        const size_t s_so = so_off + sp.packed_off * 4u * sizeof(float);
+        const size_t d_so = sp.start * 4u * sizeof(float);
+        r_so.push_back({d_so, s_so, b_so});
+        w_so.push_back({s_so, d_so, b_so});
+
+        const size_t b_g = sp.len * 8u * sizeof(float);
+        const size_t s_g = g_so_off + sp.packed_off * 8u * sizeof(float);
+        const size_t d_g = sp.start * 8u * sizeof(float);
+        r_gso.push_back({d_g, s_g, b_g});
+        w_gso.push_back({s_g, d_g, b_g});
+    }
+
+    allocStagingBuffer(total_bytes);
+    std::lock_guard<std::mutex> lock(stager.mutex);
+    {
+        DEVICE_GUARD;
+        memoryBarrier(TRANSFER_COMPUTE_SHADER_WRITE, TRANSFER_READ);
+        if (!r_xyz.empty()) {
+            vkCmdCopyBuffer(command_buffer, buffers.xyz_ws.deviceBuffer.buffer, stager.buffer,
+                            static_cast<uint32_t>(r_xyz.size()), r_xyz.data());
+            vkCmdCopyBuffer(command_buffer, buffers.g_xyz_ws.deviceBuffer.buffer, stager.buffer,
+                            static_cast<uint32_t>(r_gxyz.size()), r_gxyz.data());
+        }
+        if (!r_so.empty()) {
+            vkCmdCopyBuffer(command_buffer, buffers.scales_opacs.deviceBuffer.buffer, stager.buffer,
+                            static_cast<uint32_t>(r_so.size()), r_so.data());
+            vkCmdCopyBuffer(command_buffer, buffers.g_scales_opacs.deviceBuffer.buffer, stager.buffer,
+                            static_cast<uint32_t>(r_gso.size()), r_gso.data());
+        }
+        VkBufferMemoryBarrier to_host{};
+        to_host.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        to_host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        to_host.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_host.buffer = stager.buffer;
+        to_host.offset = 0u;
+        to_host.size = total_bytes;
+        vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 0, nullptr, 1, &to_host, 0, nullptr);
+    }
+    {
+        HOST_GUARD;
+        void* mapped = nullptr;
+        checkInitialization(vkMapMemory(device, stager.memory, 0, total_bytes, 0, &mapped) == VK_SUCCESS && mapped,
+                            "Failed to map stager for applyPriorPoseClamps span patch");
+        auto* base = static_cast<uint8_t*>(mapped);
+        auto* xyz_buf = reinterpret_cast<float*>(base + xyz_off);
+        auto* gxyz_buf = reinterpret_cast<float*>(base + g_xyz_off);
+        auto* so_buf = reinterpret_cast<float*>(base + so_off);
+        auto* gso_buf = reinterpret_cast<float*>(base + g_so_off);
+        for (const auto& edit : edits) {
+            const size_t row = static_cast<size_t>(edit.row);
+            if (edit.clamp_pos) {
+                const size_t p = lookupSpanPackedRow(pos_spans, row);
+                std::memcpy(&xyz_buf[3u * p], edit.xyz, 3u * sizeof(float));
+                std::memset(&gxyz_buf[6u * p], 0, 6u * sizeof(float));
+            }
+            if (edit.clamp_scale) {
+                const size_t p = lookupSpanPackedRow(scale_spans, row);
+                std::memcpy(&so_buf[4u * p], edit.scale, 3u * sizeof(float));
+                std::memset(&gso_buf[8u * p + 0u], 0, 3u * sizeof(float));
+                std::memset(&gso_buf[8u * p + 4u], 0, 3u * sizeof(float));
+            }
+        }
+        vkUnmapMemory(device, stager.memory);
+    }
+    {
+        DEVICE_GUARD;
+        memoryBarrier(TRANSFER_COMPUTE_SHADER_READ_WRITE, TRANSFER_WRITE);
+        if (!w_xyz.empty()) {
+            vkCmdCopyBuffer(command_buffer, stager.buffer, buffers.xyz_ws.deviceBuffer.buffer,
+                            static_cast<uint32_t>(w_xyz.size()), w_xyz.data());
+            vkCmdCopyBuffer(command_buffer, stager.buffer, buffers.g_xyz_ws.deviceBuffer.buffer,
+                            static_cast<uint32_t>(w_gxyz.size()), w_gxyz.data());
+        }
+        if (!w_so.empty()) {
+            vkCmdCopyBuffer(command_buffer, stager.buffer, buffers.scales_opacs.deviceBuffer.buffer,
+                            static_cast<uint32_t>(w_so.size()), w_so.data());
+            vkCmdCopyBuffer(command_buffer, stager.buffer, buffers.g_scales_opacs.deviceBuffer.buffer,
+                            static_cast<uint32_t>(w_gso.size()), w_gso.data());
+        }
+        memoryBarrier(TRANSFER_WRITE, TRANSFER_COMPUTE_SHADER_READ_WRITE);
+    }
+    HOST_GUARD;
 }
 
 void VulkanGSTrainer::compactFadedPriors(
@@ -6020,7 +6658,7 @@ size_t VulkanGSTrainer::set_splat_states_and_param_masks_by_uid(
     rows.reserve(count);
     resolved_states.reserve(count);
     resolved_masks.reserve(count);
-    if (count <= 512 && std::is_sorted(splat_uids.begin(), splat_uids.begin() + n_live)) {
+    if (std::is_sorted(splat_uids.begin(), splat_uids.begin() + n_live)) {
         const auto begin_it = splat_uids.begin();
         const auto end_it = splat_uids.begin() + n_live;
         for (size_t k = 0; k < count; ++k) {
@@ -7337,21 +7975,37 @@ std::vector<VulkanGSTrainer::GeometryPermission> VulkanGSTrainer::read_checked_g
     if (!implicit_masks && per_gaussian_param_mask_count_ != n)
         throw std::invalid_argument("Geometry permission read requires concrete resident parameter masks");
 
-    std::unordered_map<uint64_t, size_t> targets;
-    targets.reserve(count);
-    for (size_t i = 0; i < count; ++i) {
-        if (!uids[i] || !targets.emplace(uids[i], i).second)
-            throw std::invalid_argument("Geometry permission UIDs must be unique and nonzero");
-    }
     std::vector<size_t> rows(count, SIZE_MAX);
-    for (size_t row = 0; row < n; ++row) {
-        const auto requested = targets.find(splat_uids[row]);
-        if (requested == targets.end())
-            continue;
-        auto& dst = rows[requested->second];
-        if (dst != SIZE_MAX)
-            throw std::logic_error("Duplicate live geometry permission UID");
-        dst = row;
+    if (std::is_sorted(splat_uids.begin(), splat_uids.end())) {
+        std::unordered_set<uint64_t> seen;
+        seen.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            if (!uids[i] || !seen.insert(uids[i]).second)
+                throw std::invalid_argument("Geometry permission UIDs must be unique and nonzero");
+            const auto it = std::lower_bound(splat_uids.begin(), splat_uids.end(), uids[i]);
+            if (it == splat_uids.end() || *it != uids[i])
+                continue;
+            const size_t row = static_cast<size_t>(it - splat_uids.begin());
+            if (row + 1u < n && splat_uids[row + 1u] == uids[i])
+                throw std::logic_error("Duplicate live geometry permission UID");
+            rows[i] = row;
+        }
+    } else {
+        std::unordered_map<uint64_t, size_t> targets;
+        targets.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            if (!uids[i] || !targets.emplace(uids[i], i).second)
+                throw std::invalid_argument("Geometry permission UIDs must be unique and nonzero");
+        }
+        for (size_t row = 0; row < n; ++row) {
+            const auto requested = targets.find(splat_uids[row]);
+            if (requested == targets.end())
+                continue;
+            auto& dst = rows[requested->second];
+            if (dst != SIZE_MAX)
+                throw std::logic_error("Duplicate live geometry permission UID");
+            dst = row;
+        }
     }
     for (const size_t row : rows) {
         if (row == SIZE_MAX || splat_group_ids[row] < 0)

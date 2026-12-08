@@ -812,6 +812,103 @@ VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_get_measured_splat_stat
     const VkSplatSession *session, uint32_t *out_measured_splat_state
 );
 
+enum {
+    VKSPLAT_VERA_BATCH_FLAG_VERIFY_PREIMAGE = 1u << 0,
+    VKSPLAT_VERA_BATCH_FLAG_GPU_TIMESTAMPS = 1u << 1,
+};
+
+typedef struct VkSplatVeraSuppressRowV1 {
+    uint64_t uid;
+    int32_t expected_group;
+    uint32_t expected_opacity_bits; /* 0 = skip host opacity preimage check; nonzero = must reach C7b floor */
+} VkSplatVeraSuppressRowV1;
+
+typedef struct VkSplatVeraPromoteRowV1 {
+    uint64_t uid;
+    int32_t expected_group;
+    uint32_t expected_state;
+    uint32_t expected_mask;
+    uint32_t new_state; /* Must be 3 (METRIC_VERIFIED). */
+    uint32_t new_mask;  /* Nonzero subset of 0x38 (appearance-only). */
+    uint32_t reserved;
+} VkSplatVeraPromoteRowV1;
+
+typedef struct VkSplatVeraCommitOpacityRowV1 {
+    uint64_t uid;
+    int32_t expected_group;
+    uint32_t target_opacity_bits; /* (1e-4, 0.94] */
+} VkSplatVeraCommitOpacityRowV1;
+
+typedef struct VkSplatVeraRefineMaskRowV1 {
+    uint64_t uid;
+    int32_t expected_group;
+    uint32_t new_mask; /* Nonzero subset of 0x37 (NO opacity bit 0x08). */
+} VkSplatVeraRefineMaskRowV1;
+
+typedef struct VkSplatVeraBatchInputV1 {
+    uint64_t expected_generation;
+    uint64_t expected_optimizer_step;
+    uint64_t suppress_count;
+    const VkSplatVeraSuppressRowV1 *suppress_rows;
+    uint64_t promote_count;
+    const VkSplatVeraPromoteRowV1 *promote_rows;
+    uint64_t commit_opacity_count;
+    const VkSplatVeraCommitOpacityRowV1 *commit_opacity_rows;
+    uint64_t refine_mask_count;
+    const VkSplatVeraRefineMaskRowV1 *refine_mask_rows;
+    uint32_t flags;
+    uint32_t reserved;
+} VkSplatVeraBatchInputV1;
+
+typedef struct VkSplatVeraBatchReceiptV1 {
+    uint64_t generation_before;
+    uint64_t generation_after;
+    uint64_t optimizer_step;
+    uint64_t suppressed_count;
+    uint64_t promoted_count;
+    uint64_t committed_opacity_count;
+    uint64_t refined_mask_count;
+    uint64_t queue_submissions;
+    uint64_t fence_waits;
+    uint64_t scatter_dispatches;
+    uint64_t host_upload_bytes;
+    double gpu_time_ms;
+} VkSplatVeraBatchReceiptV1;
+
+/* Additive ABI 1.4: applies an entire frame or epoch of VERA verdicts
+ * (C7b suppressions, appearance-only promotions, commit-opacity updates,
+ * and geometry refine-mask + anchor-capture + geo-moment-zero edits)
+ * in ONE packed upload, ONE scatter dispatch (mcmc_decay_opacity_rows),
+ * and ONE Vulkan submission/fence wait. Zero per-UID submissions or waits.
+ * Host resolves semantic order before upload (suppress < promote < commit < refine;
+ * overlapping suppress+promote or suppress+commit fails closed with BAD_STATE;
+ * promote+refine on the same UID writes the final refine mask once).
+ * Advances map_generation once if promote_count > 0 || refine_mask_count > 0. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_apply_vera_batch_v1(
+    VkSplatSession *session, const VkSplatVeraBatchInputV1 *input,
+    VkSplatVeraBatchReceiptV1 *out
+);
+
+typedef struct VkSplatPriorOpacityReadRowV1 {
+    uint64_t uid;
+    int32_t expected_group;
+    uint32_t opacity_bits; /* out: live device opacity bits */
+} VkSplatPriorOpacityReadRowV1;
+
+typedef struct VkSplatPriorOpacityReadBatchV1 {
+    uint64_t expected_generation;
+    uint64_t expected_optimizer_step;
+    uint64_t row_count;
+    VkSplatPriorOpacityReadRowV1 *rows;
+} VkSplatPriorOpacityReadBatchV1;
+
+/* Additive ABI 1.4: batched sparse readback of live device opacity bits for
+ * speculative/verified prior UIDs in ONE Vulkan submission. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_read_prior_opacities_v1(
+    VkSplatSession *session, VkSplatPriorOpacityReadBatchV1 *input,
+    uint64_t *out_queue_submissions
+);
+
 typedef struct VkSplatMeasuredAdamOutputV1 {
     uint64_t splat_count;
     uint64_t sh_values;

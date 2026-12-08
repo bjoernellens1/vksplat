@@ -331,7 +331,7 @@ int main(int argc, char** argv) {
     optimize(slot_count, false, true);
 
     // Phase 35 ABI 1.1 & 1.2 behavioural tests: commit_prior_opacity_v1 + compact_faded_priors_v1 + I1b refine.
-    assert(vksplat_session_abi_minor_version() == 3);
+    assert(vksplat_session_abi_minor_version() == 4);
     assert(vksplat_session_set_measured_splat_state_v1(handle, VKSPLAT_MEASURED_SPLAT_STATE_MEASURED_FREE)
            == VKSPLAT_SESSION_BAD_STATE);
     {
@@ -752,5 +752,216 @@ int main(int argc, char** argv) {
         (void)bits_free;
         std::printf("PASS ABI 1.3 measured_splat_state: default(1) bit-exact, state(5) |dOp|=%.5f > 2x state(1) |dOp|=%.5f\n",
             dop_free, dop_legacy_a);
+    }
+
+    // ABI 1.4: batched VERA apply bit-exact parity vs per-UID path + negative guards
+    {
+        assert(vksplat_session_abi_minor_version() == 4u);
+        struct MapDump {
+            std::vector<uint64_t> uids;
+            std::vector<float> xyz, sh, rot, so;
+            std::vector<int32_t> gids;
+            std::vector<uint32_t> states, masks;
+            std::vector<float> g_xyz, g_sh1, g_sh2, g_rot, g_so;
+            std::vector<uint64_t> suppressed, geo_refined;
+        };
+        auto run_vera_seq = [&](bool batched) -> MapDump {
+            auto s = open(argv[1]);
+            auto* h = s.get();
+            require(vksplat_session_set_measured_splat_state_v1(h, VKSPLAT_MEASURED_SPLAT_STATE_MEASURED_FREE), "abi14 state");
+            VkSplatColmapBootstrapReceiptV1 sd{};
+            require(vksplat_session_bootstrap_colmap_v1(h, &seed, &sd), "abi14 bootstrap");
+            VkSplatStreamingBootstrapReceiptV1 mt{};
+            require(vksplat_session_mute_bootstrap_v1(h, sd.map_generation, sd.seed_splats, &mt), "abi14 mute");
+            uint64_t g = mt.map_generation_after;
+            uint32_t st = 0;
+
+            constexpr uint32_t w = 64;
+            std::vector<uint8_t> rgba(4 * w * w, 200);
+            std::vector<uint16_t> depth(w * w, 2000);
+            const std::string id = "abi14-frame-0";
+            const VkSplatRgbdFrameV1 fr{id.c_str(), static_cast<uint32_t>(id.size()), 1.0,
+                g, 0, w, w, 45, 45, 32, 32,
+                {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}, rgba.data(), rgba.size(), nullptr, 0};
+            const VkSplatRgbdU16FrameV1 u16{fr, w, w, depth.data(), depth.size()};
+            VkSplatRgbdU16ReceiptV1 urec{};
+            require(vksplat_session_admit_rgbd_u16_v1(h, &u16, &urec), "abi14 admit");
+
+            const Rows mr(16, sd.world_to_normalized_row_major, -0.1f, 0.50f);
+            std::vector<uint64_t> mu(16);
+            VkSplatMeasuredAppendReceiptV1 mrec{};
+            const auto min = mr.measured(g, 0);
+            require(vksplat_session_append_measured_v1(h, &min, mu.data(), mu.size(), &mrec), "abi14 append meas");
+            g = mrec.map_generation_after;
+
+            const size_t n_spec = 64;
+            const Rows pr(n_spec, sd.world_to_normalized_row_major, 0.15f, 0.09f);
+            std::vector<uint64_t> pu(n_spec);
+            const VkSplatSpeculativeAppendV1 sp{g, n_spec, st, 0,
+                pr.xyz.data(), pr.xyz.size(), pr.sh.data(), pr.sh.size(),
+                pr.rotations.data(), pr.rotations.size(), pr.scales.data(), pr.scales.size(),
+                pr.opacity.data(), pr.opacity.size()};
+            VkSplatSpeculativeAppendReceiptV1 sp_rec{};
+            require(vksplat_session_append_speculative_zero_step_v1(h, &sp, pu.data(), n_spec, &sp_rec), "abi14 append spec");
+            g = sp_rec.generation_after;
+            const int32_t grp = sp_rec.group_id;
+
+            const VkSplatUidPermissionBatchV1 act{g, nullptr, 0, st};
+            VkSplatUidPermissionReceiptV1 prec{};
+            require(vksplat_session_set_uid_permissions_v1(h, &act, &prec), "abi14 activate");
+            g = prec.generation_after;
+
+            // Sequence:
+            // Frame 1: suppress 0..31, promote+commit(0.90)+refine(0x33) 32..47
+            // Frame 2: suppress 32..39 (post-verify retraction!) + suppress 48..55, promote+commit(0.90)+refine(0x33) 56..63
+            const uint32_t op_init_bits = float_bits(0.09f);
+            const uint32_t op_commit_bits = float_bits(0.90f);
+            if (!batched) {
+                for (size_t i = 0; i < 32; ++i) {
+                    const VkSplatC7bEditV1 ed{{g, pu[i], st, grp}, op_init_bits, 0};
+                    VkSplatC7bEditReceiptV1 er{};
+                    require(vksplat_session_apply_c7b_v1(h, &ed, &er), "per-uid sup f1");
+                }
+                std::vector<VkSplatUidPermissionRowV1> prows;
+                std::vector<VkSplatCommitOpacityRowV1> crows;
+                std::vector<VkSplatRefinePriorMaskRowV1> rrows;
+                for (size_t i = 32; i < 48; ++i) {
+                    prows.push_back({pu[i], grp, 0u, 0u, 3u, 0x30u, 0u});
+                    crows.push_back({pu[i], grp, op_commit_bits});
+                    rrows.push_back({pu[i], grp, 0x33u});
+                }
+                const VkSplatUidPermissionBatchV1 pb{g, prows.data(), static_cast<uint32_t>(prows.size()), st};
+                VkSplatUidPermissionReceiptV1 pbr{};
+                require(vksplat_session_set_uid_permissions_v1(h, &pb, &pbr), "per-uid prom f1");
+                g = pbr.generation_after;
+                const VkSplatCommitOpacityBatchV1 cb{g, st, crows.size(), crows.data()};
+                VkSplatCommitOpacityReceiptV1 cbr{};
+                require(vksplat_session_commit_prior_opacity_v1(h, &cb, &cbr), "per-uid comm f1");
+                const VkSplatRefinePriorMaskBatchV1 rb{g, st, rrows.size(), rrows.data()};
+                VkSplatRefinePriorMaskReceiptV1 rbr{};
+                require(vksplat_session_set_committed_prior_refine_mask_v1(h, &rb, &rbr), "per-uid ref f1");
+                g = rbr.generation_after;
+
+                // Frame 2
+                for (size_t i = 32; i < 40; ++i) {
+                    const VkSplatC7bEditV1 ed{{g, pu[i], st, grp}, op_commit_bits, 0};
+                    VkSplatC7bEditReceiptV1 er{};
+                    require(vksplat_session_apply_c7b_v1(h, &ed, &er), "per-uid sup verified f2");
+                }
+                for (size_t i = 48; i < 56; ++i) {
+                    const VkSplatC7bEditV1 ed{{g, pu[i], st, grp}, op_init_bits, 0};
+                    VkSplatC7bEditReceiptV1 er{};
+                    require(vksplat_session_apply_c7b_v1(h, &ed, &er), "per-uid sup unv f2");
+                }
+                prows.clear(); crows.clear(); rrows.clear();
+                for (size_t i = 56; i < 64; ++i) {
+                    prows.push_back({pu[i], grp, 0u, 0u, 3u, 0x30u, 0u});
+                    crows.push_back({pu[i], grp, op_commit_bits});
+                    rrows.push_back({pu[i], grp, 0x33u});
+                }
+                const VkSplatUidPermissionBatchV1 pb2{g, prows.data(), static_cast<uint32_t>(prows.size()), st};
+                require(vksplat_session_set_uid_permissions_v1(h, &pb2, &pbr), "per-uid prom f2");
+                g = pbr.generation_after;
+                const VkSplatCommitOpacityBatchV1 cb2{g, st, crows.size(), crows.data()};
+                require(vksplat_session_commit_prior_opacity_v1(h, &cb2, &cbr), "per-uid comm f2");
+                const VkSplatRefinePriorMaskBatchV1 rb2{g, st, rrows.size(), rrows.data()};
+                require(vksplat_session_set_committed_prior_refine_mask_v1(h, &rb2, &rbr), "per-uid ref f2");
+                g = rbr.generation_after;
+            } else {
+                // Negative guard: wrong opacity preimage under VERIFY_PREIMAGE fails closed without mutating!
+                const VkSplatVeraSuppressRowV1 bad_sup{pu[0], grp, float_bits(0.50f)};
+                const VkSplatVeraBatchInputV1 bad_in{g, st, 1, &bad_sup, 0, nullptr, 0, nullptr, 0, nullptr,
+                    VKSPLAT_VERA_BATCH_FLAG_VERIFY_PREIMAGE, 0};
+                VkSplatVeraBatchReceiptV1 bad_out{};
+                assert(vksplat_session_apply_vera_batch_v1(h, &bad_in, &bad_out) == VKSPLAT_SESSION_BAD_STATE);
+
+                // Negative guard: overlapping suppress + promote fails closed!
+                const VkSplatVeraSuppressRowV1 ov_sup{pu[0], grp, op_init_bits};
+                const VkSplatVeraPromoteRowV1 ov_prom{pu[0], grp, 0u, 0u, 3u, 0x30u, 0u};
+                const VkSplatVeraBatchInputV1 ov_in{g, st, 1, &ov_sup, 1, &ov_prom, 0, nullptr, 0, nullptr, 0, 0};
+                assert(vksplat_session_apply_vera_batch_v1(h, &ov_in, &bad_out) == VKSPLAT_SESSION_BAD_STATE);
+
+                // Frame 1 in ONE submission!
+                std::vector<VkSplatVeraSuppressRowV1> s1;
+                std::vector<VkSplatVeraPromoteRowV1> p1;
+                std::vector<VkSplatVeraCommitOpacityRowV1> c1;
+                std::vector<VkSplatVeraRefineMaskRowV1> r1;
+                for (size_t i = 0; i < 32; ++i) s1.push_back({pu[i], grp, op_init_bits});
+                for (size_t i = 32; i < 48; ++i) {
+                    p1.push_back({pu[i], grp, 0u, 0u, 3u, 0x30u, 0u});
+                    c1.push_back({pu[i], grp, op_commit_bits});
+                    r1.push_back({pu[i], grp, 0x33u});
+                }
+                const VkSplatVeraBatchInputV1 b1{g, st, s1.size(), s1.data(), p1.size(), p1.data(),
+                    c1.size(), c1.data(), r1.size(), r1.data(), VKSPLAT_VERA_BATCH_FLAG_GPU_TIMESTAMPS, 0};
+                VkSplatVeraBatchReceiptV1 rec1{};
+                require(vksplat_session_apply_vera_batch_v1(h, &b1, &rec1), "batched f1");
+                assert(rec1.queue_submissions == 1u);
+                assert(rec1.fence_waits == 1u);
+                assert(rec1.scatter_dispatches == 1u);
+                assert(rec1.suppressed_count == 32u && rec1.promoted_count == 16u);
+                assert(rec1.committed_opacity_count == 16u && rec1.refined_mask_count == 16u);
+                g = rec1.generation_after;
+
+                // Frame 2 in ONE submission!
+                std::vector<VkSplatVeraSuppressRowV1> s2;
+                std::vector<VkSplatVeraPromoteRowV1> p2;
+                std::vector<VkSplatVeraCommitOpacityRowV1> c2;
+                std::vector<VkSplatVeraRefineMaskRowV1> r2;
+                for (size_t i = 32; i < 40; ++i) s2.push_back({pu[i], grp, op_commit_bits});
+                for (size_t i = 48; i < 56; ++i) s2.push_back({pu[i], grp, op_init_bits});
+                for (size_t i = 56; i < 64; ++i) {
+                    p2.push_back({pu[i], grp, 0u, 0u, 3u, 0x30u, 0u});
+                    c2.push_back({pu[i], grp, op_commit_bits});
+                    r2.push_back({pu[i], grp, 0x33u});
+                }
+                const VkSplatVeraBatchInputV1 b2{g, st, s2.size(), s2.data(), p2.size(), p2.data(),
+                    c2.size(), c2.data(), r2.size(), r2.data(), VKSPLAT_VERA_BATCH_FLAG_GPU_TIMESTAMPS, 0};
+                VkSplatVeraBatchReceiptV1 rec2{};
+                require(vksplat_session_apply_vera_batch_v1(h, &b2, &rec2), "batched f2");
+                assert(rec2.queue_submissions == 1u);
+                assert(rec2.fence_waits == 1u);
+                assert(rec2.scatter_dispatches == 1u);
+                g = rec2.generation_after;
+            }
+
+            // Dump full GPU map + Adam + device states + device masks + host sets!
+            const size_t n = h->training.buffers.num_splats;
+            MapDump d;
+            d.uids.resize(n); d.xyz.resize(3 * n); d.sh.resize(48 * n); d.rot.resize(4 * n);
+            d.so.resize(4 * n); d.gids.resize(n);
+            const VkSplatMeasuredMapOutputV1 mo{n, d.uids.data(), d.xyz.data(), d.sh.data(),
+                d.rot.data(), d.so.data(), d.gids.data()};
+            require(vksplat_session_read_measured_map_v1(h, g, &mo), "abi14 read map");
+            const Adam adam(h, g, st);
+            d.g_xyz = adam.xyz; d.g_sh1 = adam.sh_first; d.g_sh2 = adam.sh_second;
+            d.g_rot = adam.rotations; d.g_so = adam.scale_opacity;
+            d.states.resize(n); d.masks.resize(n);
+            h->training.trainer.downloadDeviceSlice(h->training.buffers.splat_state.deviceBuffer, 0,
+                d.states.data(), n * sizeof(uint32_t), VulkanGSPipeline::DeviceReadbackSource::TransferAndComputeWrite);
+            h->training.trainer.downloadDeviceSlice(h->training.trainer.get_per_gaussian_param_masks_buffer(), 0,
+                d.masks.data(), n * sizeof(uint32_t), VulkanGSPipeline::DeviceReadbackSource::TransferAndComputeWrite);
+            d.suppressed = h->suppressed_speculative_uids;
+            d.geo_refined = h->geo_refined_prior_uids;
+            return d;
+        };
+        const auto d_ref = run_vera_seq(false);
+        const auto d_bat = run_vera_seq(true);
+        assert(d_ref.uids == d_bat.uids);
+        assert(d_ref.gids == d_bat.gids);
+        assert(d_ref.states == d_bat.states);
+        assert(d_ref.masks == d_bat.masks);
+        assert(d_ref.suppressed == d_bat.suppressed);
+        assert(d_ref.geo_refined == d_bat.geo_refined);
+        assert(std::memcmp(d_ref.xyz.data(), d_bat.xyz.data(), d_ref.xyz.size() * sizeof(float)) == 0);
+        assert(std::memcmp(d_ref.sh.data(), d_bat.sh.data(), d_ref.sh.size() * sizeof(float)) == 0);
+        assert(std::memcmp(d_ref.rot.data(), d_bat.rot.data(), d_ref.rot.size() * sizeof(float)) == 0);
+        assert(std::memcmp(d_ref.so.data(), d_bat.so.data(), d_ref.so.size() * sizeof(float)) == 0);
+        assert(std::memcmp(d_ref.g_xyz.data(), d_bat.g_xyz.data(), d_ref.g_xyz.size() * sizeof(float)) == 0);
+        assert(std::memcmp(d_ref.g_sh1.data(), d_bat.g_sh1.data(), d_ref.g_sh1.size() * sizeof(float)) == 0);
+        assert(std::memcmp(d_ref.g_sh2.data(), d_bat.g_sh2.data(), d_ref.g_sh2.size() * sizeof(float)) == 0);
+        assert(std::memcmp(d_ref.g_rot.data(), d_bat.g_rot.data(), d_ref.g_rot.size() * sizeof(float)) == 0);
+        assert(std::memcmp(d_ref.g_so.data(), d_bat.g_so.data(), d_ref.g_so.size() * sizeof(float)) == 0);
+        std::printf("PASS ABI 1.4 apply_vera_batch_v1: bit-exact params/Adam/states/masks/UIDs (1 submit/frame)\n");
     }
 }
