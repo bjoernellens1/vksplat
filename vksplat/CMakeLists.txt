@@ -259,6 +259,11 @@ if(VKSPLAT_BUILD_NATIVE_ABI)
         target_compile_definitions(bench_vera_apply_perf PRIVATE VKSPLAT_SESSION_BUILD
             VKSPLAT_VERA_APPLY_PERF_BENCH ${VKSPLAT_PLATFORM})
         target_include_directories(bench_vera_apply_perf PRIVATE include tests)
+        add_executable(bench_provenance_perf src/native_session.cpp $<TARGET_OBJECTS:vksplat_native_core>)
+        target_link_libraries(bench_provenance_perf PRIVATE Vulkan::Vulkan glm::glm Threads::Threads)
+        target_compile_definitions(bench_provenance_perf PRIVATE VKSPLAT_SESSION_BUILD
+            VKSPLAT_PROVENANCE_PERF_BENCH ${VKSPLAT_PLATFORM})
+        target_include_directories(bench_provenance_perf PRIVATE include tests)
         add_executable(test_native_live_slots src/native_session.cpp $<TARGET_OBJECTS:vksplat_native_core>)
         target_link_libraries(test_native_live_slots PRIVATE Vulkan::Vulkan glm::glm Threads::Threads)
         target_compile_definitions(test_native_live_slots PRIVATE VKSPLAT_SESSION_BUILD VKSPLAT_NATIVE_SESSION_CPU_TEST

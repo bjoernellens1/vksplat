@@ -39,6 +39,8 @@ layout(binding=21) StructuredBuffer<float> v_output_depths;    // per-Gaussian d
 layout(binding=22) StructuredBuffer<uint32_t> per_gaussian_param_masks;
 // Device-side work-elimination counters: [0]=skipped_adam_ops, [1]=executed_adam_ops, [2]=skipped_grad_ops, [3]=executed_grad_ops
 layout(binding=23) RWStructuredBuffer<uint32_t> work_elim_counters;
+// W14: per-splat nonzero-gradient optimizer step counter (plain u32 RMW when (uniforms.ago_telemetry_enabled & 2u) != 0)
+layout(binding=24) RWStructuredBuffer<uint32_t> prov_opt_counters;
 
 static const uint32_t PG_MASK_POS     = 1u;
 static const uint32_t PG_MASK_SCALE   = 2u;
@@ -290,7 +292,8 @@ void main(
     uint32_t g1_idx = 2*g_idx;
     uint32_t g2_idx = 2*g_idx+1;
 
-    const bool collect_ago = (uniforms.ago_telemetry_enabled != 0u);
+    const bool collect_ago = (uniforms.ago_telemetry_enabled & 1u) != 0u;
+    const bool collect_prov_opt = (uniforms.ago_telemetry_enabled & 2u) != 0u;
     float ago_grad_sq = 0.0f;
     float ago_upd_sq = 0.0f;
     float ago_pred_gain = 0.0f;
@@ -482,5 +485,9 @@ void main(
             ago_telemetry[base + 0u] = t0;
             ago_telemetry[base + 1u] = t1;
         }
+    }
+
+    if (collect_prov_opt) {
+        prov_opt_counters[g_idx] = prov_opt_counters[g_idx] + 1u;
     }
 }

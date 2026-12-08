@@ -117,6 +117,7 @@ layout(binding=11) StructuredBuffer<int32_t> group_ids;     // S104: read only w
 layout(binding=12) StructuredBuffer<uint32_t> group_state;
 layout(binding=13) StructuredBuffer<uint32_t> splat_state;
 layout(binding=14) RWStructuredBuffer<uint32_t> out_ago_gpu_counters; // S104: written only when (uniforms.render_exclude_flags & 4u) != 0
+layout(binding=15) RWStructuredBuffer<uint32_t> prov_vis_counters;    // W14: plain u32 RMW when (uniforms.render_exclude_flags & 8u) != 0
 
 #elif EXPORT_MODE == EXPORT_MODE_VULKAN_BACKWARD
 
@@ -343,6 +344,9 @@ void main(
     if ((uniforms.render_exclude_flags & 4u) != 0u && out_rad > 0u && n_tiles > 0) {
         InterlockedAdd(out_ago_gpu_counters[0], 1u);
         InterlockedAdd(out_ago_gpu_counters[1], uint32_t(n_tiles));
+    }
+    if ((uniforms.render_exclude_flags & 8u) != 0u && n_tiles > 0) {
+        prov_vis_counters[g_idx] = prov_vis_counters[g_idx] + 1u;
     }
 
 #elif EXPORT_MODE == EXPORT_MODE_VULKAN_BACKWARD

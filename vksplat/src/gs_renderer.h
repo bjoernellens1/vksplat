@@ -171,6 +171,10 @@ public:
     void resetAgoGpuCounters();
     bool readAgoGpuCounters(uint32_t out_counters[4]);
 
+    // W14: Opt-in per-splat GPU provenance counters (2 x u32 = 8 B/splat when enabled, 0 B when off).
+    void setProvenanceCountersEnabled(bool enabled) { provenance_counters_enabled_ = enabled; }
+    bool getProvenanceCountersEnabled() const { return provenance_counters_enabled_; }
+
 private:
     enum class BackwardTileOrder { Concurrent, Ascending, Descending, ConcurrentPerSplat, PerSplatPartials };
     void executeRasterizeBackwardImpl(const VulkanGSRendererUniforms& uniforms,
@@ -236,7 +240,7 @@ protected:
         Buffer<int32_t> &output_buffer
     );
 
-    _ComputePipeline pipeline_projection_forward = _ComputePipeline(15);
+    _ComputePipeline pipeline_projection_forward = _ComputePipeline(16);
     _ComputePipeline pipeline_generate_keys = _ComputePipeline(7);
     _ComputePipeline pipeline_step_gate = _ComputePipeline(4);
     _ComputePipeline pipeline_sparse_residual = _ComputePipeline(3);
@@ -245,6 +249,8 @@ protected:
     _VulkanBuffer sparse_args;      // one VkDispatchIndirectCommand
     _VulkanBuffer sparse_counters;  // [0]: tiles dispatched by sparse backward passes (wraps at 2^32)
     _VulkanBuffer ago_gpu_counters_buf_;  // S104: 8-uint device atomic workload counters
+    _VulkanBuffer prov_dummy_buf_;        // W14: 4-byte dummy buffer bound when provenance counters are disabled
+    bool provenance_counters_enabled_ = false;
     size_t sparse_capacity = 0;
     uint32_t sparse_counter_last = 0;
     uint64_t sparse_counter_total = 0;

@@ -909,6 +909,48 @@ VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_read_prior_opacities_v1
     uint64_t *out_queue_submissions
 );
 
+typedef struct VkSplatProvenanceCountersOutputV1 {
+    uint64_t splat_count;
+    uint64_t *uids;               /* out: live UID per row (splat_count) */
+    uint32_t *n_frames_visible;   /* out: visible forward count per row (splat_count) */
+    uint32_t *n_opt_steps;        /* out: nonzero-grad optimizer step count per row (splat_count) */
+} VkSplatProvenanceCountersOutputV1;
+
+typedef struct VkSplatSplitLineagePairV1 {
+    uint64_t child_uid;
+    uint64_t parent_uid;
+} VkSplatSplitLineagePairV1;
+
+/* Additive ABI 1.5 (W14): enables/disables opt-in GPU per-splat provenance
+ * counters (2 x u32 = 8 B/splat; plain RMW in projection_forward and
+ * fused_projection_backward_optimizer with zero atomics and zero extra dispatches).
+ * Default is disabled (0). Pure host configuration (zero GPU syncs). */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_set_provenance_counters_v1(
+    VkSplatSession *session, uint32_t enabled
+);
+
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_get_provenance_counters_enabled_v1(
+    const VkSplatSession *session, uint32_t *out_enabled
+);
+
+/* Additive ABI 1.5 (W14): batched readback of live GPU provenance counters
+ * (n_frames_visible and n_opt_steps) plus live UIDs in ONE Vulkan transfer
+ * submission (8 B * splat_count). Call only at checkpoints, export, or explicit
+ * query — never in the frame/step hot path. Failure leaves outputs unchanged. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_read_provenance_counters_v1(
+    VkSplatSession *session, uint64_t expected_generation,
+    const VkSplatProvenanceCountersOutputV1 *output
+);
+
+/* Additive ABI 1.5 (W14): pure host read of (child_uid, parent_uid) split pairs
+ * emitted by the most recent vksplat_session_adc_step_v1 at expected_generation.
+ * Zero GPU work or syncs. If pairs == NULL and pair_capacity == 0, writes the
+ * required count to *out_pair_count and returns OK. */
+VKSPLAT_SESSION_API VkSplatSessionStatus vksplat_session_read_last_adc_lineage_v1(
+    const VkSplatSession *session, uint64_t expected_generation,
+    VkSplatSplitLineagePairV1 *pairs, uint64_t pair_capacity, uint64_t *out_pair_count
+);
+
 typedef struct VkSplatMeasuredAdamOutputV1 {
     uint64_t splat_count;
     uint64_t sh_values;

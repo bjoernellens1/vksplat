@@ -187,6 +187,8 @@ struct VkSplatSession {
     std::vector<uint64_t> compacted_prior_uids;
     std::vector<uint64_t> geo_refined_prior_uids;
     std::unordered_map<uint64_t, GeoRefinedAnchor> geo_refined_anchors;
+    uint64_t last_adc_lineage_generation = 0;
+    std::vector<VkSplatSplitLineagePairV1> last_adc_split_lineage;
 #ifdef VKSPLAT_C7B_TRANSPORT_FIXTURE
     enum class C7bFixtureState { Unbound, Authorized, Consumed };
     C7bFixtureState c7b_fixture_state = C7bFixtureState::Unbound;
@@ -206,7 +208,7 @@ uint32_t vksplat_session_abi_version(void) {
 }
 
 uint32_t vksplat_session_abi_minor_version(void) {
-    return 4;
+    return 5;
 }
 
 VkSplatSessionStatus vksplat_session_set_measured_splat_state_v1(
@@ -2819,7 +2821,17 @@ VkSplatSessionStatus vksplat_session_adc_step_v1(
             (!session->speculative_groups.empty() && !matchesSpeculativeRows(*session, uids, groups)))
             return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
 
+        std::vector<VkSplatSplitLineagePairV1> split_lineage;
+        split_lineage.reserve(plan.split.size());
+        for (size_t i = 0; i < plan.split.size(); ++i) {
+            const uint64_t parent_uid = expected_uids[plan.split[i]];
+            const uint64_t child_uid = next_uid + i;
+            split_lineage.push_back({child_uid, parent_uid});
+        }
+
         finishSpeculativeWork(*session);
+        session->last_adc_lineage_generation = expected_generation;
+        session->last_adc_split_lineage = std::move(split_lineage);
         *out = {generation, expected_generation, live, expected_live, plan.split.size(), pruned,
                 plan.clamp.size(), static_cast<uint64_t>(prior_count)};
         return VKSPLAT_SESSION_OK;
@@ -3777,6 +3789,108 @@ VkSplatSessionStatus vksplat_session_apply_vera_batch_v1(
 #include "native_c7b_transport_fixture.inc"
 #endif
 
+VkSplatSessionStatus vksplat_session_set_provenance_counters_v1(
+    VkSplatSession *session, uint32_t enabled
+) {
+    if (!session || (enabled != 0u && enabled != 1u))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    if (session->map_state == VkSplatSession::MapState::Failed)
+        return VKSPLAT_SESSION_BAD_STATE;
+    session->training.trainer.setProvenanceCountersEnabled(enabled != 0u);
+    return VKSPLAT_SESSION_OK;
+}
+
+VkSplatSessionStatus vksplat_session_get_provenance_counters_enabled_v1(
+    const VkSplatSession *session, uint32_t *out_enabled
+) {
+    if (!session || !aligned(out_enabled))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    if (session->map_state == VkSplatSession::MapState::Failed)
+        return VKSPLAT_SESSION_BAD_STATE;
+    *out_enabled = session->training.trainer.getProvenanceCountersEnabled() ? 1u : 0u;
+    return VKSPLAT_SESSION_OK;
+}
+
+VkSplatSessionStatus vksplat_session_read_provenance_counters_v1(
+    VkSplatSession *session, uint64_t expected_generation,
+    const VkSplatProvenanceCountersOutputV1 *output
+) {
+    if (!session || !aligned(output) || !expected_generation)
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    if (output->splat_count == 0 || output->splat_count > kMaxMeasuredAppendRows ||
+        !aligned(output->uids) || !aligned(output->n_frames_visible) || !aligned(output->n_opt_steps))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    const size_t n = static_cast<size_t>(output->splat_count);
+    if (!distinctSpans(std::array{
+            spanOf(output, sizeof(*output)),
+            spanOf(output->uids, n * sizeof(uint64_t)),
+            spanOf(output->n_frames_visible, n * sizeof(uint32_t)),
+            spanOf(output->n_opt_steps, n * sizeof(uint32_t)),
+        }))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    if (session->map_state != VkSplatSession::MapState::Seeded)
+        return VKSPLAT_SESSION_BAD_STATE;
+    auto& trainer = session->training.trainer;
+    auto& map = session->training.buffers;
+    if (trainer.get_map_generation() != expected_generation)
+        return VKSPLAT_SESSION_STALE_GENERATION;
+    if (map.num_splats != n || trainer.get_splat_uids().size() != n)
+        return VKSPLAT_SESSION_BAD_STATE;
+
+    try {
+        std::vector<uint32_t> vis(n, 0u);
+        std::vector<uint32_t> opt(n, 0u);
+        trainer.readProvenanceCounters(map, vis.data(), opt.data(), n);
+        const auto& uids = trainer.get_splat_uids();
+        std::memcpy(output->uids, uids.data(), n * sizeof(uint64_t));
+        std::memcpy(output->n_frames_visible, vis.data(), n * sizeof(uint32_t));
+        std::memcpy(output->n_opt_steps, opt.data(), n * sizeof(uint32_t));
+        return VKSPLAT_SESSION_OK;
+    } catch (const std::bad_alloc&) {
+        return VKSPLAT_SESSION_OUT_OF_MEMORY;
+    } catch (...) {
+        session->map_state = VkSplatSession::MapState::Failed;
+        return VKSPLAT_SESSION_VULKAN_ERROR;
+    }
+}
+
+VkSplatSessionStatus vksplat_session_read_last_adc_lineage_v1(
+    const VkSplatSession *session, uint64_t expected_generation,
+    VkSplatSplitLineagePairV1 *pairs, uint64_t pair_capacity, uint64_t *out_pair_count
+) {
+    if (!session || !aligned(out_pair_count) || !expected_generation)
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    if (pair_capacity > 0 && !aligned(pairs))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    if (pair_capacity > 0 &&
+        !distinctSpans(std::array{
+            spanOf(out_pair_count, sizeof(*out_pair_count)),
+            spanOf(pairs, static_cast<size_t>(pair_capacity) * sizeof(VkSplatSplitLineagePairV1)),
+        }))
+        return VKSPLAT_SESSION_INVALID_ARGUMENT;
+    if (session->map_state != VkSplatSession::MapState::Seeded)
+        return VKSPLAT_SESSION_BAD_STATE;
+    if (session->training.trainer.get_map_generation() != expected_generation)
+        return VKSPLAT_SESSION_STALE_GENERATION;
+    if (session->last_adc_lineage_generation != expected_generation) {
+        *out_pair_count = 0;
+        return VKSPLAT_SESSION_OK;
+    }
+    const uint64_t count = static_cast<uint64_t>(session->last_adc_split_lineage.size());
+    if (pairs == nullptr && pair_capacity == 0) {
+        *out_pair_count = count;
+        return VKSPLAT_SESSION_OK;
+    }
+    if (pair_capacity < count)
+        return VKSPLAT_SESSION_CAPACITY_EXCEEDED;
+    if (count > 0) {
+        std::memcpy(pairs, session->last_adc_split_lineage.data(),
+                    static_cast<size_t>(count) * sizeof(VkSplatSplitLineagePairV1));
+    }
+    *out_pair_count = count;
+    return VKSPLAT_SESSION_OK;
+}
+
 #ifdef VKSPLAT_NATIVE_SESSION_CPU_TEST
 #include "native_live_slots_fixture.inc"
 #endif
@@ -3791,4 +3905,8 @@ VkSplatSessionStatus vksplat_session_apply_vera_batch_v1(
 
 #ifdef VKSPLAT_VERA_APPLY_PERF_BENCH
 #include "bench_vera_apply_perf_fixture.inc"
+#endif
+
+#ifdef VKSPLAT_PROVENANCE_PERF_BENCH
+#include "bench_provenance_perf_fixture.inc"
 #endif

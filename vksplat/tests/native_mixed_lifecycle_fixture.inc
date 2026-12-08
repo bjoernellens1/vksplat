@@ -331,7 +331,7 @@ int main(int argc, char** argv) {
     optimize(slot_count, false, true);
 
     // Phase 35 ABI 1.1 & 1.2 behavioural tests: commit_prior_opacity_v1 + compact_faded_priors_v1 + I1b refine.
-    assert(vksplat_session_abi_minor_version() == 4);
+    assert(vksplat_session_abi_minor_version() == 5);
     assert(vksplat_session_set_measured_splat_state_v1(handle, VKSPLAT_MEASURED_SPLAT_STATE_MEASURED_FREE)
            == VKSPLAT_SESSION_BAD_STATE);
     {
@@ -756,7 +756,7 @@ int main(int argc, char** argv) {
 
     // ABI 1.4: batched VERA apply bit-exact parity vs per-UID path + negative guards
     {
-        assert(vksplat_session_abi_minor_version() == 4u);
+        assert(vksplat_session_abi_minor_version() == 5u);
         struct MapDump {
             std::vector<uint64_t> uids;
             std::vector<float> xyz, sh, rot, so;
@@ -963,5 +963,240 @@ int main(int argc, char** argv) {
         assert(std::memcmp(d_ref.g_rot.data(), d_bat.g_rot.data(), d_ref.g_rot.size() * sizeof(float)) == 0);
         assert(std::memcmp(d_ref.g_so.data(), d_bat.g_so.data(), d_ref.g_so.size() * sizeof(float)) == 0);
         std::printf("PASS ABI 1.4 apply_vera_batch_v1: bit-exact params/Adam/states/masks/UIDs (1 submit/frame)\n");
+    }
+
+    // ---- ABI 1.5 (W14) per-splat provenance counters, bit-exactness, compaction, heldout isolation, ADC lineage ----
+    {
+        assert(vksplat_session_abi_minor_version() >= 5u);
+        struct ProvDump {
+            std::vector<uint64_t> uids;
+            std::vector<float> xyz, sh, rot, so;
+            std::vector<int32_t> gids;
+            std::vector<float> g_xyz, g_sh1, g_sh2, g_rot, g_so;
+            std::vector<uint32_t> vis, opt;
+            size_t gpu_alloc_bytes = 0;
+        };
+        auto run_prov_seq = [&](bool enable_prov) -> ProvDump {
+            auto s = open(argv[1]);
+            auto* h = s.get();
+            uint32_t en_before = 99u;
+            require(vksplat_session_get_provenance_counters_enabled_v1(h, &en_before), "get prov default");
+            assert(en_before == 0u);
+            require(vksplat_session_set_provenance_counters_v1(h, enable_prov ? 1u : 0u), "set prov");
+            require(vksplat_session_get_provenance_counters_enabled_v1(h, &en_before), "get prov after");
+            assert(en_before == (enable_prov ? 1u : 0u));
+
+            uint64_t g = 1;
+            VkSplatColmapBootstrapReceiptV1 br{};
+            require(vksplat_session_bootstrap_colmap_v1(h, &seed, &br), "abi15 boot");
+            g = br.map_generation;
+            VkSplatStreamingBootstrapReceiptV1 mr{};
+            require(vksplat_session_mute_bootstrap_v1(h, g, seed.expected_seed_splats, &mr), "abi15 mute");
+            g = mr.map_generation_after;
+
+            const uint32_t W = 64, H = 48;
+            std::vector<uint8_t> rgba(W * H * 4, 180u);
+            std::vector<uint16_t> depth(W * H, 2000u);
+            float c2w[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+            VkSplatRgbdU16FrameV1 f{};
+            f.frame.source_id = "f0"; f.frame.source_id_bytes = 2; f.frame.timestamp_s = 0.0;
+            f.frame.expected_generation = g; f.frame.expected_train_slot = 0;
+            f.frame.width = W; f.frame.height = H; f.frame.fx = 50.f; f.frame.fy = 50.f; f.frame.cx = 32.f; f.frame.cy = 24.f;
+            std::memcpy(f.frame.c2w_row_major, c2w, sizeof(c2w));
+            f.frame.rgba = rgba.data(); f.frame.rgba_bytes = rgba.size();
+            f.depth_width = W; f.depth_height = H; f.depth_mm = depth.data(); f.depth_values = depth.size();
+            VkSplatRgbdU16ReceiptV1 fr{};
+            require(vksplat_session_admit_rgbd_u16_v1(h, &f, &fr), "abi15 admit");
+            g = fr.frame.map_generation_after;
+
+            // Append 64 measured splats in frustum + 16 behind camera (culled)
+            const size_t n_m = 80;
+            std::vector<float> m_xyz(3 * n_m), m_sh(48 * n_m, 0.2f), m_rot(4 * n_m, 0.f), m_sc(3 * n_m, 0.04f), m_op(n_m, 0.7f);
+            for (size_t i = 0; i < n_m; ++i) {
+                const float x = -0.35f + 0.01f * float(i % 64);
+                const float y = -0.25f + 0.01f * float(i / 8);
+                const float z = (i < 64) ? 2.0f : -2.0f;  // last 16 behind camera -> culled
+                for (size_t a = 0; a < 3; ++a) {
+                    const float* row = br.world_to_normalized_row_major + a * 4;
+                    m_xyz[3 * i + a] = row[0] * x + row[1] * y + row[2] * z + row[3];
+                }
+                m_rot[4 * i] = 1.f;
+            }
+            std::vector<uint64_t> m_uids(n_m);
+            VkSplatMeasuredAppendV1 ma{g, 0, n_m, m_xyz.data(), m_xyz.size(), m_sh.data(), m_sh.size(),
+                m_rot.data(), m_rot.size(), m_sc.data(), m_sc.size(), m_op.data(), m_op.size()};
+            VkSplatMeasuredAppendReceiptV1 mar{};
+            require(vksplat_session_append_measured_v1(h, &ma, m_uids.data(), m_uids.size(), &mar), "abi15 append measured");
+            g = mar.map_generation_after;
+
+            // Append 32 speculative prior splats in frustum (frozen: pg_mask == 0)
+            const size_t n_p = 32;
+            std::vector<float> p_xyz(3 * n_p), p_sh(48 * n_p, 0.1f), p_rot(4 * n_p, 0.f), p_sc(3 * n_p, 0.04f), p_op(n_p, 0.25f);
+            for (size_t i = 0; i < n_p; ++i) {
+                const float x = -0.20f + 0.012f * float(i);
+                const float y = 0.10f;
+                const float z = 2.1f;
+                for (size_t a = 0; a < 3; ++a) {
+                    const float* row = br.world_to_normalized_row_major + a * 4;
+                    p_xyz[3 * i + a] = row[0] * x + row[1] * y + row[2] * z + row[3];
+                }
+                p_rot[4 * i] = 1.f;
+            }
+            std::vector<uint64_t> p_uids(n_p);
+            VkSplatSpeculativeAppendV1 sa{g, n_p, 0, 0, p_xyz.data(), p_xyz.size(), p_sh.data(), p_sh.size(),
+                p_rot.data(), p_rot.size(), p_sc.data(), p_sc.size(), p_op.data(), p_op.size()};
+            VkSplatSpeculativeAppendReceiptV1 sar{};
+            require(vksplat_session_append_speculative_zero_step_v1(h, &sa, p_uids.data(), p_uids.size(), &sar), "abi15 append prior");
+            g = sar.generation_after;
+
+            // Activate mixed permissions (priors frozen, measured active)
+            VkSplatUidPermissionBatchV1 pb{g, nullptr, 0, 0};
+            VkSplatUidPermissionReceiptV1 pr{};
+            require(vksplat_session_set_uid_permissions_v1(h, &pb, &pr), "abi15 activate mixed");
+            g = pr.generation_after;
+
+            // Run 3 mixed optimizer steps
+            uint32_t st = 0;
+            for (int k = 0; k < 3; ++k) {
+                VkSplatTrainSlotDepthOptimizeV1 opt{{g, 0, st, VKSPLAT_MEASURED_OPTIMIZER_CONCURRENT}, 1.0f, 0.05f};
+                VkSplatMixedOptimizeReceiptV1 orec{};
+                require(vksplat_session_optimize_mixed_train_slot_v1(h, &opt, &orec), "abi15 opt");
+                st = orec.depth.step.optimizer_step;
+            }
+
+            // Read counters before held-out render
+            const size_t n_before = h->training.buffers.num_splats;
+            std::vector<uint64_t> cu_before(n_before);
+            std::vector<uint32_t> vis_before(n_before), opt_before(n_before);
+            VkSplatProvenanceCountersOutputV1 cout_b{n_before, cu_before.data(), vis_before.data(), opt_before.data()};
+            require(vksplat_session_read_provenance_counters_v1(h, g, &cout_b), "abi15 read before render");
+
+            // Run a held-out calibrated camera render — MUST NOT increment provenance counters!
+            VkSplatCalibratedCameraRenderV1 cam{g, W, H, 50.f, 50.f, 32.f, 24.f, {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}};
+            std::vector<float> r_rgb(W * H * 3), r_de(W * H), r_df(W * H), r_al(W * H);
+            VkSplatMeasuredRenderOutputV1 rout{W * H, r_rgb.data(), r_de.data(), r_df.data(), r_al.data()};
+            VkSplatMeasuredRenderReceiptV1 rrec{};
+            require(vksplat_session_render_calibrated_camera_v1(h, &cam, &rout, &rrec), "abi15 heldout render");
+
+            std::vector<uint64_t> cu_after_r(n_before);
+            std::vector<uint32_t> vis_after_r(n_before), opt_after_r(n_before);
+            VkSplatProvenanceCountersOutputV1 cout_r{n_before, cu_after_r.data(), vis_after_r.data(), opt_after_r.data()};
+            require(vksplat_session_read_provenance_counters_v1(h, g, &cout_r), "abi15 read after render");
+            assert(cu_before == cu_after_r && vis_before == vis_after_r && opt_before == opt_after_r);
+
+            if (enable_prov) {
+                // In-frustum measured splats: vis == 3, opt > 0; behind-camera measured splats: vis == 0, opt == 0;
+                // frozen unverified priors in frustum: vis == 3, opt == 0!
+                size_t in_frustum_measured_ok = 0, culled_measured_zero = 0, frozen_prior_ok = 0;
+                for (size_t i = 0; i < n_before; ++i) {
+                    const uint64_t u = cu_before[i];
+                    if (u >= m_uids[0] && u <= m_uids[63]) {
+                        assert(vis_before[i] == 3u);
+                        if (opt_before[i] > 0u) ++in_frustum_measured_ok;
+                    } else if (u >= m_uids[64] && u <= m_uids[79]) {
+                        assert(vis_before[i] == 0u && opt_before[i] == 0u);
+                        ++culled_measured_zero;
+                    } else if (u >= p_uids[0] && u <= p_uids[n_p - 1]) {
+                        assert(vis_before[i] == 3u && opt_before[i] == 0u);
+                        ++frozen_prior_ok;
+                    }
+                }
+                assert(in_frustum_measured_ok > 0u);
+                assert(culled_measured_zero == 16u);
+                assert(frozen_prior_ok == n_p);
+            } else {
+                for (size_t i = 0; i < n_before; ++i) {
+                    assert(vis_before[i] == 0u && opt_before[i] == 0u);
+                }
+            }
+
+            // Suppress first 8 priors and compact faded priors -> verify surviving counters stay attached to UIDs!
+            std::vector<VkSplatVeraSuppressRowV1> sup_rows;
+            for (size_t i = 0; i < 8; ++i) sup_rows.push_back({p_uids[i], sar.group_id, 0u});
+            VkSplatVeraBatchInputV1 vb{g, st, sup_rows.size(), sup_rows.data(), 0, nullptr, 0, nullptr, 0, nullptr, 0, 0};
+            VkSplatVeraBatchReceiptV1 vbr{};
+            require(vksplat_session_apply_vera_batch_v1(h, &vb, &vbr), "abi15 suppress");
+            VkSplatCompactPriorsInputV1 ci{g, st};
+            VkSplatCompactPriorsReceiptV1 cr{};
+            require(vksplat_session_compact_faded_priors_v1(h, &ci, &cr), "abi15 compact");
+            assert(cr.compacted_prior_rows == 8u);
+            g = cr.generation_after;
+
+            // Verify survivor counters after compaction
+            const size_t n_after_c = h->training.buffers.num_splats;
+            std::vector<uint64_t> cu_c(n_after_c);
+            std::vector<uint32_t> vis_c(n_after_c), opt_c(n_after_c);
+            VkSplatProvenanceCountersOutputV1 cout_c{n_after_c, cu_c.data(), vis_c.data(), opt_c.data()};
+            require(vksplat_session_read_provenance_counters_v1(h, g, &cout_c), "abi15 read after compact");
+            std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> before_map;
+            for (size_t i = 0; i < n_before; ++i) before_map[cu_before[i]] = {vis_before[i], opt_before[i]};
+            for (size_t i = 0; i < n_after_c; ++i) {
+                const auto it = before_map.find(cu_c[i]);
+                assert(it != before_map.end());
+                assert(vis_c[i] == it->second.first && opt_c[i] == it->second.second);
+            }
+
+            // Run one more opt step so ADC gradients are valid at current generation, then run ADC split!
+            {
+                VkSplatTrainSlotDepthOptimizeV1 opt{{g, 0, st, VKSPLAT_MEASURED_OPTIMIZER_CONCURRENT}, 1.0f, 0.05f};
+                VkSplatMixedOptimizeReceiptV1 orec{};
+                require(vksplat_session_optimize_mixed_train_slot_v1(h, &opt, &orec), "abi15 opt pre-adc");
+                st = orec.depth.step.optimizer_step;
+            }
+            VkSplatAdcStepConfigV1 adc_cfg{g, 0.0f, 0.001f, 0.0f, 10.0f, 100.0f, 4u, VKSPLAT_ADC_ENABLE_SPLIT};
+            VkSplatAdcStepReceiptV1 adc_rec{};
+            require(vksplat_session_adc_step_v1(h, &adc_cfg, &adc_rec), "abi15 adc split");
+            assert(adc_rec.splits_applied > 0u);
+            g = adc_rec.generation_after;
+
+            uint64_t lin_n = 0;
+            require(vksplat_session_read_last_adc_lineage_v1(h, g, nullptr, 0, &lin_n), "abi15 lineage size");
+            assert(lin_n == adc_rec.splits_applied);
+            std::vector<VkSplatSplitLineagePairV1> lin(lin_n);
+            uint64_t lin_got = 0;
+            require(vksplat_session_read_last_adc_lineage_v1(h, g, lin.data(), lin.size(), &lin_got), "abi15 lineage read");
+            assert(lin_got == lin_n);
+
+            // Verify newly split children start at counter (0, 0) and have valid measured parents!
+            const size_t n_final = h->training.buffers.num_splats;
+            ProvDump d;
+            d.uids.resize(n_final); d.xyz.resize(3 * n_final); d.sh.resize(48 * n_final);
+            d.rot.resize(4 * n_final); d.so.resize(4 * n_final); d.gids.resize(n_final);
+            VkSplatMeasuredMapOutputV1 mo{n_final, d.uids.data(), d.xyz.data(), d.sh.data(),
+                d.rot.data(), d.so.data(), d.gids.data()};
+            require(vksplat_session_read_measured_map_v1(h, g, &mo), "abi15 read map");
+            d.vis.resize(n_final); d.opt.resize(n_final);
+            std::vector<uint64_t> cu_f(n_final);
+            VkSplatProvenanceCountersOutputV1 cout_f{n_final, cu_f.data(), d.vis.data(), d.opt.data()};
+            require(vksplat_session_read_provenance_counters_v1(h, g, &cout_f), "abi15 read final counters");
+            assert(cu_f == d.uids);
+            for (const auto& pair : lin) {
+                assert(pair.parent_uid != 0u && pair.child_uid > pair.parent_uid);
+                auto it = std::lower_bound(d.uids.begin(), d.uids.end(), pair.child_uid);
+                assert(it != d.uids.end() && *it == pair.child_uid);
+                const size_t idx = static_cast<size_t>(it - d.uids.begin());
+                assert(d.vis[idx] == 0u && d.opt[idx] == 0u);
+            }
+            const Adam adam(h, g, st);
+            d.g_xyz = adam.xyz; d.g_sh1 = adam.sh_first; d.g_sh2 = adam.sh_second;
+            d.g_rot = adam.rotations; d.g_so = adam.scale_opacity;
+            d.gpu_alloc_bytes = h->training.buffers.getTotalAllocSize();
+            return d;
+        };
+
+        const auto d_off = run_prov_seq(false);
+        const auto d_on = run_prov_seq(true);
+        assert(d_off.uids == d_on.uids);
+        assert(d_off.gids == d_on.gids);
+        assert(std::memcmp(d_off.xyz.data(), d_on.xyz.data(), d_off.xyz.size() * sizeof(float)) == 0);
+        assert(std::memcmp(d_off.sh.data(), d_on.sh.data(), d_off.sh.size() * sizeof(float)) == 0);
+        assert(std::memcmp(d_off.rot.data(), d_on.rot.data(), d_off.rot.size() * sizeof(float)) == 0);
+        assert(std::memcmp(d_off.so.data(), d_on.so.data(), d_off.so.size() * sizeof(float)) == 0);
+        assert(std::memcmp(d_off.g_xyz.data(), d_on.g_xyz.data(), d_off.g_xyz.size() * sizeof(float)) == 0);
+        assert(std::memcmp(d_off.g_sh1.data(), d_on.g_sh1.data(), d_off.g_sh1.size() * sizeof(float)) == 0);
+        assert(std::memcmp(d_off.g_sh2.data(), d_on.g_sh2.data(), d_off.g_sh2.size() * sizeof(float)) == 0);
+        assert(std::memcmp(d_off.g_rot.data(), d_on.g_rot.data(), d_off.g_rot.size() * sizeof(float)) == 0);
+        assert(std::memcmp(d_off.g_so.data(), d_on.g_so.data(), d_off.g_so.size() * sizeof(float)) == 0);
+        std::printf("PASS ABI 1.5 provenance counters: bit-exact map/Adam, heldout-isolated, compaction-safe, ADC lineage verified\n");
     }
 }

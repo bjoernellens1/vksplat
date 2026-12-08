@@ -21,9 +21,9 @@ void handleTrainingError(const VulkanGSTrainer& trainer, [[maybe_unused]] const 
 }
 }  // namespace
 
-void VulkanGSTraining::projection_forward(bool profile_counters) {
+void VulkanGSTraining::projection_forward(bool profile_counters, bool count_provenance) {
     uniforms.num_splats = (uint32_t)buffers.num_splats;
-    set_render_exclude_flags(profile_counters);
+    set_render_exclude_flags(profile_counters, count_provenance);
     try {
         size_t alloc_reserve = config.strategy == TrainerConfig::Strategy::MCMC ?
             config.mcmc_alloc_cap() : 0;
@@ -230,7 +230,7 @@ void VulkanGSTraining::set_train_image(size_t train_idx) {
 
 // S104: Tells projection_forward whether any group/splat is marked FROZEN_INVISIBLE (render-excluded)
 // and whether device-side GPU workload counters (bit 2) are active for this step.
-void VulkanGSTraining::set_render_exclude_flags(bool enable_gpu_counters) {
+void VulkanGSTraining::set_render_exclude_flags(bool enable_gpu_counters, bool enable_provenance_vis) {
     uint32_t flags = 0u;
     for (uint32_t state : buffers.group_state) {
         if (state == 4u) {
@@ -249,6 +249,11 @@ void VulkanGSTraining::set_render_exclude_flags(bool enable_gpu_counters) {
     }
     if (enable_gpu_counters) {
         flags |= 4u;
+    }
+    if (enable_provenance_vis && trainer.getProvenanceCountersEnabled() && buffers.num_splats > 0) {
+        auto deviceGuard = DeviceGuard(&trainer);
+        trainer.ensureProvenanceBuffersOnDevice(buffers, buffers.num_splats);
+        flags |= 8u;
     }
     uniforms.render_exclude_flags = flags;
 }
@@ -344,7 +349,7 @@ float VulkanGSTraining::train_step_sync(
             trainer.resetAgoTimestamps(VulkanGSTrainer::kStageQ_ProjStart, 2u);
             trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_ProjStart, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
         }
-        projection_forward(profile);
+        projection_forward(profile, trainer.getProvenanceCountersEnabled());
         if (profile) {
             trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_ProjEnd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
         }
@@ -432,7 +437,7 @@ void VulkanGSTraining::train_step_gated(size_t train_idx, int step, uint32_t ste
         trainer.resetAgoStepStageTimestamps();
         trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_ProjStart, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
     }
-    projection_forward(profile_step);
+    projection_forward(profile_step, trainer.getProvenanceCountersEnabled());
     if (profile_step) {
         trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_ProjEnd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
         trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_TileStart, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);

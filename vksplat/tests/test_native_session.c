@@ -232,7 +232,9 @@ int main(void) {
     VkSplatSession *second = NULL;
     uint64_t generation = 99;
     CHECK(vksplat_session_abi_version() == 1);
-    CHECK(vksplat_session_abi_minor_version() == 4);
+    CHECK(vksplat_session_abi_minor_version() == 5);
+    _Static_assert(sizeof(VkSplatProvenanceCountersOutputV1) == 32, "Unexpected provenance output layout");
+    _Static_assert(sizeof(VkSplatSplitLineagePairV1) == 16, "Unexpected split lineage pair layout");
     _Static_assert(sizeof(VkSplatVeraSuppressRowV1) == 16, "Unexpected VERA suppress row layout");
     _Static_assert(sizeof(VkSplatVeraPromoteRowV1) == 32, "Unexpected VERA promote row layout");
     _Static_assert(sizeof(VkSplatVeraCommitOpacityRowV1) == 16, "Unexpected VERA commit opacity row layout");
@@ -419,6 +421,29 @@ int main(void) {
     adc.max_rod_ratio = NAN;
     CHECK(vksplat_session_adc_step_v1(first, &adc, &adc_result) == VKSPLAT_SESSION_INVALID_ARGUMENT);
     CHECK(adc_result.generation_before == 99);
+
+    /* ABI 1.5 provenance counters & ADC lineage host/refusal checks */
+    uint32_t prov_en = 99;
+    CHECK(vksplat_session_get_provenance_counters_enabled_v1(first, &prov_en) == VKSPLAT_SESSION_OK);
+    CHECK(prov_en == 0);
+    CHECK(vksplat_session_set_provenance_counters_v1(first, 2) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(vksplat_session_set_provenance_counters_v1(first, 1) == VKSPLAT_SESSION_OK);
+    CHECK(vksplat_session_get_provenance_counters_enabled_v1(first, &prov_en) == VKSPLAT_SESSION_OK);
+    CHECK(prov_en == 1);
+    CHECK(vksplat_session_set_provenance_counters_v1(first, 0) == VKSPLAT_SESSION_OK);
+    uint64_t p_uids[1] = {7};
+    uint32_t p_vis[1] = {8}, p_opt[1] = {9};
+    const VkSplatProvenanceCountersOutputV1 p_out = {1, p_uids, p_vis, p_opt};
+    CHECK(vksplat_session_read_provenance_counters_v1(first, 1, &p_out) == VKSPLAT_SESSION_BAD_STATE);
+    VkSplatProvenanceCountersOutputV1 p_bad = p_out;
+    p_bad.n_opt_steps = p_bad.n_frames_visible;
+    CHECK(vksplat_session_read_provenance_counters_v1(first, 1, &p_bad) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(p_uids[0] == 7 && p_vis[0] == 8 && p_opt[0] == 9);
+    uint64_t lin_count = 99;
+    VkSplatSplitLineagePairV1 lin_pairs[1] = {{11, 22}};
+    CHECK(vksplat_session_read_last_adc_lineage_v1(first, 1, lin_pairs, 1, &lin_count) == VKSPLAT_SESSION_BAD_STATE);
+    CHECK(vksplat_session_read_last_adc_lineage_v1(first, 0, lin_pairs, 1, &lin_count) == VKSPLAT_SESSION_INVALID_ARGUMENT);
+    CHECK(lin_count == 99 && lin_pairs[0].child_uid == 11);
 
     vksplat_session_destroy(first);
     generation = 99;

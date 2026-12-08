@@ -691,6 +691,8 @@ public:
 
     void ensureGroupBuffersOnDevice(VulkanGSPipelineBuffers& buffers, size_t num_splats);
     void ensureCellCreditBuffersOnDevice(VulkanGSPipelineBuffers& buffers, size_t num_splats);
+    void ensureProvenanceBuffersOnDevice(VulkanGSPipelineBuffers& buffers, size_t num_splats);
+    void readProvenanceCounters(VulkanGSPipelineBuffers& buffers, uint32_t* out_vis, uint32_t* out_opt, size_t num_splats);
     void syncGroupStateSize(VulkanGSPipelineBuffers& buffers, const int32_t* gids, size_t count);
     void set_local_cell_credits(VulkanGSPipelineBuffers& buffers, const int32_t* cell_ids, size_t n_splats,
                                 const int32_t* credits, size_t n_cells, const int32_t* eligible_override = nullptr);
@@ -1159,7 +1161,7 @@ private:
     _ComputePipeline pipeline_ssim_grad = _ComputePipeline(5);
     _ComputePipeline pipeline_ssim_stats_ds2 = _ComputePipeline(3);  // SSIM on the 2x2 box-averaged images
     _ComputePipeline pipeline_ssim_grad_ds2 = _ComputePipeline(5);
-    _ComputePipeline pipeline_fused_projection_backward_optimizer = _ComputePipeline(24);
+    _ComputePipeline pipeline_fused_projection_backward_optimizer = _ComputePipeline(25);
     struct _DefaultComputePipeline {
         _ComputePipeline update_state = _ComputePipeline(4);
         _ComputePipeline compute_grow_mask = _ComputePipeline(10);

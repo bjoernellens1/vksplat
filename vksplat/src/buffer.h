@@ -150,6 +150,10 @@ struct VulkanGSPipelineBuffers {
     Buffer<int32_t> cell_eligible;          // (C,) 1 if initial credit > 0 (corroborated multi-view), 0 otherwise
     Buffer<int32_t> default_spec_remaining; // (1,) remaining speculative growth budget for ADC
 
+    // W14: per-splat GPU provenance dynamic counters (opt-in, 8 B/splat total when enabled, 0 B when off)
+    Buffer<uint32_t> prov_vis_counts;       // (N,) frames/passes visible after frustum + raster culling
+    Buffer<uint32_t> prov_opt_counts;       // (N,) optimizer steps with nonzero gradient & permitted update
+
     // intermediate buffers
     Buffer<float> _temp_gauss_attr;
     Buffer<int32_t> _temp_indices;

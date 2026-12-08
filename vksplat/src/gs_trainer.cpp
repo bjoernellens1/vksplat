@@ -3280,7 +3280,12 @@ void VulkanGSTrainer::executeFusedProjectionBackwardOptimizerStep(
         ? static_cast<uint32_t>(num_splats)
         : (use_active_dispatch ? active_splat_count_ : static_cast<uint32_t>(num_splats));
     shaderUniforms.use_active_index_dispatch = use_active_dispatch ? 1u : 0u;
-    shaderUniforms.ago_telemetry_enabled = ago_telemetry_enabled_ ? 1u : 0u;
+    const bool prov_opt_enabled = provenance_counters_enabled_;
+    if (prov_opt_enabled) {
+        ensureProvenanceBuffersOnDevice(buffers, num_splats);
+    }
+    shaderUniforms.ago_telemetry_enabled =
+        (ago_telemetry_enabled_ ? 1u : 0u) | (prov_opt_enabled ? 2u : 0u);
     shaderUniforms.depth_loss_enabled = depth_loss_active ? 1u : 0u;
     shaderUniforms.ago_param_mask = config.ago_param_mask;
     shaderUniforms.per_gaussian_param_mask_count = static_cast<uint32_t>(per_gaussian_param_mask_count_);
@@ -3305,6 +3310,11 @@ void VulkanGSTrainer::executeFusedProjectionBackwardOptimizerStep(
         }, COMPUTE_SHADER_READ);
         bufferMemoryBarrier({
             { work_elim_counters_buf_.deviceBuffer, TRANSFER_COMPUTE_SHADER_READ_WRITE },
+        }, COMPUTE_SHADER_READ_WRITE);
+    }
+    if (prov_opt_enabled) {
+        bufferMemoryBarrier({
+            { buffers.prov_opt_counts.deviceBuffer, TRANSFER_COMPUTE_SHADER_READ_WRITE },
         }, COMPUTE_SHADER_READ_WRITE);
     }
 
@@ -3346,6 +3356,7 @@ void VulkanGSTrainer::executeFusedProjectionBackwardOptimizerStep(
         depth_loss_active ? buffers.v_depths.deviceBuffer : ago_telemetry_buf_.deviceBuffer,
         per_gaussian_param_masks_buf_.deviceBuffer,
         work_elim_counters_buf_.deviceBuffer,
+        prov_opt_enabled ? buffers.prov_opt_counts.deviceBuffer : prov_dummy_buf_,
     };
     if (use_indirect_ago) {
         executeComputeIndirect(
@@ -5837,6 +5848,41 @@ void VulkanGSTrainer::executeMortonSorting(
     applyIndex(buffers.g_scales_opacs, 4*2);
     applyIndex(buffers.default_radii, 1);
     applyIndex(buffers.default_grad, 2);
+    auto applyIndexU32 = [&](Buffer<uint32_t> &buffer) {
+        if (buffer.deviceSize() < num_splats)
+            return;
+        uint32_t uniform[2] = { static_cast<uint32_t>(num_splats), 1u };
+        executeCompute(
+            {{num_splats, 1024}},
+            &uniform, 2 * sizeof(uniform),
+            pipeline_morton_sort.apply_indices,
+            {
+                buffers.sorted_gauss_idx().deviceBuffer,
+                buffer.deviceBuffer,
+                resizeDeviceBuffer(buffers._temp_gauss_attr, num_splats)
+            }
+        );
+        bufferMemoryBarrier({
+            { buffer.deviceBuffer, COMPUTE_SHADER_READ },
+            { buffers._temp_gauss_attr.deviceBuffer, COMPUTE_SHADER_WRITE },
+        }, COMPUTE_SHADER_READ_WRITE);
+        executeCompute(
+            {{num_splats, 1024}},
+            &uniform, 2 * sizeof(uniform),
+            pipeline_morton_sort.update_buffer,
+            {
+                buffers._temp_gauss_attr.deviceBuffer,
+                buffer.deviceBuffer,
+            }
+        );
+        bufferMemoryBarrier({
+            { buffers._temp_gauss_attr.deviceBuffer, COMPUTE_SHADER_READ },
+        }, COMPUTE_SHADER_WRITE);
+    };
+    if (provenance_counters_enabled_) {
+        applyIndexU32(buffers.prov_vis_counts);
+        applyIndexU32(buffers.prov_opt_counts);
+    }
     barrierAllGaussParams(buffers);
 
     // MC-1: Permute splat_group_ids, splat_entity_ids, splat_uids, splat_states, splat_anchors_host, splat_cell_ids, and per_gaussian_param_masks to match Morton-sorted order
@@ -6322,6 +6368,103 @@ void VulkanGSTrainer::ensureGroupBuffersOnDevice(
     group_buffers_synced_states_ = splat_states.size();
     group_buffers_synced_groups_ = buffers.group_state.size();
     group_buffers_synced_anchors_ = splat_anchors_host.size();
+}
+
+void VulkanGSTrainer::ensureProvenanceBuffersOnDevice(
+    VulkanGSPipelineBuffers& buffers,
+    size_t num_splats
+) {
+    if (!provenance_counters_enabled_ || num_splats == 0) {
+        return;
+    }
+    const size_t new_bytes = num_splats * sizeof(uint32_t);
+    auto ensure_one = [&](Buffer<uint32_t>& buf) {
+        _VulkanBuffer& db = buf.deviceBuffer;
+        if (db.buffer != VK_NULL_HANDLE && db.size >= new_bytes) {
+            return;
+        }
+        DEVICE_GUARD;
+        const size_t old_bytes = db.size;
+        if (db.allocSize < new_bytes) {
+            _VulkanBuffer fresh;
+            createBuffer(std::max(new_bytes, size_t{256}), fresh);
+            if (db.buffer != VK_NULL_HANDLE) {
+                if (old_bytes > 0) {
+                    bufferMemoryBarrier({{ db, TRANSFER_COMPUTE_SHADER_READ_WRITE }}, TRANSFER_READ);
+                    VkBufferCopy region{0, 0, old_bytes};
+                    vkCmdCopyBuffer(command_buffer, db.buffer, fresh.buffer, 1, &region);
+                }
+                retireDeviceBuffer(db);
+            }
+            db = fresh;
+        }
+        db.size = new_bytes;
+        if (new_bytes > old_bytes) {
+            vkCmdFillBuffer(command_buffer, db.buffer, old_bytes, new_bytes - old_bytes, 0u);
+        }
+        bufferMemoryBarrier({{ db, TRANSFER_WRITE }}, TRANSFER_COMPUTE_SHADER_READ_WRITE);
+    };
+    ensure_one(buffers.prov_vis_counts);
+    ensure_one(buffers.prov_opt_counts);
+}
+
+void VulkanGSTrainer::readProvenanceCounters(
+    VulkanGSPipelineBuffers& buffers,
+    uint32_t* out_vis,
+    uint32_t* out_opt,
+    size_t num_splats
+) {
+    if (num_splats == 0) {
+        return;
+    }
+    if (!provenance_counters_enabled_ ||
+        buffers.prov_vis_counts.deviceBuffer.buffer == VK_NULL_HANDLE ||
+        buffers.prov_opt_counts.deviceBuffer.buffer == VK_NULL_HANDLE ||
+        buffers.prov_vis_counts.deviceSize() < num_splats ||
+        buffers.prov_opt_counts.deviceSize() < num_splats) {
+        std::memset(out_vis, 0, num_splats * sizeof(uint32_t));
+        std::memset(out_opt, 0, num_splats * sizeof(uint32_t));
+        return;
+    }
+    if (append_pending) {
+        waitAppendFence(true);
+    }
+    const size_t one_bytes = num_splats * sizeof(uint32_t);
+    const size_t total_bytes = 2u * one_bytes;
+    allocStagingBuffer(total_bytes);
+    std::lock_guard<std::mutex> lock(stager.mutex);
+    {
+        DEVICE_GUARD;
+        bufferMemoryBarrier({
+            { buffers.prov_vis_counts.deviceBuffer, TRANSFER_COMPUTE_SHADER_READ_WRITE },
+            { buffers.prov_opt_counts.deviceBuffer, TRANSFER_COMPUTE_SHADER_READ_WRITE },
+        }, TRANSFER_READ);
+        VkBufferCopy c0{0, 0, one_bytes};
+        VkBufferCopy c1{0, one_bytes, one_bytes};
+        vkCmdCopyBuffer(command_buffer, buffers.prov_vis_counts.deviceBuffer.buffer, stager.buffer, 1, &c0);
+        vkCmdCopyBuffer(command_buffer, buffers.prov_opt_counts.deviceBuffer.buffer, stager.buffer, 1, &c1);
+        VkBufferMemoryBarrier to_host{};
+        to_host.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        to_host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        to_host.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_host.buffer = stager.buffer;
+        to_host.offset = 0;
+        to_host.size = total_bytes;
+        vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 0, nullptr, 1, &to_host, 0, nullptr);
+    }
+    {
+        HOST_GUARD;
+        void* mapped = nullptr;
+        checkInitialization(vkMapMemory(device, stager.memory, 0, total_bytes, 0, &mapped) == VK_SUCCESS && mapped,
+                            "Failed to map stager for readProvenanceCounters");
+        const auto* base = static_cast<const uint8_t*>(mapped);
+        std::memcpy(out_vis, base, one_bytes);
+        std::memcpy(out_opt, base + one_bytes, one_bytes);
+        vkUnmapMemory(device, stager.memory);
+    }
 }
 
 void VulkanGSTrainer::ensureCellCreditBuffersOnDevice(
@@ -7792,6 +7935,8 @@ std::vector<int32_t> VulkanGSTrainer::compact_by_keep_indices(
         {&buffers.default_grad.deviceBuffer, 2, false}, {&buffers.default_radii.deviceBuffer, 1, false},
         {&ago_telemetry_buf_.deviceBuffer, 8, false}, {&ago_contrib_step_buf_.deviceBuffer, 1, false},
         {&ago_abs_grad_step_buf_.deviceBuffer, 1, false},
+        {&buffers.prov_vis_counts.deviceBuffer, 1, false},
+        {&buffers.prov_opt_counts.deviceBuffer, 1, false},
     };
     auto new_bytes_of = [&](uint32_t words, bool sh) {
         return sh ? _CEIL_ROUND(new_n, SH_REORDER_SIZE) * 12 * 4 * sizeof(float) : new_n * words * sizeof(uint32_t);
@@ -8712,6 +8857,37 @@ size_t VulkanGSTrainer::append_splats_preserving_optimizer(
     grow(buffers.g_scales_opacs, 2 * 4 * new_n, true);
     grow(buffers.default_grad, 2 * new_n, true);
     grow(buffers.default_radii, new_n, true);
+    if (provenance_counters_enabled_) {
+        auto grow_exact_u32 = [&](Buffer<uint32_t>& buf, size_t elems) {
+            _VulkanBuffer& db = buf.deviceBuffer;
+            const size_t old_bytes = db.size;
+            const size_t new_bytes = elems * sizeof(uint32_t);
+            if (db.allocSize < new_bytes) {
+                _VulkanBuffer fresh;
+                createBuffer(std::max(new_bytes, size_t{256}), fresh);
+                if (db.buffer != VK_NULL_HANDLE) {
+                    try {
+                        retireDeviceBuffer(db);
+                    } catch (...) {
+                        destroyBuffer(fresh);
+                        throw;
+                    }
+                    if (old_bytes > 0) {
+                        VkBufferCopy region{0, 0, old_bytes};
+                        vkCmdCopyBuffer(cb, db.buffer, fresh.buffer, 1, &region);
+                    }
+                }
+                db = fresh;
+                reallocated = true;
+            }
+            db.size = new_bytes;
+            if (new_bytes > old_bytes) {
+                vkCmdFillBuffer(cb, db.buffer, old_bytes, new_bytes - old_bytes, 0u);
+            }
+        };
+        grow_exact_u32(buffers.prov_vis_counts, new_n);
+        grow_exact_u32(buffers.prov_opt_counts, new_n);
+    }
 
     // group state: new groups start normal (0)
     const size_t old_groups = buffers.group_state.deviceSize();

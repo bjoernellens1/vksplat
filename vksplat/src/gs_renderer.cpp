@@ -31,7 +31,7 @@ void VulkanGSRenderer::cleanup() {
     loss_host_ptr_ = nullptr;
     loss_host_capacity_ = 0;
     last_loss_recorded_ = false;
-    for (auto* b : {&sparse_residual, &sparse_mask, &sparse_active_tiles, &sparse_args, &sparse_counters, &ago_gpu_counters_buf_})
+    for (auto* b : {&sparse_residual, &sparse_mask, &sparse_active_tiles, &sparse_args, &sparse_counters, &ago_gpu_counters_buf_, &prov_dummy_buf_})
         destroyBuffer(*b);
     destroyBuffer(ordered_backward_tile_);
     for (auto* buffer : backwardProbeScratch())
@@ -93,10 +93,12 @@ void VulkanGSRenderer::initialize(const ShaderInputs &spirv_paths, int device_id
     createBuffer(4 * sizeof(uint32_t), sparse_args);
     createBuffer(sizeof(uint32_t), sparse_counters);
     createBuffer(kAgoGpuCounterCount * sizeof(uint32_t), ago_gpu_counters_buf_);
+    createBuffer(sizeof(uint32_t), prov_dummy_buf_);
     {
         DEVICE_GUARD;
         vkCmdFillBuffer(command_buffer, sparse_counters.buffer, 0, sizeof(uint32_t), 0);
         vkCmdFillBuffer(command_buffer, ago_gpu_counters_buf_.buffer, 0, kAgoGpuCounterCount * sizeof(uint32_t), 0);
+        vkCmdFillBuffer(command_buffer, prov_dummy_buf_.buffer, 0, sizeof(uint32_t), 0);
     }
     ensureLossReadbackBuffers(4096);
     for (int i = 0; i < 2; ++i) {
@@ -143,6 +145,9 @@ void VulkanGSRenderer::executeProjectionForward(
     };
     const bool has_render_exclude = (uniforms.render_exclude_flags & 3u) != 0u;
     const bool gpu_counters_enabled = (uniforms.render_exclude_flags & 4u) != 0u;
+    const bool prov_vis_enabled = (uniforms.render_exclude_flags & 8u) != 0u &&
+                                  buffers.prov_vis_counts.deviceBuffer.buffer != VK_NULL_HANDLE &&
+                                  buffers.prov_vis_counts.deviceSize() >= num_splats;
     if (has_render_exclude) {
         proj_barriers.push_back({ buffers.group_ids.deviceBuffer, TRANSFER_COMPUTE_SHADER_WRITE });
         proj_barriers.push_back({ buffers.group_state.deviceBuffer, TRANSFER_COMPUTE_SHADER_WRITE });
@@ -151,6 +156,9 @@ void VulkanGSRenderer::executeProjectionForward(
     bufferMemoryBarrier(proj_barriers, COMPUTE_SHADER_READ);
     if (gpu_counters_enabled) {
         bufferMemoryBarrier({{ ago_gpu_counters_buf_, TRANSFER_WRITE }}, COMPUTE_SHADER_READ_WRITE);
+    }
+    if (prov_vis_enabled) {
+        bufferMemoryBarrier({{ buffers.prov_vis_counts.deviceBuffer, TRANSFER_COMPUTE_SHADER_READ_WRITE }}, COMPUTE_SHADER_READ_WRITE);
     }
 
     size_t alloc_size = std::max(num_splats, alloc_reserve);
@@ -178,6 +186,8 @@ void VulkanGSRenderer::executeProjectionForward(
             has_render_exclude ? buffers.splat_state.deviceBuffer : sparse_active_tiles,
             // S104 Phase 12: device-side atomic counters (written only when (uniforms.render_exclude_flags & 4u) != 0)
             ago_gpu_counters_buf_,
+            // W14: per-splat visible counter (written only when (uniforms.render_exclude_flags & 8u) != 0)
+            prov_vis_enabled ? buffers.prov_vis_counts.deviceBuffer : prov_dummy_buf_,
         }
     );
 

@@ -239,6 +239,7 @@ void VulkanGSPipeline::cleanupBuffers(VulkanGSPipelineBuffers& buffers) {
     _(mcmc_sample_probs)_(mcmc_sample_probs_cumsum)_(mcmc_index_map)_(mcmc_n_idx_buffer)
     _(group_ids)_(group_state)_(splat_state)_(splat_anchor)
     _(splat_cell_ids)_(cell_credits)_(cell_eligible)_(default_spec_remaining)
+    _(prov_vis_counts)_(prov_opt_counts)
     _(_temp_gauss_attr)_(_temp_indices)_(_temp_sum)_(_temp_cumsum)
     _(_cumsum_blockSums)_(_cumsum_blockSums2)_(_sorting_histogram)_(_sorting_histogram_cumsum)
     #undef _

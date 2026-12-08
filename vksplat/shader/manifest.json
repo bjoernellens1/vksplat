@@ -109,14 +109,14 @@
         "fused_projection_backward_optimizer.slang": {
             "sources": {
                 "slang/config.slang": "05a0eb37c73b05b789ac73a7688b3ee0d9e83cf94cbd9159049d297f96d18543",
-                "slang/fused_projection_backward_optimizer.slang": "b3ee536d8172981b6b87b09da27485b71ba982d42834f9836628ea639d7f2792",
+                "slang/fused_projection_backward_optimizer.slang": "54ea2d1a36a932de66f30caee1610623b47b18b3b874ac6c8bde1867005078c9",
                 "slang/spherical_harmonics.slang": "dfab0c9d0414cf5a0ade15152a034997a9fb0d78ef41c14b9bb0d1a2db7b7fcc",
                 "slang/strategy_utils.slang": "183c5a30f7c2ac19a1bb8738acb79a23a3bb5a79cdbce42ff90e75d0eb183ed9",
                 "slang/utils.slang": "b1c2bcc8b05ef49b5e324a1f2e1b8e5550e37d1d4a0a41517a9383efdedd2f88",
-                "slang/vertex_shader.slang": "233a7b06ec8cdb24575267497d1b55c72a8ba87896e13c0e27e11e221f37ed73"
+                "slang/vertex_shader.slang": "3e3e54e1f9a2537b180c059750f2bb109f70b47a88bdc070334c9aebe9bda9b9"
             },
             "outputs": {
-                "shader/generated/fused_projection_backward_optimizer.spv": "304e366365926bc5f91ffd122cf0c630b23e691cccc63963a64d69b2f680fddd"
+                "shader/generated/fused_projection_backward_optimizer.spv": "e18f633dd9154b1c659d671d5570b1d7aa4d3fdc43b3c35842cacacb6fa3ef81"
             }
         },
         "ssim.slang": {
@@ -189,10 +189,10 @@
                 "slang/config.slang": "05a0eb37c73b05b789ac73a7688b3ee0d9e83cf94cbd9159049d297f96d18543",
                 "slang/spherical_harmonics.slang": "dfab0c9d0414cf5a0ade15152a034997a9fb0d78ef41c14b9bb0d1a2db7b7fcc",
                 "slang/utils.slang": "b1c2bcc8b05ef49b5e324a1f2e1b8e5550e37d1d4a0a41517a9383efdedd2f88",
-                "slang/vertex_shader.slang": "233a7b06ec8cdb24575267497d1b55c72a8ba87896e13c0e27e11e221f37ed73"
+                "slang/vertex_shader.slang": "3e3e54e1f9a2537b180c059750f2bb109f70b47a88bdc070334c9aebe9bda9b9"
             },
             "outputs": {
-                "shader/generated/projection_forward.spv": "2b2785ba3e0b30a21b7f688425bd4950ac8be065549041c87b55e8005f5d14ca"
+                "shader/generated/projection_forward.spv": "536fe1d4cc1cf8788cd675d021e640fbf3da35ee0d7050616cc8efe8451bcba2"
             }
         },
         "appearance_init.slang": {
