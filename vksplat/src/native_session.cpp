@@ -1091,13 +1091,26 @@ VkSplatSessionStatus settleOptimizer(VkSplatSession& session, const VkSplatMeasu
                 trainer.refreshActiveIndicesFromParamMasks(training.buffers.num_splats);
             if (!trainer.get_use_active_index_dispatch() || trainer.get_active_splat_count() != active_rows)
                 return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
-            mixed_before = trainer.get_work_elimination_receipt(false, true);
+            mixed_before = trainer.get_work_elimination_host_state();
         }
         const auto loss = training.train_step_sync(static_cast<size_t>(input.train_slot),
-                                                   static_cast<int>(input.optimizer_step), true, mixed != nullptr);
+                                                   static_cast<int>(input.optimizer_step), true,
+                                                   mixed != nullptr, mixed != nullptr);
         const bool empty_view = mixed && !training.buffers.num_indices;
         if (mixed) {
-            const auto work = trainer.get_work_elimination_receipt(false, true);
+            uint32_t raw_before[4] = {0u, 0u, 0u, 0u};
+            uint32_t raw_after[4] = {0u, 0u, 0u, 0u};
+            if (!trainer.readRecordedWorkEliminationCounters(raw_before, raw_after))
+                return VKSPLAT_SESSION_OPTIMIZER_QUARANTINED;
+            mixed_before.skipped_adam_ops = raw_before[0];
+            mixed_before.executed_adam_ops = raw_before[1];
+            mixed_before.skipped_grad_ops = raw_before[2];
+            mixed_before.executed_grad_ops = raw_before[3];
+            auto work = trainer.get_work_elimination_host_state();
+            work.skipped_adam_ops = raw_after[0];
+            work.executed_adam_ops = raw_after[1];
+            work.skipped_grad_ops = raw_after[2];
+            work.executed_grad_ops = raw_after[3];
             const bool valid_work = empty_view
                 ? work.active_dispatch_steps == mixed_before.active_dispatch_steps &&
                   work.active_dispatch_splats_total == mixed_before.active_dispatch_splats_total &&
@@ -3347,4 +3360,8 @@ VkSplatSessionStatus vksplat_session_sync_and_clamp_refined_priors_v1(
 
 #ifdef VKSPLAT_NATIVE_MIXED_LIFECYCLE_TEST
 #include "native_mixed_lifecycle_fixture.inc"
+#endif
+
+#ifdef VKSPLAT_MIXED_PERM_PERF_BENCH
+#include "bench_mixed_perm_perf_fixture.inc"
 #endif

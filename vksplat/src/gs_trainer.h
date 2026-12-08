@@ -322,6 +322,8 @@ public:
     void bumpMapGeneration() {
         ++map_generation_;
         invalidateActiveIndexDispatch();
+        group_buffers_synced_gen_ = UINT64_MAX;
+        frozen_invisible_cache_gen_ = UINT64_MAX;
     }
     uint64_t get_map_generation() const { return map_generation_; }
     uint64_t get_active_set_generation() const { return active_set_generation_; }
@@ -360,6 +362,10 @@ public:
     const std::vector<uint32_t>& get_per_gaussian_param_masks_host() const { return per_gaussian_param_masks_host_; }
     WorkEliminationReceipt get_work_elimination_receipt(bool after_transfer_write = false,
                                                        bool charge_readback = false);
+    WorkEliminationReceipt get_work_elimination_host_state() const;
+    void recordWorkEliminationSnapshot(bool after_dispatch);
+    bool readRecordedWorkEliminationCounters(uint32_t before_raw[4], uint32_t after_raw[4]);
+    bool has_any_frozen_invisible_splat() const;
     int get_ago_last_step() const { return ago_last_step_; }
     void set_ago_last_step(int step) { ago_last_step_ = step; }
 
@@ -1031,6 +1037,19 @@ private:
     size_t per_gaussian_param_mask_count_ = 0u;
     void commitParamMasks();
     Buffer<uint32_t> work_elim_counters_buf_;  // [0]=skipped_adam, [1]=executed_adam, [2]=skipped_grad, [3]=executed_grad
+    VkBuffer work_elim_host_buffer_ = VK_NULL_HANDLE;
+    VkDeviceMemory work_elim_host_memory_ = VK_NULL_HANDLE;
+    const volatile uint32_t* work_elim_host_ptr_ = nullptr;
+    bool last_work_elim_recorded_ = false;
+    uint64_t group_buffers_synced_gen_ = UINT64_MAX;
+    size_t group_buffers_synced_splats_ = 0u;
+    size_t group_buffers_synced_gids_ = 0u;
+    size_t group_buffers_synced_states_ = 0u;
+    size_t group_buffers_synced_groups_ = 0u;
+    size_t group_buffers_synced_anchors_ = 0u;
+    mutable uint64_t frozen_invisible_cache_gen_ = UINT64_MAX;
+    mutable size_t frozen_invisible_cache_size_ = 0u;
+    mutable bool frozen_invisible_cache_val_ = false;
     uint64_t active_dispatch_steps_ = 0u;
     uint64_t active_dispatch_splats_total_ = 0u;
     uint64_t dense_dispatch_splats_total_ = 0u;

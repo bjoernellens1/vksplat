@@ -160,6 +160,13 @@ void VulkanGSTrainer::cleanup() {
     destroyBuffer(work_elim_counters_buf_.deviceBuffer);
     work_elim_counters_buf_.clear();
     work_elim_counters_buf_.shrink_to_fit();
+    if (work_elim_host_buffer_ != VK_NULL_HANDLE) {
+        destroyHostReadbackBuffer(work_elim_host_buffer_, work_elim_host_memory_);
+        work_elim_host_ptr_ = nullptr;
+    }
+    last_work_elim_recorded_ = false;
+    group_buffers_synced_gen_ = UINT64_MAX;
+    frozen_invisible_cache_gen_ = UINT64_MAX;
     active_dispatch_steps_ = 0u;
     active_dispatch_splats_total_ = 0u;
     dense_dispatch_splats_total_ = 0u;
@@ -276,6 +283,12 @@ void VulkanGSTrainer::initialize(const ShaderInputs &spirv_paths, int device_id,
     {
         DEVICE_GUARD;
         clearDeviceBuffer(work_elim_counters_buf_, 4u);
+    }
+    {
+        void* ptr = nullptr;
+        createHostReadbackBuffer(8u * sizeof(uint32_t), work_elim_host_buffer_, work_elim_host_memory_, ptr);
+        work_elim_host_ptr_ = static_cast<const volatile uint32_t*>(ptr);
+        last_work_elim_recorded_ = false;
     }
     const bool executor_ready = ago_gpu_executor_.init(device, command_queue, queue_family_index, 4u);
     if (strict)
@@ -1379,6 +1392,97 @@ void VulkanGSTrainer::reset_work_elimination_counters() {
     active_dispatch_steps_ = 0u;
     active_dispatch_splats_total_ = 0u;
     dense_dispatch_splats_total_ = 0u;
+}
+
+VulkanGSTrainer::WorkEliminationReceipt VulkanGSTrainer::get_work_elimination_host_state() const {
+    WorkEliminationReceipt out{};
+    out.native_per_gaussian_mask_active = (per_gaussian_param_mask_count_ > 0u);
+    out.active_dispatch_steps = active_dispatch_steps_;
+    out.active_dispatch_splats_total = active_dispatch_splats_total_;
+    out.dense_dispatch_splats_total = dense_dispatch_splats_total_;
+    out.active_index_dispatch_active =
+        (use_active_index_dispatch_ && active_set_generation_ == map_generation_);
+    out.current_active_splat_count = out.active_index_dispatch_active ? active_splat_count_ : 0u;
+    return out;
+}
+
+void VulkanGSTrainer::recordWorkEliminationSnapshot(bool after_dispatch) {
+    if (work_elim_counters_buf_.deviceBuffer.buffer == VK_NULL_HANDLE ||
+        work_elim_counters_buf_.deviceSize() < 4u ||
+        work_elim_host_buffer_ == VK_NULL_HANDLE) {
+        throw std::logic_error("Checked optimizer work requires settled resident counter storage");
+    }
+    DEVICE_GUARD;
+    if (!after_dispatch) {
+        last_work_elim_recorded_ = false;
+    }
+    bufferMemoryBarrier({
+        { work_elim_counters_buf_.deviceBuffer, TRANSFER_COMPUTE_SHADER_READ_WRITE },
+    }, TRANSFER_READ);
+    VkBufferCopy region = {};
+    region.srcOffset = 0u;
+    region.dstOffset = after_dispatch ? (4u * sizeof(uint32_t)) : 0u;
+    region.size = 4u * sizeof(uint32_t);
+    vkCmdCopyBuffer(
+        command_buffer,
+        work_elim_counters_buf_.deviceBuffer.buffer,
+        work_elim_host_buffer_,
+        1,
+        &region
+    );
+    if (after_dispatch) {
+        VkMemoryBarrier to_host = {};
+        to_host.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        to_host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(
+            command_buffer,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_HOST_BIT,
+            0, 1, &to_host, 0, nullptr, 0, nullptr
+        );
+        last_work_elim_recorded_ = true;
+    }
+}
+
+bool VulkanGSTrainer::readRecordedWorkEliminationCounters(uint32_t before_raw[4], uint32_t after_raw[4]) {
+    if (!last_work_elim_recorded_ || work_elim_host_buffer_ == VK_NULL_HANDLE || work_elim_host_ptr_ == nullptr) {
+        return false;
+    }
+    last_work_elim_recorded_ = false;
+    VkMappedMemoryRange range = {};
+    range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+    range.memory = work_elim_host_memory_;
+    range.offset = 0;
+    range.size = VK_WHOLE_SIZE;
+    const VkResult invalidated = vkInvalidateMappedMemoryRanges(device, 1, &range);
+    if (requiresStrictResults() && invalidated != VK_SUCCESS) {
+        throw std::runtime_error("Failed to invalidate work-elimination counter readback memory");
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    for (int i = 0; i < 4; ++i) {
+        before_raw[i] = work_elim_host_ptr_[i];
+        after_raw[i] = work_elim_host_ptr_[4 + i];
+    }
+    return true;
+}
+
+bool VulkanGSTrainer::has_any_frozen_invisible_splat() const {
+    if (frozen_invisible_cache_gen_ == map_generation_ &&
+        frozen_invisible_cache_size_ == splat_states.size()) {
+        return frozen_invisible_cache_val_;
+    }
+    bool found = false;
+    for (uint32_t st : splat_states) {
+        if (st != 0xFFFFFFFFu && (st & 0x00040000u) != 0u) {
+            found = true;
+            break;
+        }
+    }
+    frozen_invisible_cache_gen_ = map_generation_;
+    frozen_invisible_cache_size_ = splat_states.size();
+    frozen_invisible_cache_val_ = found;
+    return found;
 }
 
 VulkanGSTrainer::WorkEliminationReceipt VulkanGSTrainer::get_work_elimination_receipt(
@@ -5493,6 +5597,21 @@ void VulkanGSTrainer::ensureGroupBuffersOnDevice(
     VulkanGSPipelineBuffers& buffers,
     size_t num_splats
 ) {
+    if (group_buffers_synced_gen_ == map_generation_ &&
+        group_buffers_synced_splats_ == num_splats &&
+        group_buffers_synced_gids_ == splat_group_ids.size() &&
+        group_buffers_synced_states_ == splat_states.size() &&
+        group_buffers_synced_groups_ == buffers.group_state.size() &&
+        group_buffers_synced_anchors_ == splat_anchors_host.size() &&
+        buffers.group_ids.deviceBuffer.buffer != VK_NULL_HANDLE &&
+        buffers.group_state.deviceBuffer.buffer != VK_NULL_HANDLE &&
+        buffers.splat_state.deviceBuffer.buffer != VK_NULL_HANDLE &&
+        buffers.splat_anchor.deviceBuffer.buffer != VK_NULL_HANDLE &&
+        buffers.group_ids.deviceSize() >= num_splats &&
+        buffers.splat_state.deviceSize() >= num_splats &&
+        buffers.group_state.deviceSize() >= buffers.group_state.size()) {
+        return;
+    }
     if (num_splats > 0 && (buffers.group_ids.deviceBuffer.buffer == VK_NULL_HANDLE ||
         buffers.group_ids.deviceBuffer.size < num_splats * sizeof(int32_t))) {
         size_t old_dev_count = buffers.group_ids.deviceSize();
@@ -5559,6 +5678,12 @@ void VulkanGSTrainer::ensureGroupBuffersOnDevice(
         copyToDevice(buffers.splat_anchor);
         buffers.splat_anchor.deviceBuffer.size = 0;  // num_anchors = 0 in shader
     }
+    group_buffers_synced_gen_ = map_generation_;
+    group_buffers_synced_splats_ = num_splats;
+    group_buffers_synced_gids_ = splat_group_ids.size();
+    group_buffers_synced_states_ = splat_states.size();
+    group_buffers_synced_groups_ = buffers.group_state.size();
+    group_buffers_synced_anchors_ = splat_anchors_host.size();
 }
 
 void VulkanGSTrainer::ensureCellCreditBuffersOnDevice(

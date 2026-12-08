@@ -163,7 +163,7 @@ void VulkanGSTraining::copy_rendered_rgbd(
     }
 }
 
-void VulkanGSTraining::backward_optimize(int step, bool profile, bool probe) {
+void VulkanGSTraining::backward_optimize(int step, bool profile, bool probe, bool record_work_elim) {
     auto deviceGuard = DeviceGuard(&trainer);
 
     if (profile) {
@@ -175,10 +175,16 @@ void VulkanGSTraining::backward_optimize(int step, bool profile, bool probe) {
         trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_OptStart, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
     }
 
+    if (record_work_elim) {
+        trainer.recordWorkEliminationSnapshot(false);
+    }
     try {
         trainer.executeFusedProjectionBackwardOptimizerStep(config, uniforms, buffers, step+1);
     } catch (const std::runtime_error& err) {
         handleTrainingError(trainer, err, "executeFusedProjectionBackwardOptimizerStep");
+    }
+    if (record_work_elim) {
+        trainer.recordWorkEliminationSnapshot(true);
     }
     if (profile) {
         trainer.writeAgoTimestamp(VulkanGSTrainer::kStageQ_OptEnd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
@@ -232,12 +238,8 @@ void VulkanGSTraining::set_render_exclude_flags(bool enable_gpu_counters) {
             break;
         }
     }
-    const auto& sst = trainer.get_splat_states();
-    for (uint32_t st : sst) {
-        if (st != 0xFFFFFFFFu && (st & 0x00040000u) != 0u) {
-            flags |= 2u;
-            break;
-        }
+    if (trainer.has_any_frozen_invisible_splat()) {
+        flags |= 2u;
     }
     uniforms.num_groups = (uint32_t)buffers.group_state.size();
     if ((flags & 3u) != 0u) {
@@ -311,7 +313,7 @@ void VulkanGSTraining::begin_step(size_t train_idx, int step) {
 // Steps with host-visible work (densify, prune, reset, Morton sort) and calls made inside an open
 // command batch: the intersection count is read back mid-forward (one extra fence per step).
 float VulkanGSTraining::train_step_sync(
-    size_t train_idx, int step, bool measure_loss, bool settle_empty_view
+    size_t train_idx, int step, bool measure_loss, bool settle_empty_view, bool record_work_elim
 ) {
     const bool probe = persplat_probe_mode_ != PerSplatProbeMode::Off;
     using Layout = DeterministicBackward::WindowLayout;
@@ -387,12 +389,16 @@ float VulkanGSTraining::train_step_sync(
         // The mixed provider can settle a camera outside the current map. Its
         // black render still has a measurable loss, with no backward or Adam work.
         if (settle_empty_view && buffers.num_indices == 0) {
+            if (record_work_elim) {
+                trainer.recordWorkEliminationSnapshot(false);
+                trainer.recordWorkEliminationSnapshot(true);
+            }
             trainer.recordBatchLossL1(uniforms, buffers);
         } else {
             compute_pixel_loss_grad(train_idx, step);
             if (measure_loss && (trainer.gateActive() || buffers.num_indices > 0))
                 trainer.recordBatchLossL1(uniforms, buffers);
-            backward_optimize(step, profile, probe);
+            backward_optimize(step, profile, probe, record_work_elim);
             post_backward_step(step);
         }
     }

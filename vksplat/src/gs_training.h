@@ -36,14 +36,15 @@ public:
     void forward();
     void render_rgbd(const VkPhysicalDeviceLimits* render_limits = nullptr);
     void copy_rendered_rgbd(float* rgb, float* depth_expected, float* depth_first_surface, float* alpha) const;
-    void backward_optimize(int step, bool profile = false, bool probe = false);
+    void backward_optimize(int step, bool profile = false, bool probe = false, bool record_work_elim = false);
     void compute_pixel_loss_grad(size_t train_idx, int step);
     void post_backward_step(int step);
     void set_train_image(size_t train_idx);
     void set_render_exclude_flags(bool enable_gpu_counters = false);
     void set_freeze_flags();
     void begin_step(size_t train_idx, int step);
-    float train_step_sync(size_t train_idx, int step, bool measure_loss = false, bool settle_empty_view = false);
+    float train_step_sync(size_t train_idx, int step, bool measure_loss = false, bool settle_empty_view = false,
+                          bool record_work_elim = false);
     void train_step_gated(size_t train_idx, int step, uint32_t step_in_batch, bool measure_loss = false);
     float train_steps_gated(
         const std::vector<int>& indices,
